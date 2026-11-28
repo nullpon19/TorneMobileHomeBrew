@@ -3049,6 +3049,19 @@ Future<void> _finalizeChaseRecording({
   }
 }
 
+Future<DidlDocument> _browseRecentRecordings(
+  MetadataService metadata, {
+  int requestedCount = 20,
+}) {
+  if (metadata is CompositeMetadataService) {
+    return metadata.browsePage(
+      MetadataService.allRecordingsContainer,
+      requestedCount: requestedCount,
+    );
+  }
+  return metadata.browse(MetadataService.allRecordingsContainer);
+}
+
 Future<Widget?> _startChaseModePlayer({
   required ProviderContainer container,
   required BuildContext playerContext,
@@ -3069,16 +3082,18 @@ Future<Widget?> _startChaseModePlayer({
     if (existing != null) return existing;
     final ids = <String>{};
     try {
-      final doc = await container
-          .read(deviceServicesProvider(target))
-          .metadata
-          .browse(MetadataService.allRecordingsContainer)
-          .timeout(const Duration(seconds: 6));
+      final doc = await _browseRecentRecordings(
+        container.read(deviceServicesProvider(target)).metadata,
+        requestedCount: 20,
+      ).timeout(const Duration(seconds: 10));
       for (final item in doc.items) {
         final tid = item.titleId ?? extractCanonicalTitleIdFromDidlId(item.id);
         if (tid.isNotEmpty) ids.add(tid);
       }
-    } catch (_) {}
+      debugPrint('[tmhb:chase] snapshot items=${ids.length}');
+    } catch (e) {
+      debugPrint('[tmhb:chase] snapshot failed: $e');
+    }
     existingTitleIdsByHost[target.host] = ids;
     return ids;
   }
@@ -3106,6 +3121,7 @@ Future<Widget?> _startChaseModePlayer({
     scheduleId = existingSchedule.id;
     createdByChase = false;
     baselineIds = const <String>{};
+    debugPrint('[tmhb:chase] reusing active scheduleId=$scheduleId');
   } else {
     final recResult = await _startCurrentLiveRecording(
       container: container,
@@ -3115,6 +3131,7 @@ Future<Widget?> _startChaseModePlayer({
       scheduleOwnerById: scheduleOwnerById,
     );
     if (!recResult.success || recResult.createdSchedule == null) {
+      debugPrint('[tmhb:chase] create schedule failed: ${recResult.message}');
       throw NasneError.validation('chase', recResult.message);
     }
     final created = recResult.createdSchedule!;
@@ -3122,13 +3139,16 @@ Future<Widget?> _startChaseModePlayer({
     scheduleId = created.id;
     createdByChase = true;
     baselineIds = await snapshotTitleIds(ownerReg);
+    debugPrint(
+      '[tmhb:chase] created scheduleId=$scheduleId baseline=${baselineIds.length}',
+    );
   }
 
   final ownerServices = container.read(deviceServicesProvider(ownerReg));
   DidlItem? matchedItem;
-  for (var poll = 0; poll < 12; poll++) {
+  for (var poll = 0; poll < 15; poll++) {
     if (poll > 0) {
-      await Future<void>.delayed(const Duration(milliseconds: 1500));
+      await Future<void>.delayed(const Duration(milliseconds: 1200));
     }
     if (!playerContext.mounted) {
       if (createdByChase) {
@@ -3139,17 +3159,29 @@ Future<Widget?> _startChaseModePlayer({
       return null;
     }
     try {
-      final doc = await ownerServices.metadata
-          .browse(MetadataService.allRecordingsContainer)
-          .timeout(const Duration(seconds: 6));
+      final doc = await _browseRecentRecordings(
+        ownerServices.metadata,
+        requestedCount: 20,
+      ).timeout(const Duration(seconds: 10));
       matchedItem = findMatchingChaseRecordingItem(
         doc.items,
         existingTitleIds: createdByChase ? baselineIds : const <String>{},
         expectedChannelName: channel.channelName,
         startedAfter: createdByChase ? startedAt : null,
       );
-      if (matchedItem != null) break;
-    } catch (_) {}
+      if (matchedItem != null) {
+        debugPrint(
+          '[tmhb:chase] matched item poll=$poll id=${matchedItem.id} '
+          'resCount=${matchedItem.res.length}',
+        );
+        break;
+      }
+      debugPrint(
+        '[tmhb:chase] poll=$poll items=${doc.items.length} not matched yet',
+      );
+    } catch (e) {
+      debugPrint('[tmhb:chase] poll=$poll browse failed: $e');
+    }
   }
 
   if (matchedItem == null) {
@@ -3193,11 +3225,37 @@ Future<Widget?> _startChaseModePlayer({
       ? (chaseTitle.mobileRes ?? chaseTitle.originalRes ?? chaseTitle.res.first)
       : (chaseTitle.originalRes ?? chaseTitle.mobileRes ?? chaseTitle.res.first);
   final actualUseMobile = primaryRes.quality == 'mobile';
-  final session = await ownerServices.playback.startPlayback(
-    chaseTitle,
-    primaryRes,
-    isChaseRecording: true,
-  );
+
+  late final PlaybackSession session;
+  for (var attempt = 0; ; attempt++) {
+    try {
+      session = await ownerServices.playback.startPlayback(
+        chaseTitle,
+        primaryRes,
+        isChaseRecording: true,
+      );
+      break;
+    } catch (e) {
+      debugPrint('[tmhb:chase] startPlayback attempt=$attempt failed: $e');
+      if (attempt >= 2 || !playerContext.mounted) {
+        if (createdByChase) {
+          try {
+            await ownerServices.schedules.deleteSchedule(scheduleId);
+          } catch (_) {}
+        }
+        rethrow;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 1500));
+      if (!playerContext.mounted) {
+        if (createdByChase) {
+          try {
+            await ownerServices.schedules.deleteSchedule(scheduleId);
+          } catch (_) {}
+        }
+        return null;
+      }
+    }
+  }
   if (!playerContext.mounted) {
     await session.stop();
     return null;

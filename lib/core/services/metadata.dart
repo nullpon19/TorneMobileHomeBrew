@@ -39,6 +39,36 @@ class DlnaMetadataService {
   static const String _serviceType =
       'urn:schemas-upnp-org:service:ContentDirectory:1';
 
+  /// Fetches at most one page ([requestedCount] entries starting at
+  /// [startingIndex]) via ContentDirectory Browse without walking all pages.
+  Future<DidlDocument> browsePage(
+    String objectId, {
+    int startingIndex = 0,
+    int requestedCount = 20,
+  }) async {
+    SoapServices.contentDirectory.action('Browse');
+    final resp = await _soap.call(
+      controlUrl: _controlUrl,
+      serviceType: _serviceType,
+      action: 'Browse',
+      args: {
+        'ObjectID': objectId,
+        'BrowseFlag': 'BrowseDirectChildren',
+        'Filter': '*',
+        'StartingIndex': '$startingIndex',
+        'RequestedCount': '$requestedCount',
+        'SortCriteria': '',
+      },
+    );
+    final result = resp.result;
+    if (result == null) {
+      throw NasneError.parse('soap:Browse', cause: 'missing Result');
+    }
+    return result.length >= _isolateDidlParseThreshold
+        ? await _parseDidlPageInIsolate(result)
+        : _parseDidlPage(result);
+  }
+
   Future<DidlDocument> browse(String objectId) async {
     SoapServices.contentDirectory.action('Browse');
     // A Browse can answer a partial page (the per-response cap
@@ -87,6 +117,17 @@ class CompositeMetadataService implements MetadataService {
 
   @override
   Future<DidlDocument> browse(String objectId) => _dlna.browse(objectId);
+
+  /// Fetches a single page via [DlnaMetadataService.browsePage].
+  Future<DidlDocument> browsePage(
+    String objectId, {
+    int startingIndex = 0,
+    int requestedCount = 20,
+  }) => _dlna.browsePage(
+    objectId,
+    startingIndex: startingIndex,
+    requestedCount: requestedCount,
+  );
 
   @override
   Future<EpgGuide> getProgrammeGuide(

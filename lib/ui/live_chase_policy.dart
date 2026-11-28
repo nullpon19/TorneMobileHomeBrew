@@ -165,8 +165,9 @@ String extractCanonicalTitleIdFromDidlId(String didlId) {
   return didlId;
 }
 
-/// Finds a newly started recording item in [items] by excluding pre-existing
-/// [existingTitleIds] and ensuring a playable video resource is present.
+/// Finds a newly started (or currently recording) item in [items] by excluding
+/// pre-existing [existingTitleIds] and ensuring a playable video resource is
+/// present.
 DidlItem? findMatchingChaseRecordingItem(
   List<DidlItem> items, {
   required Set<String> existingTitleIds,
@@ -174,6 +175,8 @@ DidlItem? findMatchingChaseRecordingItem(
   DateTime? startedAfter,
 }) {
   final normalizedChannel = expectedChannelName?.trim();
+  DidlItem? channelMatch;
+  DidlItem? inProgressFallback;
   DidlItem? fallback;
   for (final item in items) {
     final canonicalId = item.titleId ?? extractCanonicalTitleIdFromDidlId(item.id);
@@ -182,19 +185,38 @@ DidlItem? findMatchingChaseRecordingItem(
     }
     final hasPlayable = item.res.any(isPlayableVideoRes);
     if (!hasPlayable) continue;
-    if (startedAfter != null && item.date != null) {
+    final isInProgress = item.res.any(
+      (r) => isPlayableVideoRes(r) && r.duration == null,
+    );
+    // When joining an existing schedule without baseline IDs, skip ancient
+    // finished items whose dc:date is over 6 hours before startedAfter. For
+    // newly created chase recordings (!existingTitleIds.contains(canonicalId)),
+    // dc:date reflects the programme's scheduled start time rather than
+    // recording start time, so never exclude new IDs by dc:date.
+    if (existingTitleIds.isEmpty &&
+        !isInProgress &&
+        startedAfter != null &&
+        item.date != null) {
       final parsed = parseJstDateTime(item.date);
       if (parsed != null &&
-          parsed.isBefore(startedAfter.subtract(const Duration(minutes: 5)))) {
+          parsed.isBefore(startedAfter.subtract(const Duration(hours: 6)))) {
         continue;
       }
     }
-    if (normalizedChannel != null &&
+    final channelMatches =
+        normalizedChannel != null &&
         normalizedChannel.isNotEmpty &&
-        item.channelName?.trim() == normalizedChannel) {
+        item.channelName?.trim() == normalizedChannel;
+    if (isInProgress && channelMatches) {
       return item;
+    }
+    if (channelMatches) {
+      channelMatch ??= item;
+    }
+    if (isInProgress) {
+      inProgressFallback ??= item;
     }
     fallback ??= item;
   }
-  return fallback;
+  return channelMatch ?? inProgressFallback ?? fallback;
 }

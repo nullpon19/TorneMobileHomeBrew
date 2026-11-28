@@ -193,6 +193,7 @@ import '../core/core.dart';
 import '../core/dtcp/arib_ts_caption_tap.dart';
 import 'epg_genre.dart';
 import 'epg_title_badges.dart';
+import 'error_messages.dart';
 import 'format.dart';
 import 'jikkyo_momentum_graph.dart';
 import 'jikkyo_overlay.dart';
@@ -9089,7 +9090,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _chaseToggleInFlight = true;
     _closeOsd();
     _switchingChannelLabel =
-        enableChase ? '追いかけ再生に切り替え' : '通常Liveに切り替え';
+        enableChase ? '追いかけ再生モード' : '通常Live';
     _ringLog('chase_toggle', {'enable': enableChase});
 
     var sessionStopped = false;
@@ -9120,14 +9121,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         rethrow;
       }
     } catch (e) {
+      debugPrint('[tmhb:play] chase toggle failed: $e');
       _diag(DiagCategory.playback, 'player: chase toggle failed: $e');
+      _ringLog('chase_toggle_error', {'enable': enableChase, 'error': '$e'});
       if (!mounted) return;
+      final detail = userMessageForError(e);
       if (sessionStopped) {
         setState(() => _switchingChannel = false);
         _setStartError(
           enableChase
-              ? '追いかけ再生モードの開始に失敗しました。'
-              : '通常 Live 視聴への切り替えに失敗しました。',
+              ? '追いかけ再生モードの開始に失敗しました。\n$detail'
+              : '通常 Live 視聴への切り替えに失敗しました。\n$detail',
           allowAfterConflict: true,
         );
       } else {
@@ -10272,7 +10276,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                     const CircularProgressIndicator(color: Colors.white),
                     const SizedBox(height: 16),
                     Text(
-                      '${_switchingChannelLabel ?? '録画中のチャンネル'} に切り替えています…',
+                      '${_switchingChannelLabel ?? '録画中のチャンネル'}に切り替えています…',
                       style: const TextStyle(color: Colors.white, fontSize: 16),
                     ),
                   ],

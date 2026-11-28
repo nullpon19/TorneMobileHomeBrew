@@ -17,6 +17,29 @@ import 'package:tmhb/ui/live_chase_policy.dart';
 import 'package:tmhb/ui/player_cache_policy.dart';
 import 'package:tmhb/ui/player_screen.dart';
 
+class _FakeSoapTransport implements SoapTransport {
+  _FakeSoapTransport(this.onCall);
+
+  final Future<SoapResponse> Function(
+    Uri controlUrl,
+    String serviceType,
+    String action,
+    Map<String, String> args,
+  )
+  onCall;
+
+  @override
+  Duration get timeout => const Duration(seconds: 20);
+
+  @override
+  Future<SoapResponse> call({
+    required Uri controlUrl,
+    required String serviceType,
+    required String action,
+    Map<String, String> args = const {},
+  }) => onCall(controlUrl, serviceType, action, args);
+}
+
 Uint8List _buildSyntheticTsChunk({
   required int packetCount,
   int startPts90k = 90000,
@@ -272,6 +295,100 @@ void main() {
       expect(matched, isNotNull);
       expect(matched!.titleId, '1002');
       expect(extractCanonicalTitleIdFromDidlId(matched.id), '1002');
+    });
+
+    test('findMatchingChaseRecordingItem matches new recording whose dc:date is programme start (>5m before startedAfter)', () {
+      final matched = findMatchingChaseRecordingItem(
+        [
+          const DidlItem(
+            id: '0/video/all/pvr?id=1003',
+            parentId: '0/video/all',
+            title: 'Mid-programme Chase',
+            channelName: 'Station B',
+            date: '2026-11-28T09:15:00+09:00',
+            res: [
+              TitleRes(
+                url: 'http://example.invalid/pvr?id=1003&quality=mobile',
+                protocolInfo: 'http-get:*:application/x-dtcp1:DLNA.ORG_OP=10',
+                quality: 'mobile',
+              ),
+            ],
+          ),
+        ],
+        existingTitleIds: const {'1001'},
+        expectedChannelName: 'Station B',
+        startedAfter: DateTime.parse('2026-11-28T10:00:00+09:00'),
+      );
+      expect(matched, isNotNull);
+      expect(extractCanonicalTitleIdFromDidlId(matched!.id), '1003');
+    });
+
+    test('findMatchingChaseRecordingItem prefers in-progress item (duration == null) when joining existing recording', () {
+      final matched = findMatchingChaseRecordingItem(
+        [
+          const DidlItem(
+            id: '0/video/all/pvr?id=1001',
+            parentId: '0/video/all',
+            title: 'Finished Earlier Show',
+            channelName: 'Station B',
+            date: '2026-11-28T09:30:00+09:00',
+            res: [
+              TitleRes(
+                url: 'http://example.invalid/pvr?id=1001&quality=mobile',
+                protocolInfo: 'http-get:*:application/x-dtcp1:DLNA.ORG_OP=10',
+                quality: 'mobile',
+                duration: Duration(minutes: 30),
+              ),
+            ],
+          ),
+          const DidlItem(
+            id: '0/video/all/pvr?id=1004',
+            parentId: '0/video/all',
+            title: 'Live In-Progress Recording',
+            channelName: 'Station B',
+            date: '2026-11-28T10:00:00+09:00',
+            res: [
+              TitleRes(
+                url: 'http://example.invalid/pvr?id=1004&quality=mobile',
+                protocolInfo: 'http-get:*:application/x-dtcp1:DLNA.ORG_OP=10',
+                quality: 'mobile',
+              ),
+            ],
+          ),
+        ],
+        existingTitleIds: const <String>{},
+        expectedChannelName: 'Station B',
+        startedAfter: DateTime.parse('2026-11-28T10:15:00+09:00'),
+      );
+      expect(matched, isNotNull);
+      expect(extractCanonicalTitleIdFromDidlId(matched!.id), '1004');
+    });
+
+    test('DlnaMetadataService.browsePage fetches single page with requestedCount', () async {
+      var calls = 0;
+      Map<String, String>? seenArgs;
+      final dlna = DlnaMetadataService(
+        soap: _FakeSoapTransport((url, svc, action, args) async {
+          calls++;
+          seenArgs = args;
+          return const SoapResponse({
+            'Result':
+                '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+                'xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                '<item id="0/video/all/pvr?id=2001" parentID="0/video/all" restricted="1">'
+                '<dc:title>Page Item</dc:title></item></DIDL-Lite>',
+            'NumberReturned': '1',
+            'TotalMatches': '500',
+          });
+        }),
+        controlUrl: Uri.parse('http://example.invalid/cd'),
+      );
+      final doc = await dlna.browsePage('0/video/all', requestedCount: 20);
+      expect(calls, 1);
+      expect(seenArgs?['RequestedCount'], '20');
+      expect(seenArgs?['StartingIndex'], '0');
+      expect(doc.items, hasLength(1));
+      expect(doc.items.single.id, '0/video/all/pvr?id=2001');
     });
 
     test('LiveTsContinuityAligner tracks emittedDurationSeconds across segments', () {
