@@ -22,6 +22,7 @@ import 'epg_hidden_genres_screen.dart';
 import 'error_messages.dart';
 import 'format.dart';
 import 'jikkyo_settings_screen.dart';
+import 'live_chase_policy.dart';
 import 'player_cache_policy.dart';
 import 'subtitle_settings_screen.dart';
 import 'widgets.dart';
@@ -56,6 +57,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final storeDir = ref.watch(storeDirectoryProvider);
     final recordedBufferSeconds = ref.watch(recordedBufferSecondsProvider);
     final liveBufferSeconds = ref.watch(liveBufferSecondsProvider);
+    final chaseRetentionPolicy = ref.watch(
+      chaseRecordingRetentionPolicyProvider,
+    );
     final videoHwdecMode = ref.watch(videoHwdecModeProvider);
     final startupTab = ref.watch(startupTabPreferenceProvider);
     final dlnaServers = ref.watch(dlnaServersProvider);
@@ -422,6 +426,25 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               onSelected: (value) =>
                   ref.read(recordedBufferSecondsProvider.notifier).set(value),
             ),
+          ),
+          ListTile(
+            title: const Text('追いかけ再生終了時の録画の扱い'),
+            subtitle: Text(
+              '設定: ${chaseRetentionPolicy.label}'
+              '（${chaseRetentionPolicy.description}）',
+            ),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  chaseRetentionPolicy.shortLabel,
+                  style: Theme.of(context).textTheme.labelLarge,
+                ),
+                const SizedBox(width: 4),
+                const Icon(Icons.chevron_right),
+              ],
+            ),
+            onTap: () => _pickChaseRetentionPolicy(chaseRetentionPolicy),
           ),
           ListTile(
             title: const Text('映像デコード方式'),
@@ -898,6 +921,39 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     );
     if (chosen != null && mounted) {
       await onSelected(chosen);
+    }
+  }
+
+  Future<void> _pickChaseRetentionPolicy(
+    ChaseRecordingRetentionPolicy current,
+  ) async {
+    final chosen = await showDialog<ChaseRecordingRetentionPolicy>(
+      context: context,
+      builder: (dialogContext) => SimpleDialog(
+        title: const Text('追いかけ再生終了時の録画の扱い'),
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+            child: Text(
+              '視聴中に「追いかけ再生モード」へ切り替えて自動録画した番組を、終了やチャンネル切替時にどう扱うか選びます。',
+              style: Theme.of(dialogContext).textTheme.bodySmall,
+            ),
+          ),
+          for (final policy in ChaseRecordingRetentionPolicy.values)
+            _BufferOptionTile(
+              label: policy.label,
+              subtitleText: policy.description,
+              isRecommended: policy == ChaseRecordingRetentionPolicy.ask,
+              badge: policy == ChaseRecordingRetentionPolicy.ask ? '既定' : null,
+              selected: policy == current,
+              autofocus: policy == current,
+              onTap: () => Navigator.of(dialogContext).pop(policy),
+            ),
+        ],
+      ),
+    );
+    if (chosen != null && mounted) {
+      await ref.read(chaseRecordingRetentionPolicyProvider.notifier).set(chosen);
     }
   }
 

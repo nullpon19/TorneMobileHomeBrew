@@ -8048,6 +8048,19 @@ void main() {
               preBufferTargetSeconds: 10,
               preBufferCurrentSeconds: 2.0,
             ),
+            isFalse,
+          );
+          expect(
+            shouldLatchInitialPlaybackStarted(
+              hasVideoFrame: true,
+              playingNow: true,
+              buffering: true,
+              positionAtFirstFrame: const Duration(seconds: 2),
+              currentPosition: const Duration(seconds: 3),
+              preBufferTargetSeconds: 10,
+              preBufferCurrentSeconds: 2.0,
+              cacheFull: true,
+            ),
             isTrue,
           );
 

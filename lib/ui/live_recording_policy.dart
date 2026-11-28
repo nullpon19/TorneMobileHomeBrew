@@ -216,11 +216,13 @@ class LiveRecordingActionResult {
     required this.success,
     required this.message,
     this.updatedSchedules,
+    this.createdSchedule,
   });
 
   final bool success;
   final String message;
   final List<RecordSchedule>? updatedSchedules;
+  final RecordSchedule? createdSchedule;
 }
 
 /// Builds a [NewRecordSchedule] to immediately record the live programme

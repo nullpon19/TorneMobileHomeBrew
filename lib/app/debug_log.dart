@@ -124,7 +124,11 @@ class FileDebugLogSink {
   Future<void> _prune(Directory dir) async {
     final files = <File>[];
     await for (final entity in dir.list()) {
-      if (entity is File && entity.path.endsWith('.log')) files.add(entity);
+      if (entity is File &&
+          entity.uri.pathSegments.last.startsWith('tmhb-debug-') &&
+          entity.path.endsWith('.log')) {
+        files.add(entity);
+      }
     }
     final stats = <File, FileStat>{};
     var total = 0;

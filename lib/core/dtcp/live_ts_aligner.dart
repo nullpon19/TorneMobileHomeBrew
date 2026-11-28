@@ -51,6 +51,7 @@ class LiveTsContinuityAligner {
 
   int _ptsOffset90k = 0;
   int? _maxEmittedPts90k;
+  int _accumulatedDuration90k = 0;
   int _ttsOffset30 = 0;
   int? _lastEmittedTts30;
 
@@ -64,6 +65,9 @@ class LiveTsContinuityAligner {
 
   /// Active 90 kHz timestamp offset applied to incoming PCR/PTS/DTS values.
   int get currentPtsOffset90k => _ptsOffset90k;
+
+  /// Total monotonic media duration emitted across all segments since [reset].
+  double get emittedDurationSeconds => _accumulatedDuration90k / 90000.0;
 
   /// Clears all state for a brand-new stream (e.g. [DtcpProxy.resetToLiveEdge]).
   void reset() {
@@ -80,6 +84,7 @@ class LiveTsContinuityAligner {
     _discontinuityEmittedPids.clear();
     _ptsOffset90k = 0;
     _maxEmittedPts90k = null;
+    _accumulatedDuration90k = 0;
     _ttsOffset30 = 0;
     _lastEmittedTts30 = null;
     _pendingRebasePackets.clear();
@@ -554,6 +559,7 @@ class LiveTsContinuityAligner {
     // Accept normal forward progression (including B-frame jumps up to 200s
     // without letting wrap/corruption jump backwards).
     if (forwardDelta > 0 && forwardDelta < 18000000) {
+      _accumulatedDuration90k += forwardDelta;
       _maxEmittedPts90k = math.max(0, pts90k) & _ptsMask33;
     }
   }

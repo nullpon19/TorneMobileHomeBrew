@@ -1,0 +1,425 @@
+/// Phase 1 (live pre-buffer latch, startup preload race, ring log, proxy retry)
+/// and Phase 2 (chase playback retention policy, instability detector, chase
+/// TimeSeekRange proxy reconnect, TS aligner duration) regression tests.
+library;
+
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tmhb/app/bootstrap.dart';
+import 'package:tmhb/app/debug_log.dart';
+import 'package:tmhb/app/log_share.dart';
+import 'package:tmhb/app/playback_event_ring_log.dart';
+import 'package:tmhb/app/providers.dart';
+import 'package:tmhb/core/core.dart';
+import 'package:tmhb/ui/live_chase_policy.dart';
+import 'package:tmhb/ui/player_cache_policy.dart';
+import 'package:tmhb/ui/player_screen.dart';
+
+Uint8List _buildSyntheticTsChunk({
+  required int packetCount,
+  int startPts90k = 90000,
+  int step90k = 3000,
+}) {
+  const pktSize = 188;
+  final out = Uint8List(packetCount * pktSize);
+  for (var i = 0; i < packetCount; i++) {
+    final base = i * pktSize;
+    out[base] = 0x47;
+    out[base + 1] = 0x41; // PUSI + PID 0x100
+    out[base + 2] = 0x00;
+    out[base + 3] = 0x10; // payload only
+    // PES header with PTS only
+    out[base + 4] = 0x00;
+    out[base + 5] = 0x00;
+    out[base + 6] = 0x01;
+    out[base + 7] = 0xE0; // video stream
+    out[base + 8] = 0x00;
+    out[base + 9] = 0x00;
+    out[base + 10] = 0x80;
+    out[base + 11] = 0x80; // PTS flag
+    out[base + 12] = 0x05;
+    final pts = (startPts90k + i * step90k) & 0x1FFFFFFFF;
+    out[base + 13] = 0x21 | (((pts >> 30) & 0x07) << 1);
+    out[base + 14] = (pts >> 22) & 0xFF;
+    out[base + 15] = 0x01 | (((pts >> 15) & 0x7F) << 1);
+    out[base + 16] = (pts >> 7) & 0xFF;
+    out[base + 17] = 0x01 | ((pts & 0x7F) << 1);
+  }
+  return out;
+}
+
+Future<List<int>> _readAllBytes(HttpClientResponse response) async {
+  final out = <int>[];
+  await for (final chunk in response) {
+    out.addAll(chunk);
+  }
+  return out;
+}
+
+void main() {
+  group('Startup playback settings preload (race elimination)', () {
+    test('loadInitialPlaybackSettings restores buffer & retention synchronously into container', () async {
+      final dir = await Directory.systemTemp.createTemp('tmhb_preload_test');
+      addTearDown(() => dir.delete(recursive: true));
+
+      final kv = JsonFileKeyValueStore(File('${dir.path}/$keyValueFileName'));
+      await kv.write(LiveBufferSecondsNotifier.storageKey, '180');
+      await kv.write(RecordedBufferSecondsNotifier.storageKey, '600');
+      await kv.write(
+        ChaseRecordingRetentionPolicyNotifier.storageKey,
+        ChaseRecordingRetentionPolicy.autoDelete.storageValue,
+      );
+
+      final preloaded = await loadInitialPlaybackSettings(dir);
+      expect(preloaded.liveBufferSeconds, 180);
+      expect(preloaded.recordedBufferSeconds, 600);
+      expect(
+        preloaded.chaseRetentionPolicy,
+        ChaseRecordingRetentionPolicy.autoDelete,
+      );
+
+      final container = fileStoreContainer(
+        dir,
+        initialPlaybackSettings: preloaded,
+      );
+      addTearDown(container.dispose);
+
+      // Immediate synchronous read must return 180 (not 0).
+      expect(container.read(liveBufferSecondsProvider), 180);
+      expect(container.read(recordedBufferSecondsProvider), 600);
+      expect(
+        container.read(chaseRecordingRetentionPolicyProvider),
+        ChaseRecordingRetentionPolicy.autoDelete,
+      );
+    });
+
+    test('loadInitialPlaybackSettings defaults invalid/missing entries safely', () async {
+      final dir = await Directory.systemTemp.createTemp('tmhb_preload_def');
+      addTearDown(() => dir.delete(recursive: true));
+
+      final kv = JsonFileKeyValueStore(File('${dir.path}/$keyValueFileName'));
+      await kv.write(LiveBufferSecondsNotifier.storageKey, '9999');
+      await kv.write(ChaseRecordingRetentionPolicyNotifier.storageKey, 'bad');
+
+      final preloaded = await loadInitialPlaybackSettings(dir);
+      expect(preloaded.liveBufferSeconds, defaultLiveBufferSeconds);
+      expect(preloaded.recordedBufferSeconds, defaultRecordedBufferSeconds);
+      expect(
+        preloaded.chaseRetentionPolicy,
+        ChaseRecordingRetentionPolicy.ask,
+      );
+    });
+  });
+
+  group('Always-on PlaybackEventRingLog', () {
+    test('writes bounded ring log under debug_logs and survives FileDebugLogSink pruning', () async {
+      final dir = await Directory.systemTemp.createTemp('tmhb_ringlog_test');
+      addTearDown(() => dir.delete(recursive: true));
+
+      final ring = PlaybackEventRingLog(dir, maxLines: 5, maxBytes: 4096);
+      for (var i = 0; i < 8; i++) {
+        ring.record('open', {'seq': i, 'target': 180});
+      }
+      await ring.flush();
+
+      final content = await ring.logFile.readAsString();
+      final lines = content.trim().split('\n');
+      expect(lines, hasLength(5));
+      expect(lines.first, contains('seq=3'));
+      expect(lines.last, contains('seq=7'));
+
+      final debugSink = FileDebugLogSink(
+        dir,
+        maxFiles: 1,
+        maxFileBytes: 120,
+        maxTotalBytes: 1 << 20,
+      );
+      for (var i = 0; i < 12; i++) {
+        debugSink.write(DiagCategory.playback, 'debug entry $i ${'a' * 30}');
+      }
+      await debugSink.flush();
+
+      expect(await ring.logFile.exists(), isTrue);
+      final collected = await collectDebugLogFiles(dir);
+      expect(
+        collected.any((f) => f.path.endsWith('playback_events.log')),
+        isTrue,
+      );
+    });
+  });
+
+  group('Pre-buffer latch anti-15s-drop guard', () {
+    test('does not latch pre-buffering early when position advances before target seconds', () {
+      expect(
+        shouldLatchInitialPlaybackStarted(
+          hasVideoFrame: true,
+          playingNow: true,
+          buffering: false,
+          positionAtFirstFrame: Duration.zero,
+          currentPosition: const Duration(seconds: 15),
+          preBufferTargetSeconds: 180,
+          preBufferCurrentSeconds: 15.0,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldLatchInitialPlaybackStarted(
+          hasVideoFrame: true,
+          playingNow: true,
+          buffering: false,
+          positionAtFirstFrame: Duration.zero,
+          currentPosition: const Duration(seconds: 180),
+          preBufferTargetSeconds: 180,
+          preBufferCurrentSeconds: 179.5,
+        ),
+        isTrue,
+      );
+      expect(
+        shouldLatchInitialPlaybackStarted(
+          hasVideoFrame: true,
+          playingNow: true,
+          buffering: true,
+          preBufferTargetSeconds: 180,
+          preBufferCurrentSeconds: 20.0,
+          cacheFull: true,
+        ),
+        isTrue,
+      );
+    });
+  });
+
+  group('Chase playback policies & models', () {
+    test('LiveInstabilityDetector triggers at threshold within sliding window and honors dismiss', () {
+      final detector = LiveInstabilityDetector(
+        window: const Duration(seconds: 90),
+        threshold: 2,
+      );
+      final t0 = DateTime.utc(2026, 11, 28, 10, 0, 0);
+      expect(detector.recordEvent(t0), isFalse);
+      // Outside 90s window -> resets count to 1.
+      expect(detector.recordEvent(t0.add(const Duration(seconds: 95))), isFalse);
+      // Within 90s of previous -> triggers once.
+      expect(
+        detector.recordEvent(t0.add(const Duration(seconds: 120))),
+        isTrue,
+      );
+      expect(detector.suggested, isTrue);
+      // Subsequent event does not re-trigger.
+      expect(
+        detector.recordEvent(t0.add(const Duration(seconds: 125))),
+        isFalse,
+      );
+
+      detector.reset();
+      detector.dismiss();
+      expect(detector.recordEvent(t0), isFalse);
+      expect(detector.recordEvent(t0.add(const Duration(seconds: 5))), isFalse);
+    });
+
+    test('PendingChaseCleanupEntry JSON encode/decode round-trips safely', () {
+      final encoded = PendingChaseCleanupEntry.encodeList([
+        const PendingChaseCleanupEntry(
+          host: 'nasne-a.local',
+          scheduleId: 'sched-1',
+          titleId: 'title-1',
+          createdAtIso: '2026-11-28T10:00:00Z',
+        ),
+      ]);
+      final decoded = PendingChaseCleanupEntry.decodeList(encoded);
+      expect(decoded, hasLength(1));
+      expect(decoded.single.host, 'nasne-a.local');
+      expect(decoded.single.scheduleId, 'sched-1');
+      expect(decoded.single.titleId, 'title-1');
+      expect(PendingChaseCleanupEntry.decodeList('not-json'), isEmpty);
+    });
+
+    test('findMatchingChaseRecordingItem excludes baseline IDs and extracts titleId', () {
+      final matched = findMatchingChaseRecordingItem(
+        [
+          const DidlItem(
+            id: '0/video/all/pvr?id=1001',
+            parentId: '0/video/all',
+            title: 'Old Recording',
+            channelName: 'Station A',
+            res: [
+              TitleRes(
+                url: 'http://example.invalid/pvr?id=1001&quality=mobile',
+                protocolInfo: 'http-get:*:application/x-dtcp1:DLNA.ORG_OP=10',
+                quality: 'mobile',
+              ),
+            ],
+          ),
+          const DidlItem(
+            id: '0/video/all/pvr?id=1002',
+            parentId: '0/video/all',
+            title: 'New Chase Recording',
+            channelName: 'Station B',
+            date: '2026-11-28T10:01:00+09:00',
+            res: [
+              TitleRes(
+                url: 'http://example.invalid/pvr?id=1002&quality=mobile',
+                protocolInfo: 'http-get:*:application/x-dtcp1:DLNA.ORG_OP=10',
+                quality: 'mobile',
+              ),
+            ],
+          ),
+        ],
+        existingTitleIds: const {'1001'},
+        expectedChannelName: 'Station B',
+      );
+      expect(matched, isNotNull);
+      expect(matched!.titleId, '1002');
+      expect(extractCanonicalTitleIdFromDidlId(matched.id), '1002');
+    });
+
+    test('LiveTsContinuityAligner tracks emittedDurationSeconds across segments', () {
+      final aligner = LiveTsContinuityAligner();
+      final chunk1 = _buildSyntheticTsChunk(
+        packetCount: 10,
+        startPts90k: 90000,
+        step90k: 9000, // 0.1s per packet -> 0.9s span
+      );
+      final out1 = aligner.process(chunk1);
+      expect(out1.length, chunk1.length);
+      expect(aligner.emittedDurationSeconds, closeTo(0.9, 0.01));
+
+      aligner.beginNewSegment();
+      final chunk2 = _buildSyntheticTsChunk(
+        packetCount: 6,
+        startPts90k: 0,
+        step90k: 9000, // 0.5s span + 0.1s reconnect gap
+      );
+      final out2 = aligner.process(chunk2);
+      expect(out2.length, chunk2.length);
+      expect(aligner.emittedDurationSeconds, greaterThan(1.3));
+    });
+  });
+
+  group('DtcpProxy retry recovery & chase TimeSeekRange reconnect', () {
+    test('requestNo > 1 retries cleanly instead of sticky 502 after initial failure', () async {
+      var upstreamAttempt = 0;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      final payload = Uint8List.fromList(List.generate(188 * 4, (i) => i & 0xFF));
+      server.listen((req) async {
+        upstreamAttempt++;
+        if (upstreamAttempt <= 2) {
+          req.response.statusCode = HttpStatus.serviceUnavailable;
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = HttpStatus.ok;
+        req.response.add(payload);
+        await req.response.close();
+      });
+
+      var reauthCount = 0;
+      final fetcher = DtcpMediaFetcher(headRetryDelays: const []);
+      addTearDown(fetcher.close);
+      final proxy = await DtcpProxy.start(
+        contentUrl: Uri.parse('http://127.0.0.1:${server.port}/live'),
+        keyForLabel: (_) async => Uint8List(16),
+        fetcher: fetcher,
+        isLive: true,
+        isEncrypted: false,
+        autoReconnect: true,
+        maxInitialReconnectAttempts: 1,
+        reconnectBackoff: const [Duration(milliseconds: 20)],
+        onReauthenticate: () async {
+          reauthCount++;
+        },
+      );
+      addTearDown(proxy.stop);
+
+      // Wait for initial pump attempts (1 + 1 = 2) to finish and close queue with error.
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+
+      final client = HttpClient();
+      addTearDown(client.close);
+
+      // First downstream request hits sticky 502 because initial start failed.
+      final req1 = await client.getUrl(proxy.uri);
+      final resp1 = await req1.close();
+      await resp1.drain<void>();
+      expect(resp1.statusCode, HttpStatus.badGateway);
+
+      // Explicit retry via resetToLiveEdge(forceReauthenticate: true) + request #2 succeeds!
+      await proxy.resetToLiveEdge(forceReauthenticate: true);
+      expect(reauthCount, greaterThanOrEqualTo(1));
+      final req2 = await client.getUrl(proxy.uri);
+      final resp2 = await req2.close();
+      expect(resp2.statusCode, HttpStatus.ok);
+      final bytes = <int>[];
+      await for (final chunk in resp2) {
+        bytes.addAll(chunk);
+        if (bytes.length >= payload.length) break;
+      }
+      expect(bytes.sublist(0, payload.length), payload);
+    });
+
+    test('chase recording proxy reconnects via TimeSeekRange and stops on empty EOFs', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      final seenTimeSeekHeaders = <String?>[];
+      final seg1 = _buildSyntheticTsChunk(
+        packetCount: 6,
+        startPts90k: 0,
+        step90k: 18000, // 0.2s per packet => 1.0s duration
+      );
+      final seg2 = _buildSyntheticTsChunk(
+        packetCount: 4,
+        startPts90k: 90000,
+        step90k: 18000,
+      );
+      var callNo = 0;
+      server.listen((req) async {
+        callNo++;
+        seenTimeSeekHeaders.add(req.headers.value('TimeSeekRange.dlna.org'));
+        req.response.statusCode = HttpStatus.ok;
+        if (callNo == 1) {
+          req.response.add(seg1);
+        } else if (callNo == 2) {
+          req.response.headers.set(
+            'TimeSeekRange.dlna.org',
+            'npt=1.000-*/*',
+            preserveHeaderCase: true,
+          );
+          req.response.add(seg2);
+        }
+        // callNo >= 3 returns empty body (simulating finished recording EOF).
+        await req.response.close();
+      });
+
+      final fetcher = DtcpMediaFetcher(headRetryDelays: const []);
+      addTearDown(fetcher.close);
+      final proxy = await DtcpProxy.start(
+        contentUrl: Uri.parse('http://127.0.0.1:${server.port}/chase'),
+        keyForLabel: (_) async => Uint8List(16),
+        fetcher: fetcher,
+        isLive: false,
+        isChaseRecording: true,
+        isEncrypted: false,
+        supportsTimeSeek: true,
+        autoReconnect: true,
+        reconnectBackoff: const [Duration(milliseconds: 20)],
+      );
+      addTearDown(proxy.stop);
+
+      final client = HttpClient();
+      addTearDown(client.close);
+      final req = await client.getUrl(proxy.uri);
+      final resp = await req.close();
+      expect(resp.statusCode, HttpStatus.ok);
+      final received = await _readAllBytes(resp);
+
+      expect(received.length, seg1.length + seg2.length);
+      expect(seenTimeSeekHeaders.length, greaterThanOrEqualTo(3));
+      expect(seenTimeSeekHeaders[0], isNull);
+      expect(seenTimeSeekHeaders[1], startsWith('npt='));
+    });
+  });
+}

@@ -220,9 +220,15 @@ abstract interface class StreamDiagnosticMetrics {
 
 /// Optional live-edge flush hook exposed by a loopback [PlaybackSession] so the
 /// player can discard paused backlog and reconnect upstream at the latest
-/// broadcast edge without redoing DTCP-IP AKE.
+/// broadcast edge without redoing DTCP-IP AKE unless [forceReauthenticate] is set.
 abstract interface class LiveEdgeResettable {
-  Future<void> resetToLiveEdge();
+  Future<void> resetToLiveEdge({bool forceReauthenticate = false});
+}
+
+/// Optional playback position sink for chase-recording sessions so background
+/// reconnects know the latest player timestamp when TS duration data is sparse.
+abstract interface class ChasePositionTrackable {
+  void updatePlaybackPosition(Duration position);
 }
 
 /// Optional DLNA `TimeSeekRange` controller for chunked recorded streams that
@@ -247,10 +253,13 @@ abstract interface class PlaybackEngine {
   bool get isSupported;
 
   /// Starts playback of [title] via [res] and returns the live
-  /// session. The v1 stub always throws a NasneError of category
-  /// `unsupported`; the DTCP-IP engine throws `validation` when no
-  /// credential pair has been imported.
-  Future<PlaybackSession> startPlayback(RecordedTitle title, TitleRes res);
+  /// session. When [isChaseRecording] is `true`, starts in streaming chase mode
+  /// using DLNA time-seek reconnects for an in-progress recording.
+  Future<PlaybackSession> startPlayback(
+    RecordedTitle title,
+    TitleRes res, {
+    bool isChaseRecording = false,
+  });
 
   /// Starts live viewing of [channel] via [res] (plan 39): the
   /// same DTCP-IP path as a recording, against the channel's

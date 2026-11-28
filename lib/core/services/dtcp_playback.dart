@@ -200,20 +200,26 @@ class DtcpPlaybackEngine implements PlaybackEngine {
   Future<bool> get hasCredentials => credentialStore.hasCredentials;
 
   @override
-  Future<PlaybackSession> startPlayback(RecordedTitle title, TitleRes res) {
+  Future<PlaybackSession> startPlayback(
+    RecordedTitle title,
+    TitleRes res, {
+    bool isChaseRecording = false,
+  }) {
     diag(
       DiagCategory.playback,
-      'start: title=${title.title}; '
+      'start: title=${title.title}; chase=$isChaseRecording; '
       'res quality=${res.quality ?? '(none)'}; '
       'credentials -> HEAD -> AKE -> proxy',
     );
     // Recorded content is seekable when the res carries both the
-    // plaintext size and the duration (plan 61); the proxy falls
-    // back to the unseekable stream when either is missing.
+    // plaintext size and the duration (plan 61); in chase mode (an active
+    // in-progress recording whose size/duration grow continuously), keep the
+    // proxy in unfixed-length chunked mode with TimeSeekRange reconnects.
     return _start(
       res,
-      seekTotalBytes: res.cleartextSize,
-      seekTotalDuration: res.duration,
+      seekTotalBytes: isChaseRecording ? null : res.cleartextSize,
+      seekTotalDuration: isChaseRecording ? null : res.duration,
+      isChaseRecording: isChaseRecording,
     );
   }
 
@@ -251,6 +257,7 @@ class DtcpPlaybackEngine implements PlaybackEngine {
     int? seekTotalBytes,
     Duration? seekTotalDuration,
     bool isLive = false,
+    bool isChaseRecording = false,
   }) async {
     final stopwatch = Stopwatch()..start();
     var stage = 'credentials';
@@ -259,10 +266,11 @@ class DtcpPlaybackEngine implements PlaybackEngine {
     final isEncrypted = _isEncryptedProtocol(res.protocolInfo);
     final supportsTimeSeek =
         !isLive &&
-        (seekTotalBytes == null || seekTotalBytes <= 0) &&
-        seekTotalDuration != null &&
-        seekTotalDuration > Duration.zero &&
-        _supportsDlnaTimeSeek(res.protocolInfo);
+        _supportsDlnaTimeSeek(res.protocolInfo) &&
+        (isChaseRecording ||
+            ((seekTotalBytes == null || seekTotalBytes <= 0) &&
+                seekTotalDuration != null &&
+                seekTotalDuration > Duration.zero));
     try {
       final contentUrl = Uri.parse(res.url);
       PlaybackKeySource? keySource;
@@ -331,6 +339,7 @@ class DtcpPlaybackEngine implements PlaybackEngine {
             ? androidProxyWindowCapBytes
             : null,
         isLive: isLive,
+        isChaseRecording: isChaseRecording,
         isEncrypted: isEncrypted,
         supportsTimeSeek: supportsTimeSeek,
         autoReconnect: autoReconnect,
@@ -412,7 +421,8 @@ class _DtcpPlaybackSession
   double? get firstStreamPtsSeconds => _proxy.firstStreamPtsSeconds;
 
   @override
-  Future<void> resetToLiveEdge() => _proxy.resetToLiveEdge();
+  Future<void> resetToLiveEdge({bool forceReauthenticate = false}) =>
+      _proxy.resetToLiveEdge(forceReauthenticate: forceReauthenticate);
 
   @override
   Future<void> stop() async {
@@ -431,7 +441,7 @@ class _DtcpPlaybackSession
 }
 
 class _TimeSeekableDtcpPlaybackSession extends _DtcpPlaybackSession
-    implements TimeSeekableSession {
+    implements TimeSeekableSession, ChasePositionTrackable {
   _TimeSeekableDtcpPlaybackSession(
     super.proxy,
     super.keySource,
@@ -443,4 +453,8 @@ class _TimeSeekableDtcpPlaybackSession extends _DtcpPlaybackSession
 
   @override
   Future<void> seekToTime(Duration target) => _proxy.seekToTime(target);
+
+  @override
+  void updatePlaybackPosition(Duration position) =>
+      _proxy.updatePlaybackPosition(position);
 }

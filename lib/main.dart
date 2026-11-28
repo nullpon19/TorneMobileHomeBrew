@@ -34,6 +34,9 @@ Future<void> main() async {
   // files before anything reads the stores (plan 96).
   await migrateLegacyKeyValueFiles(storeDirectory);
   final initialStartupTab = await loadInitialStartupTab(storeDirectory);
+  final initialPlaybackSettings = await loadInitialPlaybackSettings(
+    storeDirectory,
+  );
   final tempDir = await getTemporaryDirectory();
   final mpvCacheDir = Directory('${tempDir.path}/mpv_cache');
   try {
@@ -60,6 +63,7 @@ Future<void> main() async {
     androidSdkInt: androidSdkInt,
     defaultUiControlMode: defaultUiControlMode,
     initialStartupTab: initialStartupTab,
+    initialPlaybackSettings: initialPlaybackSettings,
   );
   // App lifecycle transitions go to the debug log (plan 36), so a
   // field log shows when the process was suspended and resumed

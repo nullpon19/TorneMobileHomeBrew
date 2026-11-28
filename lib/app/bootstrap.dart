@@ -11,6 +11,8 @@ import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/core.dart';
+import '../ui/live_chase_policy.dart';
+import '../ui/player_cache_policy.dart';
 import 'providers.dart';
 import 'ui_control_mode.dart';
 
@@ -22,6 +24,59 @@ const channelLogoCacheFileName = 'channel_logo_cache.json';
 const epgCacheFileName = 'epg_cache.json';
 const srmFileName = 'dtcp_srm.json';
 const debugLogsDirectoryName = 'debug_logs';
+
+/// Preloaded persisted playback settings loaded synchronously before building
+/// the app's [ProviderContainer].
+class InitialPlaybackSettings {
+  const InitialPlaybackSettings({
+    this.liveBufferSeconds = defaultLiveBufferSeconds,
+    this.recordedBufferSeconds = defaultRecordedBufferSeconds,
+    this.chaseRetentionPolicy = ChaseRecordingRetentionPolicy.ask,
+  });
+
+  final int liveBufferSeconds;
+  final int recordedBufferSeconds;
+  final ChaseRecordingRetentionPolicy chaseRetentionPolicy;
+}
+
+/// Reads persisted buffer and chase retention settings before
+/// [fileStoreContainer] is constructed so opening playback immediately after
+/// startup never falls back to default 0s due to async key-value read latency.
+Future<InitialPlaybackSettings> loadInitialPlaybackSettings(
+  Directory storeDirectory,
+) async {
+  try {
+    final store = JsonFileKeyValueStore(
+      File('${storeDirectory.path}/$keyValueFileName'),
+    );
+    final entries = await store.readAll();
+    final rawLive = int.tryParse(
+      entries[LiveBufferSecondsNotifier.storageKey] ?? '',
+    );
+    final liveBufferSeconds =
+        (rawLive != null && liveBufferOptionsSeconds.contains(rawLive))
+        ? rawLive
+        : defaultLiveBufferSeconds;
+    final rawRecorded = int.tryParse(
+      entries[RecordedBufferSecondsNotifier.storageKey] ?? '',
+    );
+    final recordedBufferSeconds =
+        (rawRecorded != null &&
+            recordedBufferOptionsSeconds.contains(rawRecorded))
+        ? rawRecorded
+        : defaultRecordedBufferSeconds;
+    final chaseRetentionPolicy = ChaseRecordingRetentionPolicy.fromStorage(
+      entries[ChaseRecordingRetentionPolicyNotifier.storageKey],
+    );
+    return InitialPlaybackSettings(
+      liveBufferSeconds: liveBufferSeconds,
+      recordedBufferSeconds: recordedBufferSeconds,
+      chaseRetentionPolicy: chaseRetentionPolicy,
+    );
+  } catch (_) {
+    return const InitialPlaybackSettings();
+  }
+}
 
 /// Reads the persisted startup tab before `fileStoreContainer` is constructed
 /// so the first frame opens on the user's chosen screen.
@@ -56,6 +111,8 @@ ProviderContainer fileStoreContainer(
   int? androidSdkInt,
   UiControlMode? defaultUiControlMode,
   StartupTabPreference initialStartupTab = StartupTabPreference.home,
+  InitialPlaybackSettings initialPlaybackSettings =
+      const InitialPlaybackSettings(),
 }) {
   File file(String name) => File('${storeDirectory.path}/$name');
   return ProviderContainer(
@@ -80,6 +137,15 @@ ProviderContainer fileStoreContainer(
       ),
       storeDirectoryProvider.overrideWithValue(storeDirectory),
       initialStartupTabProvider.overrideWithValue(initialStartupTab),
+      initialLiveBufferSecondsProvider.overrideWithValue(
+        initialPlaybackSettings.liveBufferSeconds,
+      ),
+      initialRecordedBufferSecondsProvider.overrideWithValue(
+        initialPlaybackSettings.recordedBufferSeconds,
+      ),
+      initialChaseRetentionPolicyProvider.overrideWithValue(
+        initialPlaybackSettings.chaseRetentionPolicy,
+      ),
       startupPrefetchEnabledProvider.overrideWithValue(true),
       softwareUpdateCheckEnabledProvider.overrideWithValue(true),
       if (mpvCacheDirectory != null)

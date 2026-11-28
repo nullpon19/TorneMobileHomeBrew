@@ -15,6 +15,7 @@ import 'package:http/io_client.dart';
 import 'package:material_ui/material_ui.dart' show ThemeMode;
 
 import '../core/core.dart';
+import '../ui/live_chase_policy.dart';
 import '../ui/player_cache_policy.dart';
 import '../ui/subtitle_style_policy.dart';
 import 'ake_socket.dart';
@@ -27,6 +28,7 @@ import 'log_folder.dart';
 import 'log_share.dart';
 import 'multicast_lock.dart';
 import 'pip_controller.dart';
+import 'playback_event_ring_log.dart';
 import 'ui_control_mode.dart';
 import 'wakelock.dart';
 
@@ -285,17 +287,34 @@ final storeDirectoryProvider = Provider<Directory?>((ref) => null);
 /// Directory reserved for mpv `cache-on-disk` temporary files on Fire TV.
 final mpvCacheDirectoryProvider = Provider<Directory?>((ref) => null);
 
+/// Preloaded persisted buffer/chase defaults injected by [fileStoreContainer]
+/// so first playback after app start never suffers an async read race.
+final initialRecordedBufferSecondsProvider = Provider<int>(
+  (ref) => defaultRecordedBufferSeconds,
+);
+final initialLiveBufferSecondsProvider = Provider<int>(
+  (ref) => defaultLiveBufferSeconds,
+);
+final initialChaseRetentionPolicyProvider =
+    Provider<ChaseRecordingRetentionPolicy>(
+      (ref) => ChaseRecordingRetentionPolicy.ask,
+    );
+
+/// Key-value storage key for pending orphaned chase recordings cleanup.
+const String pendingChaseCleanupStorageKey = 'firetv_pending_chase_cleanup';
+
 /// Persisted recorded playback buffer target in seconds (default 5 min).
 class RecordedBufferSecondsNotifier extends Notifier<int> {
-  static const _key = 'firetv_recorded_buffer_seconds';
+  static const storageKey = 'firetv_recorded_buffer_seconds';
   bool _dirty = false;
 
   @override
   int build() {
     _dirty = false;
     final store = ref.watch(keyValueStoreProvider);
+    final initial = ref.watch(initialRecordedBufferSecondsProvider);
     Future.microtask(() async {
-      final raw = await store.read(_key);
+      final raw = await store.read(storageKey);
       if (!ref.mounted || _dirty) return;
       final parsed = raw == null ? null : int.tryParse(raw);
       if (parsed != null &&
@@ -304,14 +323,14 @@ class RecordedBufferSecondsNotifier extends Notifier<int> {
         state = parsed;
       }
     });
-    return defaultRecordedBufferSeconds;
+    return initial;
   }
 
   Future<void> set(int seconds) async {
     if (!recordedBufferOptionsSeconds.contains(seconds)) return;
     _dirty = true;
     state = seconds;
-    await ref.read(keyValueStoreProvider).write(_key, '$seconds');
+    await ref.read(keyValueStoreProvider).write(storageKey, '$seconds');
   }
 }
 
@@ -322,15 +341,16 @@ final recordedBufferSecondsProvider =
 
 /// Persisted live playback initial buffer target in seconds (default 0 = off).
 class LiveBufferSecondsNotifier extends Notifier<int> {
-  static const _key = 'firetv_live_buffer_seconds';
+  static const storageKey = 'firetv_live_buffer_seconds';
   bool _dirty = false;
 
   @override
   int build() {
     _dirty = false;
     final store = ref.watch(keyValueStoreProvider);
+    final initial = ref.watch(initialLiveBufferSecondsProvider);
     Future.microtask(() async {
-      final raw = await store.read(_key);
+      final raw = await store.read(storageKey);
       if (!ref.mounted || _dirty) return;
       final parsed = raw == null ? null : int.tryParse(raw);
       if (parsed != null &&
@@ -339,14 +359,14 @@ class LiveBufferSecondsNotifier extends Notifier<int> {
         state = parsed;
       }
     });
-    return defaultLiveBufferSeconds;
+    return initial;
   }
 
   Future<void> set(int seconds) async {
     if (!liveBufferOptionsSeconds.contains(seconds)) return;
     _dirty = true;
     state = seconds;
-    await ref.read(keyValueStoreProvider).write(_key, '$seconds');
+    await ref.read(keyValueStoreProvider).write(storageKey, '$seconds');
   }
 }
 
@@ -354,6 +374,44 @@ final liveBufferSecondsProvider =
     NotifierProvider<LiveBufferSecondsNotifier, int>(
       LiveBufferSecondsNotifier.new,
     );
+
+/// Persisted chase-playback temporary recording retention policy
+/// (default `ask` = prompt user every time).
+class ChaseRecordingRetentionPolicyNotifier
+    extends Notifier<ChaseRecordingRetentionPolicy> {
+  static const storageKey = 'firetv_chase_recording_retention_policy';
+  bool _dirty = false;
+
+  @override
+  ChaseRecordingRetentionPolicy build() {
+    _dirty = false;
+    final store = ref.watch(keyValueStoreProvider);
+    final initial = ref.watch(initialChaseRetentionPolicyProvider);
+    Future.microtask(() async {
+      final raw = await store.read(storageKey);
+      if (!ref.mounted || _dirty || raw == null) return;
+      final parsed = ChaseRecordingRetentionPolicy.fromStorage(raw);
+      if (parsed != state) {
+        state = parsed;
+      }
+    });
+    return initial;
+  }
+
+  Future<void> set(ChaseRecordingRetentionPolicy policy) async {
+    _dirty = true;
+    state = policy;
+    await ref
+        .read(keyValueStoreProvider)
+        .write(storageKey, policy.storageValue);
+  }
+}
+
+final chaseRecordingRetentionPolicyProvider =
+    NotifierProvider<
+      ChaseRecordingRetentionPolicyNotifier,
+      ChaseRecordingRetentionPolicy
+    >(ChaseRecordingRetentionPolicyNotifier.new);
 
 /// Persisted video hardware/software decoding mode (default auto).
 class VideoHwdecModeNotifier extends Notifier<VideoHwdecMode> {
@@ -1372,6 +1430,15 @@ final diagLogProvider = Provider<DiagLog>((ref) {
     final settings = ref.read(debugSettingsProvider);
     return settings.master && settings.categories.contains(category);
   });
+});
+
+/// Always-on lightweight ring-buffered playback event log under
+/// `<store>/debug_logs/playback_events.log` (active even when verbose debug
+/// logging is off). Null in tests/headless contexts without a store directory.
+final playbackEventRingLogProvider = Provider<PlaybackEventRingLog?>((ref) {
+  final dir = ref.watch(storeDirectoryProvider);
+  if (dir == null) return null;
+  return PlaybackEventRingLog(dir);
 });
 
 /// Shares the recorded debug logs through the OS share sheet
