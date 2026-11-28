@@ -37,6 +37,8 @@ jobs:
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
 
       - name: Analyze, test, and build APK
+        env:
+          TZ: Asia/Tokyo
         run: |
           flutter pub get
           dart analyze
