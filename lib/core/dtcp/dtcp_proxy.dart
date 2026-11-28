@@ -459,6 +459,7 @@ class DtcpProxy {
     Duration? totalDuration,
     int? windowCapBytesOverride,
     bool isLive = false,
+    bool isChaseRecording = false,
     bool isEncrypted = true,
     bool supportsTimeSeek = false,
     bool autoReconnect = false,
@@ -482,6 +483,7 @@ class DtcpProxy {
        _totalBytes = totalBytes, // ignore: prefer_initializing_formals
        _totalDuration = totalDuration, // ignore: prefer_initializing_formals
        _isLive = isLive, // ignore: prefer_initializing_formals
+       _isChaseRecording = isChaseRecording, // ignore: prefer_initializing_formals
        _isEncrypted = isEncrypted, // ignore: prefer_initializing_formals
        _supportsTimeSeek = supportsTimeSeek, // ignore: prefer_initializing_formals
        _autoReconnect = autoReconnect, // ignore: prefer_initializing_formals
@@ -501,6 +503,7 @@ class DtcpProxy {
   final DtcpMediaFetcher _fetcher;
   final DiagLog _diag;
   final bool _isLive;
+  final bool _isChaseRecording;
   final bool _isEncrypted;
   final bool _supportsTimeSeek;
   final bool _autoReconnect;
@@ -539,6 +542,8 @@ class DtcpProxy {
   int _requestCount = 0;
   final LiveTsContinuityAligner _liveTsAligner = LiveTsContinuityAligner();
   double? _streamingTimeSeekStartSeconds;
+  double? _chaseResumeSeconds;
+  double? _lastKnownPlaybackSeconds;
 
   /// Total ciphertext bytes received from upstream so far.
   int get cipherBytes => _cipherBytes;
@@ -607,10 +612,10 @@ class DtcpProxy {
 
   /// Fast upstream stall detection for live LTE connections so buffered
   /// seconds in mpv can be preserved while reconnecting upstream.
-  static const Duration liveStallTimeout = Duration(seconds: 8);
+  static const Duration liveStallTimeout = Duration(seconds: 12);
 
   /// Upstream stall detection for recorded connections.
-  static const Duration recordedStallTimeout = Duration(seconds: 12);
+  static const Duration recordedStallTimeout = Duration(seconds: 15);
 
   /// Maximum forward plaintext discard accepted on a VBR time-seek undershoot
   /// before refining using the learned map.
@@ -674,6 +679,7 @@ class DtcpProxy {
     Duration? totalDuration,
     int? windowCapBytesOverride,
     bool isLive = false,
+    bool isChaseRecording = false,
     bool isEncrypted = true,
     bool supportsTimeSeek = false,
     bool autoReconnect = false,
@@ -700,6 +706,7 @@ class DtcpProxy {
       totalDuration: totalDuration,
       windowCapBytesOverride: windowCapBytesOverride,
       isLive: isLive,
+      isChaseRecording: isChaseRecording,
       isEncrypted: isEncrypted,
       supportsTimeSeek: supportsTimeSeek,
       autoReconnect: autoReconnect,
@@ -779,6 +786,7 @@ class DtcpProxy {
     var lastMilestone = 0;
     var firstPlainLogged = false;
     var consecutiveErrors = 0;
+    var consecutiveCleanChaseEofs = 0;
     var startedNewSegment = false;
     _legacyPumpActive = true;
     final stallLimit = _effectiveStallTimeout;
@@ -788,24 +796,45 @@ class DtcpProxy {
           !_downstreamGone) {
         Object? attemptError;
         var unexpectedEof = false;
-        if (startedNewSegment && _isLive) {
+        if (startedNewSegment && (_isLive || _isChaseRecording)) {
           _liveTsAligner.beginNewSegment();
         }
+        var segmentBaseSec = 0.0;
+        final segmentStartEmittedSec = _liveTsAligner.emittedDurationSeconds;
+        var segmentPlainBytes = 0;
         try {
           _diag(
             DiagCategory.playback,
             'proxy: prefetch started, content GET started',
           );
           final HttpClientResponse response;
-          final seekStartSec = _streamingTimeSeekStartSeconds;
-          if (!_isLive && seekStartSec != null && seekStartSec > 0) {
-            final tsr = await _fetcher.openContentAtTime(
-              _contentUrl,
-              seekStartSec,
-            );
-            response = tsr.response;
+          if (_isChaseRecording) {
+            final chaseTarget =
+                _chaseResumeSeconds ?? _streamingTimeSeekStartSeconds;
+            segmentBaseSec = (chaseTarget != null && chaseTarget > 0)
+                ? chaseTarget
+                : 0.0;
+            if (_supportsTimeSeek && chaseTarget != null && chaseTarget > 0) {
+              final tsr = await _fetcher.openContentAtTime(
+                _contentUrl,
+                chaseTarget,
+              );
+              segmentBaseSec = tsr.startSeconds ?? chaseTarget;
+              response = tsr.response;
+            } else {
+              response = await _fetcher.openContent(_contentUrl);
+            }
           } else {
-            response = await _fetcher.openContent(_contentUrl);
+            final seekStartSec = _streamingTimeSeekStartSeconds;
+            if (!_isLive && seekStartSec != null && seekStartSec > 0) {
+              final tsr = await _fetcher.openContentAtTime(
+                _contentUrl,
+                seekStartSec,
+              );
+              response = tsr.response;
+            } else {
+              response = await _fetcher.openContent(_contentUrl);
+            }
           }
           final decryptor = _isEncrypted
               ? PcpDecryptor(keyForLabel: _keyForLabel)
@@ -841,7 +870,7 @@ class DtcpProxy {
               }
               if (!await iterator.moveNext()) {
                 if (_autoReconnect &&
-                    _isLive &&
+                    (_isLive || _isChaseRecording) &&
                     pumpGen == _pumpGeneration &&
                     !_stopRequested &&
                     !_downstreamGone) {
@@ -865,7 +894,7 @@ class DtcpProxy {
               }
               for (final rawPiece in rawPieces) {
                 if (pumpGen != _pumpGeneration) break;
-                final piece = _isLive
+                final piece = (_isLive || _isChaseRecording)
                     ? _liveTsAligner.process(rawPiece)
                     : rawPiece;
                 consecutiveErrors = 0;
@@ -874,6 +903,8 @@ class DtcpProxy {
                 _isReconnectingUpstream = false;
                 if (piece.isEmpty) continue;
                 startedNewSegment = true;
+                segmentPlainBytes += piece.length;
+                consecutiveCleanChaseEofs = 0;
                 _plaintextBytes += piece.length;
                 if (!firstPlainLogged) {
                   firstPlainLogged = true;
@@ -913,7 +944,19 @@ class DtcpProxy {
           return;
         }
 
-        if (!_autoReconnect || !_isLive) {
+        if (_isChaseRecording) {
+          final segDelta =
+              _liveTsAligner.emittedDurationSeconds - segmentStartEmittedSec;
+          if (segDelta > 0.05) {
+            _chaseResumeSeconds = segmentBaseSec + segDelta;
+          } else if (_lastKnownPlaybackSeconds != null &&
+              (_chaseResumeSeconds == null ||
+                  _lastKnownPlaybackSeconds! > _chaseResumeSeconds!)) {
+            _chaseResumeSeconds = _lastKnownPlaybackSeconds;
+          }
+        }
+
+        if (!_autoReconnect || (!_isLive && !_isChaseRecording)) {
           if (attemptError != null) {
             queue.close(attemptError);
             _diag(
@@ -948,6 +991,22 @@ class DtcpProxy {
         if (attemptError == null && !unexpectedEof) {
           queue.close();
           return;
+        }
+        if (_isChaseRecording &&
+            attemptError == null &&
+            unexpectedEof &&
+            segmentPlainBytes == 0) {
+          consecutiveCleanChaseEofs++;
+          if (consecutiveCleanChaseEofs >= 3) {
+            _diag(
+              DiagCategory.playback,
+              'proxy: chase recording reached end of file (3 empty EOFs)',
+            );
+            queue.close();
+            return;
+          }
+        } else {
+          consecutiveCleanChaseEofs = 0;
         }
         final recordedError =
             attemptError ??
@@ -1019,11 +1078,26 @@ class DtcpProxy {
     }
   }
 
+  /// Records the player's latest playback offset for chase-recording reconnects.
+  void updatePlaybackPosition(Duration position) {
+    if (position <= Duration.zero) return;
+    final sec = position.inMilliseconds / 1000.0;
+    if (_lastKnownPlaybackSeconds == null ||
+        sec > _lastKnownPlaybackSeconds!) {
+      _lastKnownPlaybackSeconds = sec;
+    }
+  }
+
   /// Flushes paused/buffered live plaintext and reconnects upstream at the latest
-  /// broadcast edge without re-running initial DTCP-IP AKE.
-  Future<void> resetToLiveEdge() async {
-    if (_seekable || !_isLive || _stopRequested) return;
-    _diag(DiagCategory.playback, 'proxy: resetting stream to latest live edge');
+  /// broadcast edge without re-running initial DTCP-IP AKE unless
+  /// [forceReauthenticate] is set.
+  Future<void> resetToLiveEdge({bool forceReauthenticate = false}) async {
+    if (_seekable || (!_isLive && !_isChaseRecording) || _stopRequested) return;
+    _diag(
+      DiagCategory.playback,
+      'proxy: resetting stream to latest live edge '
+      '(reauth=$forceReauthenticate)',
+    );
     ++_legacyGeneration;
     final resetGen = ++_pumpGeneration;
     _queue.close();
@@ -1037,6 +1111,19 @@ class DtcpProxy {
       );
     }
     if (_stopRequested || resetGen != _pumpGeneration) return;
+    _consecutiveReconnectErrors = 0;
+    _lastUpstreamError = null;
+    if (forceReauthenticate) {
+      try {
+        await _onReauthenticate?.call();
+      } catch (e) {
+        _diag(
+          DiagCategory.playback,
+          'proxy: resetToLiveEdge reauth failed: $e',
+        );
+      }
+      if (_stopRequested || resetGen != _pumpGeneration) return;
+    }
     _queue = _PlaintextQueue();
     _liveTsAligner.reset();
     _isReconnectingUpstream = false;
@@ -1054,6 +1141,7 @@ class DtcpProxy {
     if (_seekable || _isLive || _stopRequested || !_supportsTimeSeek) return;
     final clampedMs = target.isNegative ? 0 : target.inMilliseconds;
     _streamingTimeSeekStartSeconds = clampedMs / 1000.0;
+    _chaseResumeSeconds = _streamingTimeSeekStartSeconds;
     _diag(
       DiagCategory.playback,
       'proxy: time-seeking chunked stream to '
@@ -1072,7 +1160,10 @@ class DtcpProxy {
       );
     }
     if (_stopRequested || resetGen != _pumpGeneration) return;
+    _consecutiveReconnectErrors = 0;
+    _lastUpstreamError = null;
     _queue = _PlaintextQueue();
+    _liveTsAligner.reset();
     _isReconnectingUpstream = false;
     _aribCaptionTap.resetAll();
     _firstServedAt = null;
@@ -1143,6 +1234,7 @@ class DtcpProxy {
     _claimed = true;
     _downstreamGone = false;
     final initialStartFailed =
+        requestNo == 1 &&
         _plaintextBytes == 0 &&
         _queue.isClosed &&
         _queue.bufferedBytes == 0 &&
@@ -1164,6 +1256,8 @@ class DtcpProxy {
         } catch (_) {}
         return;
       }
+      _consecutiveReconnectErrors = 0;
+      _lastUpstreamError = null;
       _queue = _PlaintextQueue();
       _pumpFuture = _pump();
     }

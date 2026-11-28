@@ -33,6 +33,7 @@ import 'epg_title_badges.dart';
 import 'error_messages.dart';
 import 'format.dart';
 import 'live_channel_switch_policy.dart';
+import 'live_chase_policy.dart';
 import 'live_recording_policy.dart';
 import 'multi_nasne_policy.dart';
 import 'playback_launcher.dart';
@@ -2294,6 +2295,19 @@ Widget _buildLivePlayerScreen({
     onLivePlaybackFinished: onLiveSessionFinished == null
         ? null
         : (lastChannel) => onLiveSessionFinished(reg, lastChannel ?? channel),
+    onToggleChaseMode: (playerContext, enableChase, stopCurrentSession) async {
+      if (!enableChase) return null;
+      return _startChaseModePlayer(
+        container: container,
+        playerContext: playerContext,
+        reg: reg,
+        channel: channel,
+        useMobile: useMobile,
+        stopCurrentSession: stopCurrentSession,
+        multiNasneRegs: multiNasneRegs,
+        onLiveSessionFinished: onLiveSessionFinished,
+      );
+    },
     onSwitchQuality: canSwitchQuality
         ? (
             playerContext,
@@ -2796,6 +2810,7 @@ Future<LiveRecordingActionResult> _startCurrentLiveRecording({
       success: true,
       message: '録画を開始しました',
       updatedSchedules: merged,
+      createdSchedule: fallbackSchedule,
     );
   } catch (e) {
     return LiveRecordingActionResult(
@@ -2835,6 +2850,624 @@ Future<LiveRecordingActionResult> _stopCurrentLiveRecording({
       message: userMessageForError(e),
     );
   }
+}
+
+Future<void> _addPendingChaseCleanup(
+  ProviderContainer container,
+  PendingChaseCleanupEntry entry,
+) async {
+  try {
+    final store = container.read(keyValueStoreProvider);
+    final current = PendingChaseCleanupEntry.decodeList(
+      await store.read(pendingChaseCleanupStorageKey),
+    );
+    final updated = [
+      for (final e in current)
+        if (!(e.host == entry.host && e.scheduleId == entry.scheduleId)) e,
+      entry,
+    ];
+    await store.write(
+      pendingChaseCleanupStorageKey,
+      PendingChaseCleanupEntry.encodeList(updated),
+    );
+  } catch (_) {}
+}
+
+Future<void> _removePendingChaseCleanup(
+  ProviderContainer container,
+  String host,
+  String scheduleId,
+) async {
+  try {
+    final store = container.read(keyValueStoreProvider);
+    final current = PendingChaseCleanupEntry.decodeList(
+      await store.read(pendingChaseCleanupStorageKey),
+    );
+    if (current.isEmpty) return;
+    final updated = [
+      for (final e in current)
+        if (!(e.host == host && e.scheduleId == scheduleId)) e,
+    ];
+    await store.write(
+      pendingChaseCleanupStorageKey,
+      PendingChaseCleanupEntry.encodeList(updated),
+    );
+  } catch (_) {}
+}
+
+/// Best-effort startup cleanup for orphaned auto-delete chase recordings left
+/// behind if the device lost power (e.g. vehicle ignition off) mid-playback.
+Future<void> cleanupPendingChaseRecordings(ProviderContainer container) async {
+  try {
+    final policy = container.read(chaseRecordingRetentionPolicyProvider);
+    if (policy != ChaseRecordingRetentionPolicy.autoDelete) return;
+    final store = container.read(keyValueStoreProvider);
+    final entries = PendingChaseCleanupEntry.decodeList(
+      await store.read(pendingChaseCleanupStorageKey),
+    );
+    if (entries.isEmpty) return;
+    final regs =
+        container.read(registrationsProvider).value ??
+        await container.read(registrationStoreProvider).loadAll();
+    final remaining = <PendingChaseCleanupEntry>[];
+    for (final entry in entries) {
+      RegisteredNasne? reg;
+      for (final r in regs) {
+        if (r.host == entry.host) {
+          reg = r;
+          break;
+        }
+      }
+      if (reg == null) continue;
+      final services = container.read(deviceServicesProvider(reg));
+      try {
+        await services.schedules
+            .deleteSchedule(entry.scheduleId)
+            .timeout(const Duration(seconds: 4));
+      } catch (_) {}
+      if (entry.titleId != null && entry.titleId!.isNotEmpty) {
+        var deleted = false;
+        try {
+          final titles = await services.titles
+              .listTitles(withMetadata: false)
+              .timeout(const Duration(seconds: 6));
+          RecordedTitle? matched;
+          for (final t in titles) {
+            if (t.id == entry.titleId) {
+              matched = t;
+              break;
+            }
+          }
+          if (matched == null) {
+            deleted = true;
+          } else if (!matched.recordingFlag && !matched.protectFlag) {
+            await services.titles
+                .deleteTitle(matched.id)
+                .timeout(const Duration(seconds: 4));
+            deleted = true;
+          }
+        } catch (_) {}
+        if (!deleted) {
+          remaining.add(entry);
+        }
+      }
+    }
+    await store.write(
+      pendingChaseCleanupStorageKey,
+      PendingChaseCleanupEntry.encodeList(remaining),
+    );
+  } catch (_) {}
+}
+
+Future<void> _finalizeChaseRecording({
+  required ProviderContainer container,
+  required BuildContext playerContext,
+  required RegisteredNasne ownerReg,
+  required String scheduleId,
+  required String titleId,
+  required bool createdByChase,
+}) async {
+  if (!createdByChase) return;
+  final services = container.read(deviceServicesProvider(ownerReg));
+  try {
+    await services.schedules
+        .deleteSchedule(scheduleId)
+        .timeout(const Duration(seconds: 6));
+  } catch (_) {}
+  container.invalidate(schedulesProvider(ownerReg));
+
+  final policy = container.read(chaseRecordingRetentionPolicyProvider);
+  if (policy == ChaseRecordingRetentionPolicy.alwaysKeep) {
+    await _removePendingChaseCleanup(container, ownerReg.host, scheduleId);
+    return;
+  }
+
+  var shouldDelete = policy == ChaseRecordingRetentionPolicy.autoDelete;
+  if (policy == ChaseRecordingRetentionPolicy.ask) {
+    if (!playerContext.mounted) return;
+    final confirmed = await showDialog<bool>(
+      context: playerContext,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('追いかけ再生の一時録画'),
+        content: const Text(
+          '視聴終了またはチャンネル切替に伴い、裏録画を停止しました。\n'
+          'この録画データを残しますか？それとも削除しますか？',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('残す'),
+          ),
+          FilledButton(
+            autofocus: true,
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('削除する'),
+          ),
+        ],
+      ),
+    );
+    shouldDelete = confirmed == true;
+  }
+
+  if (!shouldDelete) {
+    await _removePendingChaseCleanup(container, ownerReg.host, scheduleId);
+    return;
+  }
+
+  var deleted = false;
+  for (var attempt = 0; attempt < 5; attempt++) {
+    if (attempt > 0) {
+      await Future<void>.delayed(const Duration(milliseconds: 1200));
+    }
+    try {
+      final titles = await services.titles
+          .listTitles(withMetadata: false)
+          .timeout(const Duration(seconds: 6));
+      RecordedTitle? match;
+      for (final t in titles) {
+        if (t.id == titleId) {
+          match = t;
+          break;
+        }
+      }
+      if (match == null) {
+        deleted = true;
+        break;
+      }
+      if (match.recordingFlag) continue;
+      if (match.protectFlag) break;
+      await services.titles
+          .deleteTitle(titleId)
+          .timeout(const Duration(seconds: 6));
+      deleted = true;
+      break;
+    } catch (_) {}
+  }
+  container.invalidate(titlesProvider(ownerReg));
+  if (deleted) {
+    await _removePendingChaseCleanup(container, ownerReg.host, scheduleId);
+  }
+}
+
+Future<Widget?> _startChaseModePlayer({
+  required ProviderContainer container,
+  required BuildContext playerContext,
+  required RegisteredNasne reg,
+  required LiveChannel channel,
+  required bool useMobile,
+  required Future<void> Function() stopCurrentSession,
+  required List<RegisteredNasne> multiNasneRegs,
+  void Function(RegisteredNasne ownerReg, LiveChannel? lastChannel)?
+      onLiveSessionFinished,
+  String? initialCornerNoticeOverride,
+}) async {
+  final scheduleOwnerById = <String, RegisteredNasne>{};
+  final existingTitleIdsByHost = <String, Set<String>>{};
+
+  Future<Set<String>> snapshotTitleIds(RegisteredNasne target) async {
+    final existing = existingTitleIdsByHost[target.host];
+    if (existing != null) return existing;
+    final ids = <String>{};
+    try {
+      final doc = await container
+          .read(deviceServicesProvider(target))
+          .metadata
+          .browse(MetadataService.allRecordingsContainer)
+          .timeout(const Duration(seconds: 6));
+      for (final item in doc.items) {
+        final tid = item.titleId ?? extractCanonicalTitleIdFromDidlId(item.id);
+        if (tid.isNotEmpty) ids.add(tid);
+      }
+    } catch (_) {}
+    existingTitleIdsByHost[target.host] = ids;
+    return ids;
+  }
+
+  await snapshotTitleIds(reg);
+  if (!playerContext.mounted) return null;
+
+  await stopCurrentSession();
+
+  final startedAt = DateTime.now();
+  final freshSchedules = await _fetchFreshSchedules(container, reg);
+  final existingSchedule = findActiveSameChannelRecording(
+    freshSchedules,
+    currentChannel: channel,
+    now: startedAt,
+  );
+
+  late final RegisteredNasne ownerReg;
+  late final String scheduleId;
+  late final bool createdByChase;
+  late final Set<String> baselineIds;
+
+  if (existingSchedule != null) {
+    ownerReg = reg;
+    scheduleId = existingSchedule.id;
+    createdByChase = false;
+    baselineIds = const <String>{};
+  } else {
+    final recResult = await _startCurrentLiveRecording(
+      container: container,
+      reg: reg,
+      channel: channel,
+      multiNasneRegs: multiNasneRegs,
+      scheduleOwnerById: scheduleOwnerById,
+    );
+    if (!recResult.success || recResult.createdSchedule == null) {
+      throw NasneError.validation('chase', recResult.message);
+    }
+    final created = recResult.createdSchedule!;
+    ownerReg = scheduleOwnerById[created.id] ?? reg;
+    scheduleId = created.id;
+    createdByChase = true;
+    baselineIds = await snapshotTitleIds(ownerReg);
+  }
+
+  final ownerServices = container.read(deviceServicesProvider(ownerReg));
+  DidlItem? matchedItem;
+  for (var poll = 0; poll < 12; poll++) {
+    if (poll > 0) {
+      await Future<void>.delayed(const Duration(milliseconds: 1500));
+    }
+    if (!playerContext.mounted) {
+      if (createdByChase) {
+        try {
+          await ownerServices.schedules.deleteSchedule(scheduleId);
+        } catch (_) {}
+      }
+      return null;
+    }
+    try {
+      final doc = await ownerServices.metadata
+          .browse(MetadataService.allRecordingsContainer)
+          .timeout(const Duration(seconds: 6));
+      matchedItem = findMatchingChaseRecordingItem(
+        doc.items,
+        existingTitleIds: createdByChase ? baselineIds : const <String>{},
+        expectedChannelName: channel.channelName,
+        startedAfter: createdByChase ? startedAt : null,
+      );
+      if (matchedItem != null) break;
+    } catch (_) {}
+  }
+
+  if (matchedItem == null) {
+    if (createdByChase) {
+      try {
+        await ownerServices.schedules.deleteSchedule(scheduleId);
+      } catch (_) {}
+    }
+    throw NasneError.unreachable(
+      'chase',
+      cause: '裏録画の再生準備がタイムアウトしました',
+    );
+  }
+
+  final titleId =
+      matchedItem.titleId ?? extractCanonicalTitleIdFromDidlId(matchedItem.id);
+  if (createdByChase) {
+    await _addPendingChaseCleanup(
+      container,
+      PendingChaseCleanupEntry(
+        host: ownerReg.host,
+        scheduleId: scheduleId,
+        titleId: titleId,
+        createdAtIso: startedAt.toUtc().toIso8601String(),
+      ),
+    );
+  }
+
+  final chaseTitle = RecordedTitle(
+    id: titleId,
+    title: matchedItem.title.isNotEmpty
+        ? matchedItem.title
+        : channel.programTitle,
+    channelName: matchedItem.channelName ?? channel.channelName,
+    description: matchedItem.description ?? channel.description,
+    longDescription: matchedItem.longDescription ?? channel.longDescription,
+    recordingFlag: true,
+    res: matchedItem.res,
+  );
+  final primaryRes = useMobile
+      ? (chaseTitle.mobileRes ?? chaseTitle.originalRes ?? chaseTitle.res.first)
+      : (chaseTitle.originalRes ?? chaseTitle.mobileRes ?? chaseTitle.res.first);
+  final actualUseMobile = primaryRes.quality == 'mobile';
+  final session = await ownerServices.playback.startPlayback(
+    chaseTitle,
+    primaryRes,
+    isChaseRecording: true,
+  );
+  if (!playerContext.mounted) {
+    await session.stop();
+    return null;
+  }
+
+  final switchCtx = await _resolveLiveSwitchContext(
+    container: container,
+    currentReg: ownerReg,
+    currentChannel: channel,
+    multiNasneRegs: multiNasneRegs,
+    refreshIfStale: true,
+  );
+  if (!playerContext.mounted) {
+    await session.stop();
+    return null;
+  }
+  final effectiveChannel = _resolveChannelFromSwitchContext(
+    switchCtx,
+    ownerReg: ownerReg,
+    fallback: channel,
+  );
+  final updatedSchedules = await _fetchFreshSchedules(container, ownerReg);
+  return _buildChasePlayerScreen(
+    container: container,
+    ownerReg: ownerReg,
+    channel: effectiveChannel,
+    chaseTitle: chaseTitle,
+    session: session,
+    scheduleId: scheduleId,
+    titleId: titleId,
+    createdByChase: createdByChase,
+    useMobile: actualUseMobile,
+    initialSchedules: updatedSchedules,
+    multiNasneRegs: multiNasneRegs,
+    liveSwitchChannels: switchCtx.entries,
+    currentLiveSwitchIndex: switchCtx.currentIndex,
+    initialCornerNotice:
+        initialCornerNoticeOverride ?? '追いかけ再生モードに切り替えました',
+    onLiveSessionFinished: onLiveSessionFinished,
+  );
+}
+
+PlayerScreen _buildChasePlayerScreen({
+  required ProviderContainer container,
+  required RegisteredNasne ownerReg,
+  required LiveChannel channel,
+  required RecordedTitle chaseTitle,
+  required PlaybackSession session,
+  required String scheduleId,
+  required String titleId,
+  required bool createdByChase,
+  required bool useMobile,
+  required List<RecordSchedule> initialSchedules,
+  required List<RegisteredNasne> multiNasneRegs,
+  required List<LiveChannelSwitchEntry> liveSwitchChannels,
+  required int currentLiveSwitchIndex,
+  Duration? initialStart,
+  String? initialCornerNotice,
+  void Function(RegisteredNasne ownerReg, LiveChannel? lastChannel)?
+      onLiveSessionFinished,
+}) {
+  final bandType = broadcastingTypeForLiveBandId(channel.bandId);
+  final cachedChannels = switch (bandType) {
+    terrestrialBroadcastingType =>
+      container.read(channelsProvider(ownerReg)).value ?? const <Channel>[],
+    bsBroadcastingType =>
+      container.read(bsChannelsProvider(ownerReg)).value ?? const <Channel>[],
+    _ => const <Channel>[],
+  };
+  final cachedLogos = switch (bandType) {
+    terrestrialBroadcastingType =>
+      container.read(channelLogosProvider(ownerReg)).value ??
+          const <int, List<int>>{},
+    bsBroadcastingType =>
+      container.read(bsChannelLogosProvider(ownerReg)).value ??
+          const <int, List<int>>{},
+    csBroadcastingType =>
+      container.read(csChannelLogosProvider(ownerReg)).value ??
+          const <int, List<int>>{},
+    _ => const <int, List<int>>{},
+  };
+  final numbers = <String, String>{};
+  final logos = <String, Uint8List>{};
+  for (final e in liveSwitchChannels) {
+    final key = liveServiceKey(e.channel);
+    final numLabel = resolveLiveChannelNumberLabel(e.channel, cachedChannels);
+    if (numLabel != null) numbers[key] = numLabel;
+    final logo = resolveLiveChannelLogoBytes(e.channel, cachedLogos);
+    if (logo != null) logos[key] = logo;
+  }
+  final keySelf = liveServiceKey(channel);
+  numbers.putIfAbsent(
+    keySelf,
+    () => resolveLiveChannelNumberLabel(channel, cachedChannels) ?? '',
+  );
+  if (numbers[keySelf]?.isEmpty == true) numbers.remove(keySelf);
+  final logoSelf = resolveLiveChannelLogoBytes(channel, cachedLogos);
+  if (logoSelf != null) logos[keySelf] = logoSelf;
+
+  final detailMeta = formatLiveChannelDetailMeta(channel);
+  final detailBody = formatProgramDetailBody(
+    description: channel.description,
+    longDescription: channel.longDescription,
+  );
+  final canSwitchQuality =
+      chaseTitle.mobileRes != null &&
+      chaseTitle.originalRes != null &&
+      chaseTitle.mobileRes != chaseTitle.originalRes;
+  final titleLabel = chaseTitle.title.isNotEmpty
+      ? chaseTitle.title
+      : (channel.channelName ?? '');
+
+  var finalized = false;
+  Future<void> finalizeOnce(BuildContext playerContext) async {
+    if (finalized) return;
+    finalized = true;
+    await _finalizeChaseRecording(
+      container: container,
+      playerContext: playerContext,
+      ownerReg: ownerReg,
+      scheduleId: scheduleId,
+      titleId: titleId,
+      createdByChase: createdByChase,
+    );
+  }
+
+  return PlayerScreen(
+    title: titleLabel,
+    session: session,
+    live: false,
+    isChasePlayback: true,
+    initialStart: initialStart,
+    liveUseMobile: useMobile,
+    canSwitchQuality: canSwitchQuality,
+    currentUseMobile: useMobile,
+    recordedChannelName: channel.channelName,
+    programDetailTitle: channel.programTitle,
+    programDetailMeta: detailMeta,
+    programDetailBody: detailBody,
+    currentLiveChannel: channel,
+    initialRecordingSchedules: initialSchedules,
+    liveSwitchChannels: liveSwitchChannels,
+    currentLiveSwitchIndex: currentLiveSwitchIndex,
+    initialLiveChannelNumbers: numbers,
+    initialLiveChannelLogos: logos,
+    initialCornerNotice: initialCornerNotice,
+    onLivePlaybackFinished: onLiveSessionFinished == null
+        ? null
+        : (lastChannel) =>
+              onLiveSessionFinished(ownerReg, lastChannel ?? channel),
+    onFinalizeChaseRecording: finalizeOnce,
+    onToggleChaseMode: (playerContext, enableChase, stopCurrentSession) async {
+      if (enableChase) return null;
+      await stopCurrentSession();
+      if (!playerContext.mounted) return null;
+      await finalizeOnce(playerContext);
+      if (!playerContext.mounted) return null;
+      final services = container.read(deviceServicesProvider(ownerReg));
+      final nextSession = await _startLiveSession(
+        services.playback,
+        channel,
+        useMobile: useMobile,
+        allowQualityFallback: true,
+      );
+      if (!playerContext.mounted) {
+        await nextSession.stop();
+        return null;
+      }
+      final freshSchedules = await _fetchFreshSchedules(container, ownerReg);
+      final switchCtx = await _resolveLiveSwitchContext(
+        container: container,
+        currentReg: ownerReg,
+        currentChannel: channel,
+        multiNasneRegs: multiNasneRegs,
+        refreshIfStale: true,
+      );
+      if (!playerContext.mounted) {
+        await nextSession.stop();
+        return null;
+      }
+      final effectiveChannel = _resolveChannelFromSwitchContext(
+        switchCtx,
+        ownerReg: ownerReg,
+        fallback: channel,
+      );
+      return _buildLivePlayerScreen(
+        container: container,
+        reg: ownerReg,
+        channel: effectiveChannel,
+        session: nextSession,
+        useMobile: useMobile,
+        initialSchedules: freshSchedules,
+        multiNasneRegs: multiNasneRegs,
+        liveSwitchChannels: switchCtx.entries,
+        currentLiveSwitchIndex: switchCtx.currentIndex,
+        initialCornerNotice: '通常の Live 視聴に戻しました',
+        onLiveSessionFinished: onLiveSessionFinished,
+      );
+    },
+    onSwitchQuality: canSwitchQuality
+        ? (
+            playerContext,
+            nextUseMobile,
+            resumeFrom,
+            stopCurrentSession,
+          ) async {
+            await stopCurrentSession();
+            final nextRes = nextUseMobile
+                ? (chaseTitle.mobileRes ??
+                      chaseTitle.originalRes ??
+                      chaseTitle.res.first)
+                : (chaseTitle.originalRes ??
+                      chaseTitle.mobileRes ??
+                      chaseTitle.res.first);
+            final services = container.read(deviceServicesProvider(ownerReg));
+            final nextSession = await services.playback.startPlayback(
+              chaseTitle,
+              nextRes,
+              isChaseRecording: true,
+            );
+            if (!playerContext.mounted) {
+              await nextSession.stop();
+              return null;
+            }
+            return _buildChasePlayerScreen(
+              container: container,
+              ownerReg: ownerReg,
+              channel: channel,
+              chaseTitle: chaseTitle,
+              session: nextSession,
+              scheduleId: scheduleId,
+              titleId: titleId,
+              createdByChase: createdByChase,
+              useMobile: nextRes.quality == 'mobile',
+              initialSchedules: initialSchedules,
+              multiNasneRegs: multiNasneRegs,
+              liveSwitchChannels: liveSwitchChannels,
+              currentLiveSwitchIndex: currentLiveSwitchIndex,
+              initialStart: resumeFrom > Duration.zero ? resumeFrom : null,
+              initialCornerNotice:
+                  nextRes.quality == 'mobile'
+                      ? 'モバイル画質に切り替えました'
+                      : '元画質に切り替えました',
+              onLiveSessionFinished: onLiveSessionFinished,
+            );
+          }
+        : null,
+    onSwitchLiveChannel: (
+      playerContext,
+      target,
+      stopCurrentSession,
+    ) async {
+      await stopCurrentSession();
+      if (!playerContext.mounted) return null;
+      await finalizeOnce(playerContext);
+      if (!playerContext.mounted) return null;
+      return _startChaseModePlayer(
+        container: container,
+        playerContext: playerContext,
+        reg: target.primaryReg,
+        channel: target.channel,
+        useMobile: useMobile,
+        stopCurrentSession: () async {},
+        multiNasneRegs: multiNasneRegs,
+        onLiveSessionFinished: onLiveSessionFinished,
+        initialCornerNoticeOverride:
+            '${target.displayChannelName}（追いかけ再生）',
+      );
+    },
+  );
 }
 
 Future<LiveWatchedChannelTarget?> _launchLiveChannel({

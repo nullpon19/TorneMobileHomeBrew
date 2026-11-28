@@ -417,8 +417,9 @@ class RecordingPlaybackEngine implements PlaybackEngine {
   @override
   Future<PlaybackSession> startPlayback(
     RecordedTitle title,
-    TitleRes res,
-  ) async {
+    TitleRes res, {
+    bool isChaseRecording = false,
+  }) async {
     startCalls++;
     lastTitle = title;
     lastRes = res;

@@ -185,6 +185,7 @@ import '../app/desktop_window.dart';
 import '../app/firetv_helper.dart';
 import '../app/mpv_compat.dart';
 import '../app/pip_controller.dart';
+import '../app/playback_event_ring_log.dart';
 import '../app/ui_control_mode.dart';
 import 'channel_badge.dart';
 import '../app/providers.dart';
@@ -196,6 +197,7 @@ import 'format.dart';
 import 'jikkyo_momentum_graph.dart';
 import 'jikkyo_overlay.dart';
 import 'live_channel_switch_policy.dart';
+import 'live_chase_policy.dart';
 import 'live_recording_policy.dart';
 import 'multi_nasne_policy.dart';
 import 'player_multiplatform_controls.dart';
@@ -1045,6 +1047,7 @@ class LiveDemuxerCacheRange {
     this.cacheDurationSeconds,
     this.liveEdgeSeconds,
     this.earliestStartSeconds,
+    this.fwBytes,
     this.eof = false,
   });
 
@@ -1053,6 +1056,7 @@ class LiveDemuxerCacheRange {
   final double? cacheDurationSeconds;
   final double? liveEdgeSeconds;
   final double? earliestStartSeconds;
+  final int? fwBytes;
   final bool eof;
 
   double get spanSeconds => math.max(0.0, endSeconds - startSeconds);
@@ -1100,6 +1104,10 @@ LiveDemuxerCacheRange? parseDemuxerCacheStateRange(
     final rawCacheDur = _jsonFiniteDouble(decoded['cache-duration']);
     final cacheDur =
         (rawCacheDur != null && rawCacheDur >= 0) ? rawCacheDur : null;
+    final rawFwBytes = decoded['fw-bytes'];
+    final fwBytes = rawFwBytes is num && rawFwBytes.isFinite
+        ? rawFwBytes.toInt()
+        : null;
     final eof = decoded['eof'] == true;
     final rawRanges = decoded['seekable-ranges'];
     if (rawRanges is! List || rawRanges.isEmpty) return null;
@@ -1128,6 +1136,7 @@ LiveDemuxerCacheRange? parseDemuxerCacheStateRange(
             cacheDurationSeconds: cacheDur,
             liveEdgeSeconds: latestEnd,
             earliestStartSeconds: earliestStart,
+            fwBytes: fwBytes,
             eof: eof,
           );
         }
@@ -1140,6 +1149,7 @@ LiveDemuxerCacheRange? parseDemuxerCacheStateRange(
       cacheDurationSeconds: cacheDur,
       liveEdgeSeconds: latestEnd,
       earliestStartSeconds: earliestStart,
+      fwBytes: fwBytes,
       eof: eof,
     );
   } catch (_) {
@@ -1541,7 +1551,8 @@ LiveTimeshiftBarState resolveLiveTimeshiftBarState({
 }
 
 /// Returns `true` only once the initial playback has genuinely started and
-/// exited mpv's initial pre-buffer pause.
+/// exited mpv's initial pre-buffer pause after reaching [preBufferTargetSeconds]
+/// (or filling the demuxer byte budget via [cacheFull]).
 bool shouldLatchInitialPlaybackStarted({
   required bool hasVideoFrame,
   required bool playingNow,
@@ -1550,15 +1561,12 @@ bool shouldLatchInitialPlaybackStarted({
   Duration currentPosition = Duration.zero,
   int preBufferTargetSeconds = 0,
   double preBufferCurrentSeconds = 0.0,
+  bool cacheFull = false,
 }) {
   if (!hasVideoFrame || !playingNow) return false;
   if (preBufferTargetSeconds > 0) {
-    final posAdvanced =
-        positionAtFirstFrame != null &&
-        currentPosition - positionAtFirstFrame >= const Duration(seconds: 1);
-    if (posAdvanced) return true;
-    return !buffering &&
-        preBufferCurrentSeconds >= (preBufferTargetSeconds - 0.5);
+    if (cacheFull) return true;
+    return preBufferCurrentSeconds >= (preBufferTargetSeconds - 0.5);
   }
   if (!buffering) return true;
   if (positionAtFirstFrame != null &&
@@ -2412,18 +2420,20 @@ liveLoadingOverlaySpec({
   required int currentSeconds,
   required double bufferingPercentage,
   required String fallbackLabel,
+  bool isTopUp = false,
 }) {
-  if (targetSeconds > 0 && (isPreBuffering || isLive)) {
+  if (targetSeconds > 0 && (isPreBuffering || isLive || isTopUp)) {
     final progress = currentSeconds > 0
         ? (currentSeconds / targetSeconds).clamp(0.0, 1.0).toDouble()
         : (bufferingPercentage > 0
               ? (bufferingPercentage / 100.0).clamp(0.0, 1.0).toDouble()
               : 0.0);
+    final prefix = isTopUp ? 'バッファ追加蓄積中…' : 'バッファ蓄積中…';
     return (
       showProgressBar: true,
       progress: progress,
       caption:
-          'バッファ蓄積中… ${_formatOverlaySeconds(currentSeconds)} / '
+          '$prefix ${_formatOverlaySeconds(currentSeconds)} / '
           '${_formatOverlaySeconds(targetSeconds)}',
     );
   }
@@ -2980,6 +2990,9 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.nextEpisodeTitle,
     this.onPlayNextEpisode,
     this.onLivePlaybackFinished,
+    this.isChasePlayback = false,
+    this.onToggleChaseMode,
+    this.onFinalizeChaseRecording,
     this.initialCornerNotice,
     this.nowProvider,
   });
@@ -3119,6 +3132,23 @@ class PlayerScreen extends ConsumerStatefulWidget {
   /// Called when live playback actually exits (skipping `pushReplacement` hops
   /// such as channel/quality switches or failover), passing the last active channel.
   final void Function(LiveChannel? lastChannel)? onLivePlaybackFinished;
+
+  /// Whether this player is running a background-recorded chase-playback
+  /// session (`追いかけ再生モード`).
+  final bool isChasePlayback;
+
+  /// Switches between normal Live and background-recorded chase playback while
+  /// preserving the active channel and quality selection.
+  final Future<Widget?> Function(
+    BuildContext context,
+    bool enableChase,
+    Future<void> Function() stopCurrentSession,
+  )?
+  onToggleChaseMode;
+
+  /// Finalizes any temporary background recording created for chase playback
+  /// when exiting the player cleanly.
+  final Future<void> Function(BuildContext context)? onFinalizeChaseRecording;
 
   /// Switches to another live channel, calling [stopCurrentSession] only after
   /// any conflict prompt is accepted so cancelled switches keep playing cleanly.
@@ -3447,6 +3477,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// widget is deactivating, and a throw there aborts the
   /// teardown (see player_teardown_policy).
   late final DiagLog _diag;
+  late final PlaybackEventRingLog? _ringLogSink;
   late final FireTvHelper _fireTvHelper;
   late final DesktopWindowController _desktopWindow;
   late final PipController _pipController;
@@ -3501,6 +3532,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   final FocusNode _nextCancelFocusNode = FocusNode(
     debugLabel: 'nextEpCancel',
   );
+  final FocusNode _chaseSuggestSwitchFocusNode = FocusNode(
+    debugLabel: 'chaseSuggestSwitch',
+  );
+  final FocusNode _chaseSuggestDismissFocusNode = FocusNode(
+    debugLabel: 'chaseSuggestDismiss',
+  );
 
   bool _nextEpisodeDismissed = false;
   bool _startingNextEpisode = false;
@@ -3546,6 +3583,45 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   int _lastObservedServedBytes = 0;
   DateTime? _lastLiveTransferTickAt;
   double _liveTransferAccumulatedSeconds = 0.0;
+  int _demuxerFwBytes = 0;
+  bool _preBufferingEnforcedPause = false;
+  bool _osdBufferToppingUp = false;
+  int _osdBufferTopUpTargetSeconds = 0;
+  int _startTimeoutDeferCount = 0;
+  int _lastStartTimeoutServedBytes = 0;
+  int _resumeWatchdogDeferCount = 0;
+  int _lastResumeWatchdogServedBytes = 0;
+  final LiveInstabilityDetector _liveInstabilityDetector =
+      LiveInstabilityDetector();
+  bool _showChaseSuggestionBanner = false;
+  bool _chaseToggleInFlight = false;
+
+  void _ringLog(String event, [Map<String, Object?> fields = const {}]) {
+    _ringLogSink?.record(event, fields);
+  }
+
+  bool get _isDemuxerCacheNearFull {
+    final maxBytes = _bufferPlan?.demuxerMaxBytes ?? 0;
+    if (maxBytes <= 0 || _demuxerFwBytes <= 0) return false;
+    return _demuxerFwBytes >= ((maxBytes * 9) ~/ 10);
+  }
+
+  void _recordLiveInstability(String source) {
+    if (!widget.live ||
+        widget.isChasePlayback ||
+        widget.onToggleChaseMode == null) {
+      return;
+    }
+    if (_liveInstabilityDetector.recordEvent(_now())) {
+      _ringLog('chase_suggest', {
+        'source': source,
+        'ahead': _bufferedAheadSeconds.toStringAsFixed(1),
+      });
+      if (mounted && !_showChaseSuggestionBanner) {
+        setState(() => _showChaseSuggestionBanner = true);
+      }
+    }
+  }
 
   bool get _isPreBuffering {
     final plan = _bufferPlan;
@@ -3568,13 +3644,23 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       currentPosition: _effectiveRecordedPosition,
       preBufferTargetSeconds: targetSec,
       preBufferCurrentSeconds: _effectivePreBufferSeconds.toDouble(),
+      cacheFull: _isDemuxerCacheNearFull,
     );
     if (!ready) return false;
     _initialPlaybackStarted = true;
+    _preBufferingEnforcedPause = false;
     _maybeCancelStartWatchdog();
     _stopStartupTraceTimer();
     _startTraceCompleted = true;
     final plan = _bufferPlan;
+    _ringLog('prebuf_complete', {
+      'live': widget.live,
+      'chase': widget.isChasePlayback,
+      'target': plan?.cachePauseWaitSeconds ?? 0,
+      'cur': _effectivePreBufferSeconds,
+      'fwB': _demuxerFwBytes,
+      'cacheFull': _isDemuxerCacheNearFull,
+    });
     final platform = _player.platform;
     if (plan != null &&
         plan.rebufferWaitSeconds != plan.cachePauseWaitSeconds &&
@@ -3606,6 +3692,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   void _maybeCancelStartWatchdog() {
+    if (_isPreBuffering && !_initialPlaybackStarted) return;
     if (shouldCancelStartWatchdog(
       hasVideoFrame: _hasVideoFrame,
       playingNow: _playingNow,
@@ -3719,6 +3806,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   bool get _shouldPollLiveBuffering =>
       _isPreBuffering ||
+      _osdBufferToppingUp ||
+      _preBufferingEnforcedPause ||
       (widget.live &&
           (_bufferPlan?.cachePauseWaitSeconds ?? 0) > 0 &&
           (!_initialPlaybackStarted || _buffering));
@@ -3789,6 +3878,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                 polledPlaybackTime ?? polledTimePos ?? _liveTimePosSec,
           );
           if (range != null) {
+            if (range.fwBytes != null) {
+              _demuxerFwBytes = range.fwBytes!;
+            }
             final earliestStart =
                 range.earliestStartSeconds ?? range.startSeconds;
             final liveEdge = range.liveEdgeSeconds ?? range.endSeconds;
@@ -3850,6 +3942,67 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         }
       }
       if (!mounted) return;
+      if (widget.live &&
+          !_initialPlaybackStarted &&
+          _isPreBuffering &&
+          !_osdBufferToppingUp &&
+          !_userPaused) {
+        final targetSec = _bufferPlan?.cachePauseWaitSeconds ?? 0;
+        final curSec = _effectivePreBufferSeconds;
+        if (_playingNow && curSec < targetSec - 1 && !_isDemuxerCacheNearFull) {
+          if (!_preBufferingEnforcedPause) {
+            _preBufferingEnforcedPause = true;
+            _ringLog('early_unpause_enforced_pause', {
+              'where': 'poll',
+              'target': targetSec,
+              'cur': curSec,
+              'fwB': _demuxerFwBytes,
+            });
+            unawaited(_player.pause());
+          }
+        } else if (_preBufferingEnforcedPause &&
+            !_playingNow &&
+            (curSec >= targetSec - 0.5 || _isDemuxerCacheNearFull)) {
+          _preBufferingEnforcedPause = false;
+          unawaited(_player.play());
+        }
+      }
+      if (_osdBufferToppingUp) {
+        final topTarget = _osdBufferTopUpTargetSeconds;
+        final curTopUp = computePreBufferSeconds(
+          targetSeconds: topTarget,
+          demuxerCacheDuration: _bufferedAheadSeconds,
+          bufferingPercentage: _bufferingPercentage,
+          bufferDeltaSeconds: _bufferDeltaSeconds,
+          liveTransferSeconds: _liveTransferAccumulatedSeconds,
+        );
+        if (curTopUp >= topTarget - 0.5 ||
+            _isDemuxerCacheNearFull ||
+            _userPaused) {
+          _osdBufferToppingUp = false;
+          _preBufferingEnforcedPause = false;
+          if (platform is NativePlayer && _bufferPlan != null) {
+            unawaited(
+              platform.setProperty(
+                'cache-pause-wait',
+                '${_bufferPlan!.rebufferWaitSeconds}',
+              ),
+            );
+          }
+          if (!_userPaused) {
+            unawaited(_player.play());
+            _showCustomCornerNotice(
+              'バッファを ${_formatOverlaySeconds(topTarget)} まで蓄積しました',
+            );
+          }
+          _ringLog('topup_complete', {
+            'target': topTarget,
+            'cur': curTopUp,
+            'fwB': _demuxerFwBytes,
+            'cacheFull': _isDemuxerCacheNearFull,
+          });
+        }
+      }
       final latched = _maybeLatchInitialPlaybackStarted();
       final nextLoadSec = _effectiveLoadingCurrentSeconds;
       final nextPct = _bufferingPercentage.round();
@@ -3920,6 +4073,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       reverseCurve: Curves.easeIn,
     );
     _diag = ref.read(diagLogProvider);
+    _ringLogSink = ref.read(playbackEventRingLogProvider);
     _fireTvHelper = ref.read(fireTvHelperProvider);
     _desktopWindow = ref.read(desktopWindowControllerProvider);
     _pipController = ref.read(pipControllerProvider);
@@ -4046,14 +4200,41 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         }
         _wakelockSession.setPlaying(playing);
         final wasPlaying = _playingNow;
+        var enforcedPauseNow = false;
+        if (playing &&
+            widget.live &&
+            !_initialPlaybackStarted &&
+            _isPreBuffering &&
+            !_osdBufferToppingUp &&
+            !_userPaused) {
+          final targetSec = _bufferPlan?.cachePauseWaitSeconds ?? 0;
+          final curSec = _effectivePreBufferSeconds;
+          if (curSec < targetSec - 1 && !_isDemuxerCacheNearFull) {
+            enforcedPauseNow = true;
+            if (!_preBufferingEnforcedPause) {
+              _preBufferingEnforcedPause = true;
+              _ringLog('early_unpause_enforced_pause', {
+                'where': 'playing_stream',
+                'target': targetSec,
+                'cur': curSec,
+                'fwB': _demuxerFwBytes,
+              });
+              unawaited(_player.pause());
+            }
+          }
+        }
         if (widget.live && _playing) {
           if (!playing) {
-            if (!_buffering && !_interrupted && _initialPlaybackStarted) {
+            if (!_buffering &&
+                !_interrupted &&
+                _initialPlaybackStarted &&
+                !_preBufferingEnforcedPause &&
+                !_osdBufferToppingUp) {
               _markLivePaused(notify: false);
             } else if (_liveDelayedByPause) {
               _livePausedAt ??= _now();
             }
-          } else {
+          } else if (!enforcedPauseNow && !_osdBufferToppingUp) {
             if (_livePausedAt != null) {
               if (_liveDelayedByPause) {
                 final pauseDelta =
@@ -4069,7 +4250,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         if (mounted) {
           setState(() {
             _playingNow = playing;
-            if (playing) {
+            if (playing && !enforcedPauseNow && !_osdBufferToppingUp) {
               _playing = true;
               _userPaused = false;
               _interrupted = false;
@@ -4080,14 +4261,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           });
         } else {
           _playingNow = playing;
-          if (playing) {
+          if (playing && !enforcedPauseNow && !_osdBufferToppingUp) {
             _playing = true;
             _userPaused = false;
             if (!_buffering) _resuming = false;
           }
           _maybeLatchInitialPlaybackStarted();
         }
-        if (playing) {
+        if (playing && !enforcedPauseNow && !_osdBufferToppingUp) {
           _maybeCancelStartWatchdog();
           if (!_buffering) {
             _resumeWatchdogTimer?.cancel();
@@ -4105,7 +4286,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           if (widget.live && _liveDelayedByPause) {
             unawaited(_updateLiveCatchUpSpeed(immediate: true));
           }
-        } else if (wasPlaying) {
+        } else if (wasPlaying && !playing) {
           _onPlaybackStopped();
         }
       }),
@@ -4142,6 +4323,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             _initialPlaybackStarted &&
             !_interrupted &&
             !_userPaused) {
+          _ringLog('rebuffer_start', {
+            'ahead': _bufferedAheadSeconds.toStringAsFixed(1),
+            'reconn': _readProxyReconnecting(),
+          });
+          _recordLiveInstability('rebuffer');
           if (_stallTimer == null || !_stallTimer!.isActive) {
             final waitSec = _bufferPlan?.rebufferWaitSeconds ?? 0;
             final timeout = computeEffectiveStallTimeout(
@@ -4206,6 +4392,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _subscriptions.add(
       _player.stream.position.listen((position) {
         _lastPosition = position;
+        if (widget.isChasePlayback) {
+          if (widget.session case final ChasePositionTrackable trackable) {
+            trackable.updatePlaybackPosition(_effectiveRecordedPosition);
+          }
+        }
         var shouldRebuild = false;
         if (!_initialPlaybackStarted &&
             _hasVideoFrame &&
@@ -4620,7 +4811,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (widget.live) {
       if (widget.session case final LiveEdgeResettable resettable) {
         try {
-          await resettable.resetToLiveEdge();
+          await resettable.resetToLiveEdge(forceReauthenticate: true);
         } catch (e) {
           _diag(
             DiagCategory.playback,
@@ -4644,6 +4835,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _buffering = true;
       _hasVideoFrame = false;
       _initialPlaybackStarted = false;
+      _preBufferingEnforcedPause = false;
+      _osdBufferToppingUp = false;
+      _startTimeoutDeferCount = 0;
+      _lastStartTimeoutServedBytes = 0;
+      _demuxerFwBytes = 0;
       _positionAtFirstFrame = null;
       _bufferedAheadSeconds = 0.0;
       _bufferingPercentage = 0.0;
@@ -4661,8 +4857,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   void _enterInterruptedState(String? detail) {
     _resuming = false;
+    _preBufferingEnforcedPause = false;
+    _osdBufferToppingUp = false;
     _stopPreBufferPoller();
     _stopStartupTraceTimer();
+    _ringLog('interrupted', {
+      'live': widget.live,
+      'chase': widget.isChasePlayback,
+      'ahead': _bufferedAheadSeconds.toStringAsFixed(1),
+      'attempts': _autoResumeAttempts,
+    });
+    _recordLiveInstability('interrupted');
     _logPlaybackTrace(
       'interrupted detail=${detail ?? 'stall'} ${_buildCompactDiagnosticsSummary()}',
     );
@@ -4739,11 +4944,49 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _switchingChannel) {
       return;
     }
+    var served = 0;
+    var recentTransfer = false;
+    if (widget.session case final StreamTransferMetrics metrics) {
+      served = metrics.servedBytes;
+      final lastAt = metrics.lastByteServedAt;
+      if (lastAt != null &&
+          _now().difference(lastAt) < const Duration(seconds: 15)) {
+        recentTransfer = true;
+      }
+    }
+    final bytesGrew = served > _lastStartTimeoutServedBytes;
+    final reconnectingPreBuffer =
+        widget.live && _isPreBuffering && _readProxyReconnecting();
+    if (_startTimeoutDeferCount < 24 &&
+        (bytesGrew || recentTransfer || reconnectingPreBuffer)) {
+      _lastStartTimeoutServedBytes = served;
+      _startTimeoutDeferCount++;
+      _ringLog('start_timeout_defer', {
+        'count': _startTimeoutDeferCount,
+        'servedB': served,
+        'bufSec': _effectivePreBufferSeconds,
+        'targetSec': _bufferPlan?.cachePauseWaitSeconds ?? 0,
+      });
+      _diag(
+        DiagCategory.playback,
+        'player: deferring start timeout #$_startTimeoutDeferCount '
+        '(served=${served}B, buf=${_effectivePreBufferSeconds}s)',
+      );
+      _watchdog?.cancel();
+      _watchdog = Timer(const Duration(seconds: 15), _onStartTimeout);
+      return;
+    }
     if (widget.live && widget.onCheckRecordingConflict != null) {
       unawaited(_handlePossibleLiveRecordingConflict());
     }
     final timeoutSec = _bufferPlan?.startTimeoutSeconds ?? startTimeout.inSeconds;
     final diagSummary = _buildCompactDiagnosticsSummary();
+    _ringLog('start_timeout', {
+      'timeoutSec': timeoutSec,
+      'servedB': served,
+      'bufSec': _effectivePreBufferSeconds,
+      'targetSec': _bufferPlan?.cachePauseWaitSeconds ?? 0,
+    });
     _diag(
       DiagCategory.playback,
       'player: no playback within $timeoutSec seconds; '
@@ -5276,6 +5519,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         (_canAbsorbTransientInterruption() || recentTransfer);
     if (canDefer) {
       _stallDeferCount++;
+      _ringLog('stall_defer', {
+        'count': _stallDeferCount,
+        'ahead': _bufferedAheadSeconds.toStringAsFixed(1),
+        'reconn': _readProxyReconnecting(),
+      });
       _diag(
         DiagCategory.playback,
         'player: deferring stall timeout #$_stallDeferCount '
@@ -5301,6 +5549,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       'player: resuming after an interruption at '
       '${_lastPosition.inSeconds}s (live=${widget.live})',
     );
+    _ringLog('resume_start', {
+      'live': widget.live,
+      'chase': widget.isChasePlayback,
+      'attempt': _autoResumeAttempts,
+      'targetSec': _bufferPlan?.cachePauseWaitSeconds ?? 0,
+    });
     _stallTimer?.cancel();
     _autoResumeTimer?.cancel();
     _resumeWatchdogTimer?.cancel();
@@ -5316,6 +5570,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _autoResumeCountdown = 0;
       _interrupted = false;
       _interruptDetail = null;
+      _initialPlaybackStarted = false;
+      _preBufferingEnforcedPause = false;
+      _osdBufferToppingUp = false;
+      _resumeWatchdogDeferCount = 0;
+      _lastResumeWatchdogServedBytes = 0;
+      _demuxerFwBytes = 0;
       _buffering = true;
       _bufferingPercentage = 0.0;
       _bufferedAheadSeconds = 0.0;
@@ -5348,33 +5608,87 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _rootFocusNode.requestFocus();
       }
     });
+    final resumeTargetWaitSec =
+        _bufferPlan?.cachePauseWaitSeconds ??
+        _bufferPlan?.rebufferWaitSeconds ??
+        0;
     final resumeTimeout = computeResumeWatchdogTimeout(
       live: widget.live,
-      rebufferWaitSeconds: _bufferPlan?.rebufferWaitSeconds ?? 0,
+      rebufferWaitSeconds: resumeTargetWaitSec,
     );
-    _resumeWatchdogTimer = Timer(resumeTimeout, () {
-      if (!mounted ||
-          (_playingNow && !_buffering) ||
-          _completed ||
-          _interrupted ||
-          _error != null ||
-          _conflictHandled ||
-          _switchingChannel) {
-        return;
-      }
-      if (!widget.live && _isEffectivelyCompleted) {
-        _handleRecordedCompletion('resume watchdog near end');
-        return;
-      }
-      _enterInterruptedState('再接続がタイムアウトしました。電波状況を確認して再試行します。');
-    });
+    void scheduleResumeWatchdog(Duration timeout) {
+      _resumeWatchdogTimer?.cancel();
+      _resumeWatchdogTimer = Timer(timeout, () {
+        if (!mounted ||
+            (_playingNow && !_buffering && !_isPreBuffering) ||
+            _completed ||
+            _interrupted ||
+            _error != null ||
+            _conflictHandled ||
+            _switchingChannel) {
+          return;
+        }
+        if (!widget.live && _isEffectivelyCompleted) {
+          _handleRecordedCompletion('resume watchdog near end');
+          return;
+        }
+        var served = 0;
+        var recentTransfer = false;
+        if (widget.session case final StreamTransferMetrics metrics) {
+          served = metrics.servedBytes;
+          final lastAt = metrics.lastByteServedAt;
+          if (lastAt != null &&
+              _now().difference(lastAt) < const Duration(seconds: 15)) {
+            recentTransfer = true;
+          }
+        }
+        if (_resumeWatchdogDeferCount < 24 &&
+            (served > _lastResumeWatchdogServedBytes ||
+                recentTransfer ||
+                _readProxyReconnecting())) {
+          _lastResumeWatchdogServedBytes = served;
+          _resumeWatchdogDeferCount++;
+          _ringLog('resume_watchdog_defer', {
+            'count': _resumeWatchdogDeferCount,
+            'servedB': served,
+            'bufSec': _effectivePreBufferSeconds,
+          });
+          scheduleResumeWatchdog(const Duration(seconds: 15));
+          return;
+        }
+        _enterInterruptedState('再接続がタイムアウトしました。電波状況を確認して再試行します。');
+      });
+    }
+
+    scheduleResumeWatchdog(resumeTimeout);
     try {
       await _applyPlayerVolume();
       if (!mounted || _conflictHandled || _switchingChannel) return;
+      final platform = _player.platform;
+      final plan = _bufferPlan;
+      if (platform is NativePlayer && plan != null && plan.useCache) {
+        await platform.setProperty(
+          'cache-pause-initial',
+          plan.cachePauseInitial ? 'yes' : 'no',
+        );
+        if (plan.cachePauseWaitSeconds > 0) {
+          await platform.setProperty(
+            'cache-pause-wait',
+            '${plan.cachePauseWaitSeconds}',
+          );
+        }
+      }
       var resumeUri = widget.session.mediaUri;
       if (widget.live) {
         if (widget.session case final LiveEdgeResettable resettable) {
-          await resettable.resetToLiveEdge();
+          var forceReauth = _autoResumeAttempts >= 1;
+          if (widget.session case final StreamTransferMetrics metrics) {
+            if (metrics.consecutiveReconnectErrors > 0) forceReauth = true;
+          }
+          if (widget.session case final StreamDiagnosticMetrics diagMetrics) {
+            if (diagMetrics.lastUpstreamError != null) forceReauth = true;
+          }
+          await resettable.resetToLiveEdge(forceReauthenticate: forceReauth);
         }
         if (!mounted || _conflictHandled || _switchingChannel) return;
         resumeUri = resumeUri.replace(
@@ -6755,13 +7069,31 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       );
       if (!mounted) return;
       _logPlaybackTrace(
-        'open live=${widget.live} mobile=${widget.liveUseMobile} '
+        'open live=${widget.live} chase=${widget.isChasePlayback} '
+        'mobile=${widget.liveUseMobile} '
         'bufSec=$bufferSeconds disk=${plan.useDiskCache} '
         'hwdec=${_hwdecMode.name} sdk=$_androidSdkInt legacySync=$_useLegacySyncMpvInit',
       );
+      _ringLog('open', {
+        'live': widget.live,
+        'chase': widget.isChasePlayback,
+        'mobile': widget.liveUseMobile,
+        'bufSec': bufferSeconds,
+        'disk': plan.useDiskCache,
+        'maxB': plan.demuxerMaxBytes,
+        'waitSec': plan.cachePauseWaitSeconds,
+        'availMB': availableDiskBytes == null
+            ? -1
+            : (availableDiskBytes ~/ (1024 * 1024)),
+      });
       _startStartupTraceTimer();
       _bufferPlan = plan;
       _initialPlaybackStarted = false;
+      _preBufferingEnforcedPause = false;
+      _osdBufferToppingUp = false;
+      _startTimeoutDeferCount = 0;
+      _lastStartTimeoutServedBytes = 0;
+      _demuxerFwBytes = 0;
       _positionAtFirstFrame = null;
       _lastObservedServedBytes = 0;
       _lastLiveTransferTickAt = null;
@@ -7102,6 +7434,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       onTimeout: () {},
     );
     if (!mounted) return;
+    if (widget.isChasePlayback && widget.onFinalizeChaseRecording != null) {
+      await widget.onFinalizeChaseRecording!(context);
+      if (!mounted) return;
+    }
     final nav = Navigator.of(context);
     if (nav.canPop()) nav.pop();
   }
@@ -7250,6 +7586,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             _errorBackFocusNode.dispose();
             _nextPlayNowFocusNode.dispose();
             _nextCancelFocusNode.dispose();
+            _chaseSuggestSwitchFocusNode.dispose();
+            _chaseSuggestDismissFocusNode.dispose();
             _seekable.dispose();
             _osdFadeController.dispose();
           },
@@ -8157,6 +8495,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _userPaused = false;
+    if (_osdBufferToppingUp) {
+      _osdBufferToppingUp = false;
+      _preBufferingEnforcedPause = false;
+    }
     unawaited(_resumeLivePlayback());
   }
 
@@ -8484,7 +8826,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   bool get _canSwitchLiveChannel =>
-      widget.live &&
+      (widget.live || widget.isChasePlayback) &&
       widget.onSwitchLiveChannel != null &&
       _liveSwitchChannels.length > 1 &&
       _currentLiveSwitchIndex >= 0 &&
@@ -8732,6 +9074,271 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     } finally {
       _switchInFlight = false;
     }
+  }
+
+  Future<void> _executeChaseModeToggle(bool enableChase) async {
+    final toggler = widget.onToggleChaseMode;
+    if (toggler == null ||
+        !mounted ||
+        _chaseToggleInFlight ||
+        _switchInFlight ||
+        _switchingChannel ||
+        _conflictHandled) {
+      return;
+    }
+    _chaseToggleInFlight = true;
+    _closeOsd();
+    _switchingChannelLabel =
+        enableChase ? '追いかけ再生に切り替え' : '通常Liveに切り替え';
+    _ringLog('chase_toggle', {'enable': enableChase});
+
+    var sessionStopped = false;
+    Future<void> stopCurrentSession() async {
+      if (sessionStopped) return;
+      sessionStopped = true;
+      _suppressResumeReportOnDispose = true;
+      await _stopPlaybackForReplacement();
+    }
+
+    try {
+      final nextPlayer = await toggler(context, enableChase, stopCurrentSession);
+      if (!mounted) {
+        _stopOrphanedReplacementPlayer(nextPlayer);
+        return;
+      }
+      if (nextPlayer == null) {
+        if (!sessionStopped) {
+          _suppressResumeReportOnDispose = false;
+          _switchingChannelLabel = null;
+        }
+        return;
+      }
+      try {
+        await _pushReplacementPlayer(nextPlayer);
+      } catch (_) {
+        _stopOrphanedReplacementPlayer(nextPlayer);
+        rethrow;
+      }
+    } catch (e) {
+      _diag(DiagCategory.playback, 'player: chase toggle failed: $e');
+      if (!mounted) return;
+      if (sessionStopped) {
+        setState(() => _switchingChannel = false);
+        _setStartError(
+          enableChase
+              ? '追いかけ再生モードの開始に失敗しました。'
+              : '通常 Live 視聴への切り替えに失敗しました。',
+          allowAfterConflict: true,
+        );
+      } else {
+        _suppressResumeReportOnDispose = false;
+        _switchingChannelLabel = null;
+        _showCustomCornerNotice(
+          enableChase
+              ? '追いかけ再生モードを開始できませんでした'
+              : '通常 Live 視聴に切り替えできませんでした',
+        );
+      }
+    } finally {
+      _chaseToggleInFlight = false;
+    }
+  }
+
+  Future<void> _openLiveBufferQuickDialog() async {
+    if (!widget.live || widget.isChasePlayback || !mounted) return;
+    _osdTimer?.cancel();
+    final current = ref.read(liveBufferSecondsProvider);
+    final availableBytes = Platform.isAndroid
+        ? await _fireTvHelper.getCacheAvailableBytes()
+        : null;
+    if (!mounted) return;
+    final evals = evaluateBufferOptions(
+      options: liveBufferOptionsSeconds,
+      live: true,
+      availableDiskBytes: availableBytes,
+    );
+    final chosen = await showDialog<int>(
+      context: context,
+      builder: (dialogContext) => SimpleDialog(
+        title: const Text('Live バッファ時間（設定と連動）'),
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '変更内容は設定画面にも保存されます。増やした場合は今のバッファを保持したまま差分を追加蓄積します。',
+                  style: Theme.of(dialogContext).textTheme.bodySmall,
+                ),
+                if (availableBytes != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    '端末の空き容量: ${formatStorageBytes(availableBytes)}'
+                    '（安全のため 1.0 GB 以上を残します）',
+                    style: Theme.of(dialogContext).textTheme.bodySmall,
+                  ),
+                ],
+              ],
+            ),
+          ),
+          for (final eval in evals)
+            ListTile(
+              enabled: eval.selectable,
+              autofocus: eval.seconds == current,
+              leading: Icon(
+                eval.seconds == current
+                    ? Icons.radio_button_checked
+                    : Icons.radio_button_unchecked,
+                color: eval.selectable ? null : Theme.of(dialogContext).disabledColor,
+              ),
+              title: Text(formatBufferDurationLabel(eval.seconds)),
+              subtitle: !eval.selectable
+                  ? Text('空き容量不足（必要約 ${formatStorageBytes(eval.estimatedDiskBytes)}）')
+                  : (eval.isRecommended ? const Text('低遅延・安定推奨') : null),
+              onTap: eval.selectable
+                  ? () => Navigator.of(dialogContext).pop(eval.seconds)
+                  : null,
+            ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    _suppressBackPopUntil = DateTime.now().add(
+      const Duration(milliseconds: 300),
+    );
+    if (chosen == null || chosen == current) {
+      if (_osdOpen) _resetOsdTimer();
+      _restoreFocusAfterDialog();
+      return;
+    }
+
+    await ref.read(liveBufferSecondsProvider.notifier).set(chosen);
+    if (!mounted) return;
+    final cacheDir = ref.read(mpvCacheDirectoryProvider) ?? _usedDiskCacheDir?.parent;
+    final nextPlan = computeMpvBufferPlan(
+      live: true,
+      bufferSeconds: chosen,
+      isAndroid: Platform.isAndroid,
+      availableDiskBytes: availableBytes,
+      cacheDirPath: cacheDir?.path,
+      liveUseMobile: widget.liveUseMobile,
+    );
+    final platform = _player.platform;
+    if (platform is NativePlayer && nextPlan.useCache) {
+      await platform.setProperty(
+        'demuxer-max-bytes',
+        '${nextPlan.demuxerMaxBytes}',
+      );
+      await platform.setProperty(
+        'demuxer-max-back-bytes',
+        '${nextPlan.demuxerMaxBackBytes}',
+      );
+      await platform.setProperty(
+        'network-timeout',
+        '${nextPlan.networkTimeoutSeconds}',
+      );
+      await platform.setProperty(
+        'cache-pause',
+        nextPlan.cachePause ? 'yes' : 'no',
+      );
+      await platform.setProperty(
+        'cache-pause-initial',
+        nextPlan.cachePauseInitial ? 'yes' : 'no',
+      );
+    }
+    if (!mounted) return;
+    final ahead = math.max(_bufferedAheadSeconds, _bufferDeltaSeconds);
+    final needsTopUp = chosen > 0 && ahead < (chosen - 1.0);
+    _bufferPlan = nextPlan;
+    _ringLog('osd_buf_change', {
+      'from': current,
+      'to': chosen,
+      'ahead': ahead.toStringAsFixed(1),
+      'topUp': needsTopUp,
+      'maxB': nextPlan.demuxerMaxBytes,
+    });
+    if (needsTopUp) {
+      if (platform is NativePlayer) {
+        await platform.setProperty(
+          'cache-pause-wait',
+          '${nextPlan.cachePauseWaitSeconds}',
+        );
+      }
+      _closeOsd();
+      setState(() {
+        _osdBufferToppingUp = true;
+        _osdBufferTopUpTargetSeconds = chosen;
+        _preBufferingEnforcedPause = true;
+        _userPaused = false;
+      });
+      unawaited(_player.pause());
+      _startPreBufferPoller();
+      return;
+    }
+
+    _osdBufferToppingUp = false;
+    _osdBufferTopUpTargetSeconds = 0;
+    _preBufferingEnforcedPause = false;
+    if (platform is NativePlayer) {
+      final targetWait = _initialPlaybackStarted
+          ? nextPlan.rebufferWaitSeconds
+          : nextPlan.cachePauseWaitSeconds;
+      await platform.setProperty('cache-pause-wait', '$targetWait');
+    }
+    if (!_playingNow && !_userPaused) {
+      unawaited(_player.play());
+    }
+    _closeOsd();
+    _showCustomCornerNotice(
+      'Live バッファを ${formatBufferDurationLabel(chosen)} に変更しました',
+    );
+  }
+
+  Future<void> _openLiveChannelQuickDialog() async {
+    if (!_canSwitchLiveChannel || !mounted) return;
+    _osdTimer?.cancel();
+    final chosen = await showDialog<LiveChannelSwitchEntry>(
+      context: context,
+      builder: (dialogContext) => SimpleDialog(
+        title: const Text('チャンネルを選択'),
+        children: [
+          for (var i = 0; i < _liveSwitchChannels.length; i++)
+            ListTile(
+              autofocus: i == _currentLiveSwitchIndex,
+              leading: Icon(
+                i == _currentLiveSwitchIndex
+                    ? Icons.radio_button_checked
+                    : Icons.live_tv,
+              ),
+              title: Text(_liveSwitchChannels[i].displayChannelName),
+              subtitle: _liveSwitchChannels[i].channel.programTitle.isNotEmpty
+                  ? Text(
+                      _liveSwitchChannels[i].channel.programTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    )
+                  : null,
+              onTap: () =>
+                  Navigator.of(dialogContext).pop(_liveSwitchChannels[i]),
+            ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    _suppressBackPopUntil = DateTime.now().add(
+      const Duration(milliseconds: 300),
+    );
+    if (chosen == null ||
+        chosen.channel.id == _activeLiveChannel?.id &&
+            chosen.primaryReg.host ==
+                _liveSwitchChannels[_currentLiveSwitchIndex].primaryReg.host) {
+      if (_osdOpen) _resetOsdTimer();
+      _restoreFocusAfterDialog();
+      return;
+    }
+    _closeOsd();
+    await _executeLiveChannelSwitch(chosen);
   }
 
   void _resetLiveCatchUpState({required bool resetPlayerRate}) {
@@ -9263,7 +9870,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         }
         if (key == LogicalKeyboardKey.bracketLeft ||
             key == LogicalKeyboardKey.pageUp) {
-          if (widget.live && _canSwitchLiveChannel) {
+          if ((widget.live || widget.isChasePlayback) && _canSwitchLiveChannel) {
             final target = _previewTargetFor(ChannelSwitchDirection.previous);
             if (target != null) unawaited(_executeLiveChannelSwitch(target));
           } else if (!widget.live && _chapters.isNotEmpty) {
@@ -9273,7 +9880,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         }
         if (key == LogicalKeyboardKey.bracketRight ||
             key == LogicalKeyboardKey.pageDown) {
-          if (widget.live && _canSwitchLiveChannel) {
+          if ((widget.live || widget.isChasePlayback) && _canSwitchLiveChannel) {
             final target = _previewTargetFor(ChannelSwitchDirection.next);
             if (target != null) unawaited(_executeLiveChannelSwitch(target));
           } else if (!widget.live && _chapters.isNotEmpty) {
@@ -9374,6 +9981,58 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         key == LogicalKeyboardKey.arrowDown &&
         !nextCardFocused) {
       _nextPlayNowFocusNode.requestFocus();
+      return KeyEventResult.handled;
+    }
+    final chaseBannerActive =
+        _showChaseSuggestionBanner &&
+        !_osdOpen &&
+        !_detailOpen &&
+        !_seekHudVisible &&
+        !_interrupted;
+    final chaseBannerFocused =
+        _chaseSuggestSwitchFocusNode.hasFocus ||
+        _chaseSuggestDismissFocusNode.hasFocus;
+    if (chaseBannerFocused) {
+      if (key == LogicalKeyboardKey.escape ||
+          key == LogicalKeyboardKey.goBack) {
+        _liveInstabilityDetector.dismiss();
+        setState(() => _showChaseSuggestionBanner = false);
+        _rootFocusNode.requestFocus();
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowUp) {
+        _rootFocusNode.requestFocus();
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowLeft ||
+          key == LogicalKeyboardKey.arrowRight) {
+        return KeyEventResult.ignored;
+      }
+    }
+    if (chaseBannerActive &&
+        !isRepeat &&
+        (key == LogicalKeyboardKey.escape || key == LogicalKeyboardKey.goBack)) {
+      _liveInstabilityDetector.dismiss();
+      setState(() => _showChaseSuggestionBanner = false);
+      _rootFocusNode.requestFocus();
+      return KeyEventResult.handled;
+    }
+    if (chaseBannerActive &&
+        !isRepeat &&
+        key == LogicalKeyboardKey.arrowDown &&
+        !chaseBannerFocused) {
+      _chaseSuggestSwitchFocusNode.requestFocus();
+      return KeyEventResult.handled;
+    }
+    if (!isRepeat &&
+        _canSwitchLiveChannel &&
+        (key == LogicalKeyboardKey.channelUp ||
+            key == LogicalKeyboardKey.channelDown)) {
+      final dir = key == LogicalKeyboardKey.channelUp
+          ? ChannelSwitchDirection.next
+          : ChannelSwitchDirection.previous;
+      final target = _previewTargetFor(dir);
+      if (target != null) unawaited(_executeLiveChannelSwitch(target));
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowLeft ||
@@ -9542,17 +10201,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       resuming: _resuming,
     );
     final canLiveSwitch =
-        widget.live &&
+        (widget.live || widget.isChasePlayback) &&
         !_detailOpen &&
         !_interrupted &&
         _error == null &&
         !_switchingChannel &&
         _canSwitchLiveChannel &&
-        canSwitchLiveChannelOnDirectionKey(
-          live: widget.live,
-          liveDelayedByPause: _liveDelayedByPause,
-          playingNow: _playingNow,
-        );
+        (widget.isChasePlayback ||
+            canSwitchLiveChannelOnDirectionKey(
+              live: widget.live,
+              liveDelayedByPause: _liveDelayedByPause,
+              playingNow: _playingNow,
+            ));
     final canTouchSwipeChannels = canLiveSwitch;
 
     return PopScope(
@@ -9786,7 +10446,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                           ),
                         if (!_conflictHandled &&
                             (loadingLabel != null ||
-                                (!_interrupted && _isPreBuffering)))
+                                (!_interrupted &&
+                                    (_isPreBuffering || _osdBufferToppingUp))))
                           _buildLoadingOverlay(loadingLabel ?? '読み込み中…'),
                         if (_hudText != null && !_osdOpen) _buildStatusHud(),
                         if (shouldShowPlayerCornerNotice(
@@ -10030,6 +10691,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                             !_conflictHandled &&
                             !_switchingChannel)
                           _buildInterruptionBanner(),
+                        if (_showChaseSuggestionBanner &&
+                            !_osdOpen &&
+                            !_detailOpen &&
+                            !_interrupted &&
+                            _error == null &&
+                            !_switchingChannel &&
+                            !_conflictHandled)
+                          _buildChaseSuggestionCard(),
                         if (_currentNextEpisodeCountdown().visible &&
                             !_osdOpen &&
                             !_detailOpen &&
@@ -10231,7 +10900,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                 ),
               if (!_conflictHandled &&
                   (loadingLabel != null ||
-                      (!_interrupted && _isPreBuffering)))
+                      (!_interrupted &&
+                          (_isPreBuffering || _osdBufferToppingUp))))
                 _buildLoadingOverlay(loadingLabel ?? '読み込み中…'),
               if (_hudText != null) _buildStatusHud(),
               if (shouldShowPlayerCornerNotice(
@@ -10329,6 +10999,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               ],
               if (_interrupted && !_conflictHandled && !_switchingChannel)
                 _buildInterruptionBanner(),
+              if (_showChaseSuggestionBanner &&
+                  !_osdOpen &&
+                  !_detailOpen &&
+                  !_interrupted &&
+                  _error == null &&
+                  !_switchingChannel &&
+                  !_conflictHandled)
+                _buildChaseSuggestionCard(),
               if (_currentNextEpisodeCountdown().visible && !_switchingChannel)
                 _buildNextEpisodeCountdownCard(
                   _currentNextEpisodeCountdown().remainingSeconds,
@@ -10529,6 +11207,97 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     );
   }
 
+  Widget _buildChaseSuggestionCard() {
+    final hint = _uiMode.isTv
+        ? '下キーで操作 / 戻るで閉じる'
+        : '操作を選択するか閉じてください';
+    return Positioned(
+      left: 24,
+      bottom: 24,
+      child: Container(
+        width: 380,
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.90),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: Colors.amberAccent, width: 1.5),
+          boxShadow: const [
+            BoxShadow(
+              color: Colors.black54,
+              blurRadius: 12,
+              offset: Offset(0, 4),
+            ),
+          ],
+        ),
+        child: FocusTraversalGroup(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Row(
+                children: [
+                  Icon(Icons.timelapse, color: Colors.amberAccent, size: 18),
+                  SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '回線が不安定です',
+                      style: TextStyle(
+                        color: Colors.amberAccent,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                '裏録画による「追いかけ再生モード」に切り替えると、途切れた区間を欠けずに補充できます。',
+                style: TextStyle(color: Colors.white, fontSize: 13),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                hint,
+                style: const TextStyle(color: Colors.white60, fontSize: 11),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  OutlinedButton(
+                    focusNode: _chaseSuggestDismissFocusNode,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      side: const BorderSide(color: Colors.white54),
+                    ),
+                    onPressed: () {
+                      _liveInstabilityDetector.dismiss();
+                      setState(() => _showChaseSuggestionBanner = false);
+                      if (_rootFocusNode.canRequestFocus) {
+                        _rootFocusNode.requestFocus();
+                      }
+                    },
+                    child: const Text('このまま続ける'),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton.icon(
+                    focusNode: _chaseSuggestSwitchFocusNode,
+                    onPressed: () {
+                      setState(() => _showChaseSuggestionBanner = false);
+                      unawaited(_executeChaseModeToggle(true));
+                    },
+                    icon: const Icon(Icons.timelapse, size: 18),
+                    label: const Text('切り替える'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildNextEpisodeCountdownCard(int remainingSeconds) {
     return Positioned(
       right: 28,
@@ -10671,16 +11440,28 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   Widget _buildLoadingOverlay(String fallbackLabel) {
     final plan = _bufferPlan;
-    final targetSeconds = _initialPlaybackStarted
-        ? (plan?.rebufferWaitSeconds ?? 0)
-        : (plan?.cachePauseWaitSeconds ?? 0);
+    final targetSeconds = _osdBufferToppingUp
+        ? _osdBufferTopUpTargetSeconds
+        : (_initialPlaybackStarted
+              ? (plan?.rebufferWaitSeconds ?? 0)
+              : (plan?.cachePauseWaitSeconds ?? 0));
+    final currentSeconds = _osdBufferToppingUp
+        ? computePreBufferSeconds(
+            targetSeconds: _osdBufferTopUpTargetSeconds,
+            demuxerCacheDuration: _bufferedAheadSeconds,
+            bufferingPercentage: _bufferingPercentage,
+            bufferDeltaSeconds: _bufferDeltaSeconds,
+            liveTransferSeconds: _liveTransferAccumulatedSeconds,
+          )
+        : _effectiveLoadingCurrentSeconds;
     final spec = liveLoadingOverlaySpec(
       isLive: widget.live,
-      isPreBuffering: _isPreBuffering,
+      isPreBuffering: _isPreBuffering || _osdBufferToppingUp,
       targetSeconds: targetSeconds,
-      currentSeconds: _effectiveLoadingCurrentSeconds,
+      currentSeconds: currentSeconds,
       bufferingPercentage: _bufferingPercentage,
       fallbackLabel: fallbackLabel,
+      isTopUp: _osdBufferToppingUp,
     );
     return IgnorePointer(
       child: Center(
@@ -11329,28 +12110,36 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     ({List<({String label, Color color})> badges, Color barColor})? liveStatus,
     bool compactWidth = false,
   }) {
-    final activeChannel = widget.live ? _activeLiveChannel : null;
+    final activeChannel =
+        (widget.live || widget.isChasePlayback) ? _activeLiveChannel : null;
     final activeServiceKey = activeChannel != null
         ? liveServiceKey(activeChannel)
         : null;
-    final activeLogoBytes = widget.live
+    final activeLogoBytes = (widget.live || widget.isChasePlayback)
         ? (activeServiceKey != null ? _liveChannelLogos[activeServiceKey] : null)
         : _recordedChannelLogo;
-    final activeChannelNumber = widget.live
+    final activeChannelNumber = (widget.live || widget.isChasePlayback)
         ? (activeServiceKey != null
               ? _liveChannelNumbers[activeServiceKey]
               : null)
         : _recordedChannelNumber;
     final channelLabel =
         (!widget.live &&
+            !widget.isChasePlayback &&
             widget.recordedChannelName != null &&
             widget.recordedChannelName!.trim().isNotEmpty)
         ? widget.recordedChannelName!.trim()
-        : widget.title;
+        : (activeChannel?.channelName ?? widget.title);
     final statusBadges = <Widget>[
       _buildBufferBadge(),
       if (_osdOpen && formatThroughputMbps(_recentThroughputMbps) != null)
         _buildThroughputBadge(),
+      if (widget.isChasePlayback)
+        buildPlayerOsdStatusBadge(
+          label: '追いかけ再生',
+          color: const Color(0xFF00796B),
+          icon: Icons.timelapse,
+        ),
       if (widget.live && _sameChannelRecording)
         buildPlayerOsdStatusBadge(
           label: '録画中',
@@ -11608,6 +12397,38 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               ? null
               : () => unawaited(_executeQualitySwitch()),
         ),
+      if (widget.live && !widget.isChasePlayback)
+        _osdButton(
+          icon: Icons.hourglass_bottom,
+          label:
+              'バッファ: ${formatBufferDurationLabel(ref.watch(liveBufferSecondsProvider))}',
+          compact: compact,
+          onPressed: _switchingChannel
+              ? null
+              : () => unawaited(_openLiveBufferQuickDialog()),
+        ),
+      if (widget.onToggleChaseMode != null)
+        _osdButton(
+          icon: widget.isChasePlayback
+              ? Icons.timelapse
+              : Icons.history_toggle_off,
+          label: widget.isChasePlayback ? '追いかけ再生 ON' : '追いかけ再生 OFF',
+          compact: compact,
+          onPressed: (_switchingChannel || _chaseToggleInFlight)
+              ? null
+              : () => unawaited(
+                  _executeChaseModeToggle(!widget.isChasePlayback),
+                ),
+        ),
+      if (widget.isChasePlayback && _canSwitchLiveChannel)
+        _osdButton(
+          icon: Icons.live_tv,
+          label: 'チャンネル',
+          compact: compact,
+          onPressed: _switchingChannel
+              ? null
+              : () => unawaited(_openLiveChannelQuickDialog()),
+        ),
       if (widget.live &&
           _sameChannelRecording &&
           _activeSameChannelSchedule != null &&
@@ -11663,20 +12484,22 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }) {
     final now = _now();
     final playbackNow = _effectiveLivePlaybackClock(now);
-    final activeChannel = widget.live ? _activeLiveChannel : null;
+    final activeChannel =
+        (widget.live || widget.isChasePlayback) ? _activeLiveChannel : null;
     final activeServiceKey = activeChannel != null
         ? liveServiceKey(activeChannel)
         : null;
-    final activeLogoBytes = widget.live
+    final activeLogoBytes = (widget.live || widget.isChasePlayback)
         ? (activeServiceKey != null ? _liveChannelLogos[activeServiceKey] : null)
         : _recordedChannelLogo;
-    final activeChannelNumber = widget.live
+    final activeChannelNumber = (widget.live || widget.isChasePlayback)
         ? (activeServiceKey != null
               ? _liveChannelNumbers[activeServiceKey]
               : null)
         : _recordedChannelNumber;
     final channelLabel =
         (!widget.live &&
+            !widget.isChasePlayback &&
             widget.recordedChannelName != null &&
             widget.recordedChannelName!.trim().isNotEmpty)
         ? widget.recordedChannelName!.trim()
@@ -11772,6 +12595,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   ),
                   const SizedBox(width: 8),
                   _buildBufferBadge(),
+                  if (widget.isChasePlayback) ...[
+                    const SizedBox(width: 6),
+                    buildPlayerOsdStatusBadge(
+                      label: '追いかけ再生',
+                      color: const Color(0xFF00796B),
+                      icon: Icons.timelapse,
+                    ),
+                  ],
                   if (widget.live && _sameChannelRecording) ...[
                     const SizedBox(width: 6),
                     buildPlayerOsdStatusBadge(
@@ -12269,6 +13100,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                     icon: const Icon(Icons.refresh),
                     label: const Text('今すぐ再開'),
                   ),
+                  if (widget.live &&
+                      !widget.isChasePlayback &&
+                      widget.onToggleChaseMode != null)
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.amberAccent,
+                        side: const BorderSide(color: Colors.amberAccent),
+                      ),
+                      onPressed: () =>
+                          unawaited(_executeChaseModeToggle(true)),
+                      icon: const Icon(Icons.timelapse, size: 18),
+                      label: const Text('追いかけ再生で開く'),
+                    ),
                   OutlinedButton.icon(
                     focusNode: _closeBannerFocusNode,
                     style: OutlinedButton.styleFrom(

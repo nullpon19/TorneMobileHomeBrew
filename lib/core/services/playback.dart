@@ -16,7 +16,11 @@ class UnsupportedPlaybackEngine implements PlaybackEngine {
   bool get isSupported => false;
 
   @override
-  Future<PlaybackSession> startPlayback(RecordedTitle title, TitleRes res) {
+  Future<PlaybackSession> startPlayback(
+    RecordedTitle title,
+    TitleRes res, {
+    bool isChaseRecording = false,
+  }) {
     throw NasneError.unsupported(
       'playback:startPlayback',
       detail: 'DTCP-IP playback is not implemented in v1',

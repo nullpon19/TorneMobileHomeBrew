@@ -120,6 +120,9 @@ class _AppShellState extends ConsumerState<AppShell> {
     _railFocusNode.addListener(_handleRailFocusChange);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      unawaited(
+        cleanupPendingChaseRecordings(ProviderScope.containerOf(context)),
+      );
       if (!ref.read(uiControlModeProvider).isTv) return;
       if (_railFocusNode.context != null && !_railFocusNode.hasFocus) {
         _focusSelectedRailDestination(ref.read(tabIndexProvider));
