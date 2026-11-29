@@ -2967,9 +2967,73 @@ Future<void> _finalizeChaseRecording({
   required String scheduleId,
   required String titleId,
   required bool createdByChase,
+  DateTime? scheduleEnd,
+  bool allowContinueRecording = true,
 }) async {
   if (!createdByChase) return;
   final services = container.read(deviceServicesProvider(ownerReg));
+  final policy = container.read(chaseRecordingRetentionPolicyProvider);
+
+  final ChaseFinalizeAction action;
+  switch (policy) {
+    case ChaseRecordingRetentionPolicy.alwaysKeep:
+      action = ChaseFinalizeAction.stopAndKeep;
+    case ChaseRecordingRetentionPolicy.autoDelete:
+      action = ChaseFinalizeAction.stopAndDelete;
+    case ChaseRecordingRetentionPolicy.ask:
+      if (!playerContext.mounted) {
+        action = ChaseFinalizeAction.stopAndKeep;
+      } else {
+        final canContinue = canOfferContinueChaseRecording(
+          allowContinueRecording: allowContinueRecording,
+          scheduleEnd: scheduleEnd,
+          now: DateTime.now(),
+        );
+        final picked = await showDialog<ChaseFinalizeAction>(
+          context: playerContext,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('録画タイムシフトの一時録画'),
+            content: Text(
+              canContinue
+                  ? '番組はまだ放送中です。\n'
+                      'このまま裏録画を続けるか、停止して残す／削除するかを選択してください。'
+                  : '視聴終了またはチャンネル切替に伴い、裏録画を停止します。\n'
+                      'この録画データを残しますか？それとも削除しますか？',
+            ),
+            actions: [
+              if (canContinue)
+                OutlinedButton(
+                  onPressed: () => Navigator.of(
+                    dialogContext,
+                  ).pop(ChaseFinalizeAction.continueRecording),
+                  child: const Text('このまま録画を続ける'),
+                ),
+              TextButton(
+                onPressed: () => Navigator.of(
+                  dialogContext,
+                ).pop(ChaseFinalizeAction.stopAndKeep),
+                child: const Text('停止して残す'),
+              ),
+              FilledButton(
+                autofocus: true,
+                onPressed: () => Navigator.of(
+                  dialogContext,
+                ).pop(ChaseFinalizeAction.stopAndDelete),
+                child: const Text('停止して削除'),
+              ),
+            ],
+          ),
+        );
+        action = picked ?? ChaseFinalizeAction.stopAndKeep;
+      }
+  }
+
+  if (action == ChaseFinalizeAction.continueRecording) {
+    invalidateRecordingRelatedProviders(container, ownerReg);
+    await _removePendingChaseCleanup(container, ownerReg.host, scheduleId);
+    return;
+  }
+
   try {
     await stopRecordingScheduleAndRefresh(
       container: container,
@@ -2982,42 +3046,7 @@ Future<void> _finalizeChaseRecording({
     invalidateRecordingRelatedProviders(container, ownerReg);
   }
 
-  final policy = container.read(chaseRecordingRetentionPolicyProvider);
-  if (policy == ChaseRecordingRetentionPolicy.alwaysKeep) {
-    await waitUntilTitleStopped(titles: services.titles, titleId: titleId);
-    invalidateRecordingRelatedProviders(container, ownerReg);
-    await _removePendingChaseCleanup(container, ownerReg.host, scheduleId);
-    return;
-  }
-
-  var shouldDelete = policy == ChaseRecordingRetentionPolicy.autoDelete;
-  if (policy == ChaseRecordingRetentionPolicy.ask) {
-    if (!playerContext.mounted) return;
-    final confirmed = await showDialog<bool>(
-      context: playerContext,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('録画タイムシフトの一時録画'),
-        content: const Text(
-          '視聴終了またはチャンネル切替に伴い、裏録画を停止しました。\n'
-          'この録画データを残しますか？それとも削除しますか？',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('残す'),
-          ),
-          FilledButton(
-            autofocus: true,
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('削除する'),
-          ),
-        ],
-      ),
-    );
-    shouldDelete = confirmed == true;
-  }
-
-  if (!shouldDelete) {
+  if (action == ChaseFinalizeAction.stopAndKeep) {
     await waitUntilTitleStopped(titles: services.titles, titleId: titleId);
     invalidateRecordingRelatedProviders(container, ownerReg);
     await _removePendingChaseCleanup(container, ownerReg.host, scheduleId);
@@ -3108,12 +3137,16 @@ Future<Widget?> _startChaseModePlayer({
   late final String scheduleId;
   late final bool createdByChase;
   late final Set<String> baselineIds;
+  late final DateTime chaseRecordingStartedAt;
+  late final DateTime? scheduleEnd;
 
   if (existingSchedule != null) {
     ownerReg = reg;
     scheduleId = existingSchedule.id;
     createdByChase = false;
     baselineIds = const <String>{};
+    chaseRecordingStartedAt = existingSchedule.start;
+    scheduleEnd = existingSchedule.end;
     debugPrint('[tmhb:chase] reusing active scheduleId=$scheduleId');
   } else {
     final recResult = await _startCurrentLiveRecording(
@@ -3131,6 +3164,8 @@ Future<Widget?> _startChaseModePlayer({
     ownerReg = scheduleOwnerById[created.id] ?? reg;
     scheduleId = created.id;
     createdByChase = true;
+    chaseRecordingStartedAt = startedAt;
+    scheduleEnd = created.end;
     baselineIds = await snapshotTitleIds(ownerReg);
     debugPrint(
       '[tmhb:chase] created scheduleId=$scheduleId baseline=${baselineIds.length}',
@@ -3289,6 +3324,8 @@ Future<Widget?> _startChaseModePlayer({
     multiNasneRegs: multiNasneRegs,
     liveSwitchChannels: switchCtx.entries,
     currentLiveSwitchIndex: switchCtx.currentIndex,
+    chaseRecordingStartedAt: chaseRecordingStartedAt,
+    scheduleEnd: scheduleEnd,
     initialCornerNotice:
         initialCornerNoticeOverride ?? '録画タイムシフトに切り替えました',
     onLiveSessionFinished: onLiveSessionFinished,
@@ -3309,6 +3346,8 @@ PlayerScreen _buildChasePlayerScreen({
   required List<RegisteredNasne> multiNasneRegs,
   required List<LiveChannelSwitchEntry> liveSwitchChannels,
   required int currentLiveSwitchIndex,
+  DateTime? chaseRecordingStartedAt,
+  DateTime? scheduleEnd,
   Duration? initialStart,
   String? initialCornerNotice,
   void Function(RegisteredNasne ownerReg, LiveChannel? lastChannel)?
@@ -3369,7 +3408,10 @@ PlayerScreen _buildChasePlayerScreen({
     scheduleId: ownerReg,
   };
   var finalized = false;
-  Future<void> finalizeOnce(BuildContext playerContext) async {
+  Future<void> finalizeOnce(
+    BuildContext playerContext, {
+    bool allowContinueRecording = true,
+  }) async {
     if (finalized) return;
     finalized = true;
     await _finalizeChaseRecording(
@@ -3379,6 +3421,8 @@ PlayerScreen _buildChasePlayerScreen({
       scheduleId: scheduleId,
       titleId: titleId,
       createdByChase: createdByChase,
+      scheduleEnd: scheduleEnd,
+      allowContinueRecording: allowContinueRecording,
     );
   }
 
@@ -3387,6 +3431,7 @@ PlayerScreen _buildChasePlayerScreen({
     session: session,
     live: false,
     isChasePlayback: true,
+    chaseRecordingStartedAt: chaseRecordingStartedAt,
     initialStart: initialStart,
     liveUseMobile: useMobile,
     canSwitchQuality: canSwitchQuality,
@@ -3587,6 +3632,8 @@ PlayerScreen _buildChasePlayerScreen({
               multiNasneRegs: multiNasneRegs,
               liveSwitchChannels: liveSwitchChannels,
               currentLiveSwitchIndex: currentLiveSwitchIndex,
+              chaseRecordingStartedAt: chaseRecordingStartedAt,
+              scheduleEnd: scheduleEnd,
               initialStart: resumeFrom > Duration.zero ? resumeFrom : null,
               initialCornerNotice:
                   nextRes.quality == 'mobile'
@@ -3603,7 +3650,12 @@ PlayerScreen _buildChasePlayerScreen({
     ) async {
       await stopCurrentSession();
       if (!playerContext.mounted) return null;
-      await finalizeOnce(playerContext);
+      await finalizeOnce(
+        playerContext,
+        allowContinueRecording:
+            multiNasneRegs.length > 1 ||
+            target.channel.serviceId == channel.serviceId,
+      );
       if (!playerContext.mounted) return null;
       return _startChaseModePlayer(
         container: container,

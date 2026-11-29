@@ -24,8 +24,8 @@ class JikkyoPlaybackController {
 
   static const int recordedChunkSeconds = 1200; // 20-minute chunk
   static const int maxCachedBodyChunks = 3;
-  static const int maxLiveBufferItems = 4000;
-  static const int liveRetentionMs = 7 * 60 * 1000;
+  static const int maxLiveBufferItems = 6000;
+  static const int liveRetentionMs = 15 * 60 * 1000;
 
   bool _disposed = false;
   bool _isLive = false;

@@ -245,3 +245,20 @@ Future<bool> Function() buildNasneRecordingActiveChecker(
     return isDidlItemStillRecording(doc);
   };
 }
+
+/// User-selected disposition for a temporary chase-playback recording when
+/// exiting or switching away.
+enum ChaseFinalizeAction { continueRecording, stopAndKeep, stopAndDelete }
+
+/// Returns whether offering "このまま録画を続ける" is valid on chase exit/switch
+/// (only when tuner rules permit keeping the recording and [scheduleEnd] has not
+/// passed).
+bool canOfferContinueChaseRecording({
+  required bool allowContinueRecording,
+  required DateTime? scheduleEnd,
+  required DateTime now,
+}) {
+  if (!allowContinueRecording) return false;
+  if (scheduleEnd == null) return true;
+  return now.isBefore(scheduleEnd);
+}

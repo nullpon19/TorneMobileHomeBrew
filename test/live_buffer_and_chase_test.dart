@@ -20,6 +20,48 @@ import 'package:tmhb/ui/player_error_policy.dart';
 import 'package:tmhb/ui/player_screen.dart';
 import 'package:tmhb/ui/recording_stop_action.dart';
 
+class _FakeLiveJikkyoConn implements JikkyoLiveConnection {
+  @override
+  bool get isConnected => true;
+
+  @override
+  Future<void> dispose() async {}
+}
+
+class _FakeLiveJikkyoClient implements JikkyoClient {
+  void Function(JikkyoComment comment)? _onComment;
+  void Function(bool connected)? _onConnectionChanged;
+
+  void emit(JikkyoComment c) => _onComment?.call(c);
+  void setConnected(bool v) => _onConnectionChanged?.call(v);
+
+  @override
+  Future<Map<String, JikkyoChannelLiveInfo>> fetchChannelsInfo({
+    bool forceRefresh = false,
+  }) async => const {};
+
+  @override
+  Future<List<JikkyoComment>> fetchKakolog({
+    required String jkId,
+    required DateTime startTime,
+    required DateTime endTime,
+  }) async => const [];
+
+  @override
+  JikkyoLiveConnection connectLive({
+    required String jkId,
+    required void Function(JikkyoComment comment) onComment,
+    void Function(bool connected)? onConnectionChanged,
+  }) {
+    _onComment = onComment;
+    _onConnectionChanged = onConnectionChanged;
+    return _FakeLiveJikkyoConn();
+  }
+
+  @override
+  void dispose() {}
+}
+
 class _FakeSoapTransport implements SoapTransport {
   _FakeSoapTransport(this.onCall);
 
@@ -1176,6 +1218,92 @@ void main() {
       final resp2 = await req2.close();
       final resumed = await _readAllBytes(resp2);
       expect(resumed, Uint8List.sublistView(full, 10 * 188, 16 * 188));
+    });
+
+    test('canOfferContinueChaseRecording honors tuner allowance and scheduleEnd', () {
+      final now = DateTime.parse('2026-11-29T13:15:00+09:00');
+      expect(
+        canOfferContinueChaseRecording(
+          allowContinueRecording: true,
+          scheduleEnd: now.add(const Duration(minutes: 15)),
+          now: now,
+        ),
+        isTrue,
+      );
+      expect(
+        canOfferContinueChaseRecording(
+          allowContinueRecording: true,
+          scheduleEnd: now.subtract(const Duration(seconds: 1)),
+          now: now,
+        ),
+        isFalse,
+      );
+      expect(
+        canOfferContinueChaseRecording(
+          allowContinueRecording: false,
+          scheduleEnd: now.add(const Duration(minutes: 15)),
+          now: now,
+        ),
+        isFalse,
+      );
+    });
+
+    test('resolveChaseJikkyoPlaybackClock tracks recordingStartedAt + offset clamped to now', () {
+      final now = DateTime.parse('2026-11-29T13:10:00+09:00');
+      final startedAt = DateTime.parse('2026-11-29T13:05:00+09:00');
+      expect(
+        resolveChaseJikkyoPlaybackClock(
+          now: now,
+          recordingStartedAt: startedAt,
+          playbackPosition: const Duration(minutes: 3),
+        ),
+        DateTime.parse('2026-11-29T13:08:00+09:00'),
+      );
+      expect(
+        resolveChaseJikkyoPlaybackClock(
+          now: now,
+          recordingStartedAt: startedAt,
+          playbackPosition: const Duration(minutes: 6),
+        ),
+        now,
+      );
+      expect(
+        resolveChaseJikkyoPlaybackClock(
+          now: now,
+          recordingStartedAt: null,
+          playbackPosition: const Duration(minutes: 2),
+        ),
+        now,
+      );
+    });
+
+    test('JikkyoPlaybackController holds 15-min live retention and replays chase-delayed comments', () {
+      expect(JikkyoPlaybackController.liveRetentionMs, 15 * 60 * 1000);
+      expect(JikkyoPlaybackController.maxLiveBufferItems, 6000);
+
+      final fakeClient = _FakeLiveJikkyoClient();
+      final ctrl = JikkyoPlaybackController(client: fakeClient);
+      addTearDown(ctrl.dispose);
+
+      ctrl.startLive(jkId: 'jk1', initialNasneTitle: 'Test');
+      fakeClient.setConnected(true);
+      expect(ctrl.liveConnected, isTrue);
+
+      final now = DateTime.now();
+      final twoMinAgo = now.subtract(const Duration(minutes: 2));
+      fakeClient.emit(
+        JikkyoComment(
+          no: 1,
+          timestampMs: twoMinAgo.millisecondsSinceEpoch - 500,
+          text: 'chase delayed comment',
+        ),
+      );
+
+      final out = ctrl.pollLiveComments(
+        effectivePlaybackClock: twoMinAgo,
+        delaySeconds: 0,
+      );
+      expect(out.map((c) => c.text), ['chase delayed comment']);
     });
   });
 }

@@ -1442,6 +1442,18 @@ int resolveLiveJikkyoDelaySeconds({
   return baseLiveDelaySeconds + effectiveBufferDelay;
 }
 
+/// Computes the wall-clock broadcast timestamp for Niconico Jikkyo during
+/// chase playback (`recordingStartedAt + playbackPosition`), clamped to [now].
+DateTime resolveChaseJikkyoPlaybackClock({
+  required DateTime now,
+  required DateTime? recordingStartedAt,
+  required Duration playbackPosition,
+}) {
+  if (recordingStartedAt == null) return now;
+  final computed = recordingStartedAt.add(playbackPosition);
+  return computed.isAfter(now) ? now : computed;
+}
+
 /// Returns `true` when cached live EPG data in the player has exceeded [maxAge]
 /// and should be silently refreshed on OSD open.
 bool shouldRefreshPlayerLiveGuide({
@@ -2993,6 +3005,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.onLivePlaybackFinished,
     this.isChasePlayback = false,
     this.isInProgressRecording = false,
+    this.chaseRecordingStartedAt,
     this.onToggleChaseMode,
     this.onFinalizeChaseRecording,
     this.onRolloverChaseProgramme,
@@ -3142,6 +3155,10 @@ class PlayerScreen extends ConsumerStatefulWidget {
 
   /// Whether this recorded-title session is still actively recording on nasne.
   final bool isInProgressRecording;
+
+  /// Actual start wall-clock timestamp of the chase recording on nasne, used to
+  /// map playback offset to real-time Niconico Jikkyo timestamps.
+  final DateTime? chaseRecordingStartedAt;
 
   /// Switches between normal Live and background-recorded chase playback while
   /// preserving the active channel and quality selection.
@@ -6072,7 +6089,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   JikkyoChannelMatch _resolveCurrentJikkyoMatch(JikkyoSettings settings) {
-    if (widget.live) {
+    if (widget.live || widget.isChasePlayback) {
       final ch = _activeLiveChannel;
       final chNum = ch != null ? _liveChannelNumbers[liveServiceKey(ch)] : null;
       return resolveJikkyoChannel(
@@ -6110,13 +6127,23 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       },
     );
     _jikkyoController = controller;
-    if (widget.live) {
+    if (widget.live || widget.isChasePlayback) {
       final ch = _activeLiveChannel;
+      final now = _now();
+      final clock = widget.isChasePlayback
+          ? resolveChaseJikkyoPlaybackClock(
+              now: now,
+              recordingStartedAt:
+                  widget.chaseRecordingStartedAt ??
+                  widget.recordedScheduledStart,
+              playbackPosition: _effectiveRecordedPosition,
+            )
+          : _effectiveLivePlaybackClock(now);
       final liveTitle = ch != null
           ? resolveLiveOsdProgramInfo(
               channel: ch,
               guideEvents: _guideEventsForChannel(ch),
-              now: _effectiveLivePlaybackClock(_now()),
+              now: clock,
             ).currentTitle
           : widget.title;
       controller.startLive(jkId: match.jkId!, initialNasneTitle: liveTitle);
@@ -6163,9 +6190,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (controller == null) return;
     final settings = ref.read(jikkyoSettingsProvider);
 
-    if (widget.live) {
+    if (widget.live || widget.isChasePlayback) {
       final now = _now();
-      final playbackClock = _effectiveLivePlaybackClock(now);
+      final playbackClock = widget.isChasePlayback
+          ? resolveChaseJikkyoPlaybackClock(
+              now: now,
+              recordingStartedAt:
+                  widget.chaseRecordingStartedAt ??
+                  widget.recordedScheduledStart,
+              playbackPosition: _effectiveRecordedPosition,
+            )
+          : _effectiveLivePlaybackClock(now);
       final ch = _activeLiveChannel;
       if (ch != null) {
         final currentTitle = resolveLiveOsdProgramInfo(
@@ -6176,14 +6211,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         controller.updateLiveProgramTitle(currentTitle);
       }
       if (!_playingNow || _buffering || _interrupted) return;
+      final delaySeconds = widget.isChasePlayback
+          ? settings.liveDelaySeconds
+          : resolveLiveJikkyoDelaySeconds(
+              baseLiveDelaySeconds: settings.liveDelaySeconds,
+              liveDelayedByPause: _liveDelayedByPause,
+              configuredLiveBufferSeconds: _bufferPlan?.configuredSeconds ?? 0,
+              bufferedAheadSeconds: _bufferedAheadSeconds,
+            );
       final incoming = controller.pollLiveComments(
         effectivePlaybackClock: playbackClock,
-        delaySeconds: resolveLiveJikkyoDelaySeconds(
-          baseLiveDelaySeconds: settings.liveDelaySeconds,
-          liveDelayedByPause: _liveDelayedByPause,
-          configuredLiveBufferSeconds: _bufferPlan?.configuredSeconds ?? 0,
-          bufferedAheadSeconds: _bufferedAheadSeconds,
-        ),
+        delaySeconds: delaySeconds,
         manualOffsetSeconds: _jikkyoManualOffsetSeconds,
       );
       if (incoming.isNotEmpty) {
@@ -6230,7 +6268,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       statusText = '実況: 対応チャンネル未割当（「実況調整」から選択可）';
     } else {
       final chLabel = match.channelDef?.displayLabel ?? match.jkId!;
-      if (widget.live) {
+      if (widget.live || widget.isChasePlayback) {
         final jkTitle = controller?.jikkyoProgramTitle;
         if (jkTitle != null && jkTitle.isNotEmpty) {
           statusText = '実況: $chLabel「$jkTitle」$offsetSuffix';
@@ -6251,7 +6289,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
     }
     final showMismatch =
-        widget.live && (controller?.isProgramLikelyDifferent ?? false);
+        (widget.live || widget.isChasePlayback) &&
+        (controller?.isProgramLikelyDifferent ?? false);
     return Row(
       children: [
         const Icon(Icons.chat_bubble_outline, color: Colors.white70, size: 14),
