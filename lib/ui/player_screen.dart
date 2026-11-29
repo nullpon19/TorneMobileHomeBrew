@@ -2995,6 +2995,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.isInProgressRecording = false,
     this.onToggleChaseMode,
     this.onFinalizeChaseRecording,
+    this.onRolloverChaseProgramme,
     this.initialCornerNotice,
     this.nowProvider,
   });
@@ -3154,6 +3155,14 @@ class PlayerScreen extends ConsumerStatefulWidget {
   /// Finalizes any temporary background recording created for chase playback
   /// when exiting the player cleanly.
   final Future<void> Function(BuildContext context)? onFinalizeChaseRecording;
+
+  /// Automatically advances chase playback to the next broadcast programme on
+  /// the same channel once the current programme's recording completes.
+  final Future<Widget?> Function(
+    BuildContext context,
+    Future<void> Function() stopCurrentSession,
+  )?
+  onRolloverChaseProgramme;
 
   /// Switches to another live channel, calling [stopCurrentSession] only after
   /// any conflict prompt is accepted so cancelled switches keep playing cleanly.
@@ -4649,7 +4658,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool get _isEffectivelyCompleted =>
       _completed ||
       isNearRecordedEnd(
-        live: widget.live,
+        live: widget.live ||
+            widget.isChasePlayback ||
+            widget.isInProgressRecording,
         position: _effectiveRecordedPosition,
         duration: _effectiveDuration,
       );
@@ -4672,6 +4683,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       });
     }
     if (_autoPoppedOnComplete) return;
+    if (widget.isChasePlayback &&
+        widget.onRolloverChaseProgramme != null &&
+        !_switchingChannel &&
+        !_exitingPlayback &&
+        !_exitConfirmOpen) {
+      unawaited(_executeChaseProgrammeRollover());
+      return;
+    }
     _autoPoppedOnComplete = true;
     final canAutoNext =
         ref.read(autoPlayNextEpisodeProvider) &&
@@ -4702,6 +4721,59 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         nav.pop();
       }
     });
+  }
+
+  Future<void> _executeChaseProgrammeRollover() async {
+    final rollover = widget.onRolloverChaseProgramme;
+    if (rollover == null ||
+        _switchingChannel ||
+        _exitingPlayback ||
+        _exitConfirmOpen ||
+        !mounted) {
+      return;
+    }
+    setState(() {
+      _switchingChannel = true;
+      _switchingChannelLabel = '次の番組（録画タイムシフト）';
+      _error = null;
+      _completed = false;
+    });
+    _suppressResumeReportOnDispose = true;
+
+    var sessionStopped = false;
+    Future<void> stopCurrentSession() async {
+      if (sessionStopped) return;
+      sessionStopped = true;
+      await _stopPlaybackForReplacement();
+    }
+
+    try {
+      final nextPlayer = await rollover(context, stopCurrentSession);
+      if (!mounted) {
+        _stopOrphanedReplacementPlayer(nextPlayer);
+        return;
+      }
+      if (nextPlayer != null) {
+        try {
+          await _pushReplacementPlayer(nextPlayer);
+        } catch (_) {
+          _stopOrphanedReplacementPlayer(nextPlayer);
+          rethrow;
+        }
+        return;
+      }
+      if (mounted) {
+        await _exitPlaybackCleanly();
+      }
+    } catch (e) {
+      _diag(DiagCategory.playback, 'player: chase rollover failed: $e');
+      if (!mounted) return;
+      setState(() => _switchingChannel = false);
+      _setStartError(
+        '次の番組の録画タイムシフト開始に失敗しました: ${userMessageForError(e)}',
+        allowAfterConflict: true,
+      );
+    }
   }
 
   ({bool visible, int remainingSeconds}) _currentNextEpisodeCountdown() =>
@@ -5720,6 +5792,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _lastPosition = Duration.zero;
         await (widget.session as TimeSeekableSession).seekToTime(resumeStart);
         resumeStart = null;
+      }
+      if (!widget.live &&
+          (resumeStart != null ||
+              widget.isChasePlayback ||
+              widget.isInProgressRecording ||
+              widget.session is TimeSeekableSession)) {
+        resumeUri = resumeUri.replace(
+          queryParameters: {
+            ...resumeUri.queryParameters,
+            'resume_seq': '${++_liveEdgeSeq}',
+          },
+        );
       }
       await _player.open(
         Media(

@@ -59,16 +59,28 @@ bool isUnseekableStreamError(String error) =>
     error.contains('Cannot seek in this stream') ||
     error.contains('force-seekable');
 
+/// True when [error] is a transient single-frame decoder warning emitted by
+/// mpv/FFmpeg on TS PTS jumps or packet loss where playback continues cleanly.
+bool isBenignDecoderFrameError(String error) =>
+    error.contains('Error decoding audio') ||
+    error.contains('Error decoding video') ||
+    error.contains('Invalid data found when processing input') ||
+    error.contains('Could not decode') ||
+    error.contains('Audio device underrun');
+
 /// Whether a player [error] must fail playback. The
 /// unseekable-stream complaint is non-fatal for live
 /// viewing and, once playback has started
-/// ([alreadyPlaying]), for recordings as well (see the
-/// library comment); everything else is fatal, as before.
+/// ([alreadyPlaying]), for recordings as well; transient
+/// single-frame decoder warnings are likewise non-fatal once
+/// [alreadyPlaying] is true. Everything else stays fatal.
 bool playerErrorIsFatal(
   String error, {
   required bool live,
   bool alreadyPlaying = false,
-}) => !((live || alreadyPlaying) && isUnseekableStreamError(error));
+}) =>
+    !(((live || alreadyPlaying) && isUnseekableStreamError(error)) ||
+        (alreadyPlaying && isBenignDecoderFrameError(error)));
 
 /// Whether a playing→stopped transition means the playback
 /// died mid-stream (plan 80), as opposed to ending normally

@@ -3091,11 +3091,18 @@ Future<Widget?> _startChaseModePlayer({
 
   final startedAt = DateTime.now();
   final freshSchedules = await _fetchFreshSchedules(container, reg);
-  final existingSchedule = findActiveSameChannelRecording(
+  final rawExistingSchedule = findActiveSameChannelRecording(
     freshSchedules,
     currentChannel: channel,
     now: startedAt,
   );
+  final existingSchedule =
+      (rawExistingSchedule != null &&
+          rawExistingSchedule.end.isAfter(
+            startedAt.add(const Duration(seconds: 20)),
+          ))
+      ? rawExistingSchedule
+      : null;
 
   late final RegisteredNasne ownerReg;
   late final String scheduleId;
@@ -3416,6 +3423,79 @@ PlayerScreen _buildChasePlayerScreen({
         : (lastChannel) =>
               onLiveSessionFinished(ownerReg, lastChannel ?? channel),
     onFinalizeChaseRecording: finalizeOnce,
+    onRolloverChaseProgramme: (playerContext, stopCurrentSession) async {
+      await stopCurrentSession();
+      if (!playerContext.mounted) return null;
+      if (!finalized) {
+        finalized = true;
+        if (createdByChase) {
+          final services = container.read(deviceServicesProvider(ownerReg));
+          final policy = container.read(chaseRecordingRetentionPolicyProvider);
+          invalidateRecordingRelatedProviders(container, ownerReg);
+          if (policy == ChaseRecordingRetentionPolicy.autoDelete) {
+            final deleted = await waitAndDeleteStoppedTitle(
+              titles: services.titles,
+              titleId: titleId,
+              maxAttempts: 5,
+            );
+            invalidateRecordingRelatedProviders(container, ownerReg);
+            if (deleted) {
+              await _removePendingChaseCleanup(
+                container,
+                ownerReg.host,
+                scheduleId,
+              );
+            }
+          } else {
+            // Keep finished programme silently on automatic programme rollover.
+            await _removePendingChaseCleanup(
+              container,
+              ownerReg.host,
+              scheduleId,
+            );
+          }
+        }
+      }
+      if (!playerContext.mounted) return null;
+      final now = DateTime.now();
+      final prevEnd = channel.programEnd;
+      if (prevEnd != null &&
+          prevEnd.isAfter(now) &&
+          prevEnd.difference(now) <= const Duration(seconds: 15)) {
+        await Future<void>.delayed(
+          prevEnd.difference(now) + const Duration(seconds: 2),
+        );
+        if (!playerContext.mounted) return null;
+      }
+      var nextChannel = channel;
+      try {
+        container.invalidate(liveChannelsProvider(ownerReg));
+        final bands = await container
+            .read(liveChannelsProvider(ownerReg).future)
+            .timeout(const Duration(seconds: 4));
+        final targetKey = liveServiceKey(channel);
+        for (final b in bands) {
+          for (final ch in b.channels) {
+            if (liveServiceKey(ch) == targetKey || ch.id == channel.id) {
+              nextChannel = ch;
+              break;
+            }
+          }
+        }
+      } catch (_) {}
+      if (!playerContext.mounted) return null;
+      return _startChaseModePlayer(
+        container: container,
+        playerContext: playerContext,
+        reg: ownerReg,
+        channel: nextChannel,
+        useMobile: useMobile,
+        stopCurrentSession: () async {},
+        multiNasneRegs: multiNasneRegs,
+        onLiveSessionFinished: onLiveSessionFinished,
+        initialCornerNoticeOverride: '次の番組に切り替えました（録画タイムシフト）',
+      );
+    },
     onToggleChaseMode: (playerContext, enableChase, stopCurrentSession) async {
       if (enableChase) return null;
       await stopCurrentSession();

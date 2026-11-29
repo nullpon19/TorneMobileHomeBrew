@@ -1413,6 +1413,8 @@ class DtcpProxy {
     );
     ++_legacyGeneration;
     final resetGen = ++_pumpGeneration;
+    final needsReauth =
+        _consecutiveReconnectErrors > 0 || _lastUpstreamError != null;
     _queue.close();
     final oldIter = _iterator;
     _iterator = null;
@@ -1424,6 +1426,17 @@ class DtcpProxy {
       );
     }
     if (_stopRequested || resetGen != _pumpGeneration) return;
+    if (needsReauth && _onReauthenticate != null) {
+      try {
+        await _onReauthenticate();
+      } catch (e) {
+        _diag(
+          DiagCategory.playback,
+          'proxy: reauth before seekToTime failed: $e',
+        );
+      }
+      if (_stopRequested || resetGen != _pumpGeneration) return;
+    }
     _consecutiveReconnectErrors = 0;
     _lastUpstreamError = null;
     _queue = _PlaintextQueue();

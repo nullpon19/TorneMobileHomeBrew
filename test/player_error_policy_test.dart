@@ -109,9 +109,36 @@ void main() {
       );
       expect(
         playerErrorIsFatal(
+          'Cannot open stream.',
+          live: false,
+          alreadyPlaying: true,
+        ),
+        isTrue,
+      );
+    });
+
+    test('single-frame decoder warnings are non-fatal once playback started', () {
+      expect(
+        playerErrorIsFatal(
           'Error decoding audio.',
           live: false,
           alreadyPlaying: true,
+        ),
+        isFalse,
+      );
+      expect(
+        playerErrorIsFatal(
+          'Error decoding video.',
+          live: true,
+          alreadyPlaying: true,
+        ),
+        isFalse,
+      );
+      expect(
+        playerErrorIsFatal(
+          'Error decoding audio.',
+          live: false,
+          alreadyPlaying: false,
         ),
         isTrue,
       );

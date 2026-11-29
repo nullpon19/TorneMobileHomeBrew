@@ -16,6 +16,7 @@ import 'package:tmhb/app/providers.dart';
 import 'package:tmhb/core/core.dart';
 import 'package:tmhb/ui/live_chase_policy.dart';
 import 'package:tmhb/ui/player_cache_policy.dart';
+import 'package:tmhb/ui/player_error_policy.dart';
 import 'package:tmhb/ui/player_screen.dart';
 import 'package:tmhb/ui/recording_stop_action.dart';
 
@@ -1069,6 +1070,112 @@ void main() {
         findActiveScheduleForTitle([activeOther], titleNoChannel, now: now)?.id,
         '11',
       );
+    });
+
+    test('isNearRecordedEnd returns false when treated as live/growing stream', () {
+      expect(
+        isNearRecordedEnd(
+          live: true,
+          position: const Duration(seconds: 120),
+          duration: const Duration(seconds: 121),
+        ),
+        isFalse,
+      );
+      expect(
+        isNearRecordedEnd(
+          live: false,
+          position: const Duration(seconds: 120),
+          duration: const Duration(seconds: 121),
+        ),
+        isTrue,
+      );
+    });
+
+    test('DtcpProxy.seekToTime invokes onReauthenticate after upstream error and resumes at target', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      final full = _buildSyntheticTsChunk(
+        packetCount: 16,
+        startPts90k: 0,
+        step90k: 90000,
+      );
+      var callNo = 0;
+      var dropUpstream = true;
+      var reauthCalls = 0;
+      final firstDropObserved = Completer<void>();
+
+      server.listen((req) async {
+        callNo++;
+        if (callNo == 1) {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.add(Uint8List.sublistView(full, 0, 6 * 188));
+          await req.response.close();
+          return;
+        }
+        if (dropUpstream) {
+          // Keep failing upstream so _consecutiveReconnectErrors / _lastUpstreamError stay set.
+          req.response.statusCode = HttpStatus.internalServerError;
+          await req.response.close();
+          if (callNo >= 3 && !firstDropObserved.isCompleted) {
+            firstDropObserved.complete();
+          }
+          return;
+        }
+        // After seekToTime triggers reauth, deliver exact bytes from target=10s.
+        req.response.statusCode = HttpStatus.ok;
+        req.response.headers.set(
+          'TimeSeekRange.dlna.org',
+          'npt=10.000-15.000/* bytes=1880-3007/*',
+          preserveHeaderCase: true,
+        );
+        req.response.add(Uint8List.sublistView(full, 10 * 188, 16 * 188));
+        await req.response.close();
+      });
+
+      final fetcher = DtcpMediaFetcher(headRetryDelays: const []);
+      addTearDown(fetcher.close);
+      var recordingActive = true;
+      final proxy = await DtcpProxy.start(
+        contentUrl: Uri.parse('http://127.0.0.1:${server.port}/chase-reauth'),
+        keyForLabel: (_) async => Uint8List(16),
+        fetcher: fetcher,
+        isLive: false,
+        isChaseRecording: true,
+        isRecordingStillActive: () async => recordingActive,
+        chaseEdgePollDelay: const Duration(milliseconds: 20),
+        chaseSegmentPaceDelay: Duration.zero,
+        isEncrypted: false,
+        supportsTimeSeek: true,
+        autoReconnect: true,
+        reconnectBackoff: const [Duration(milliseconds: 20)],
+        onReauthenticate: () async {
+          reauthCalls++;
+          if (dropUpstream) {
+            throw Exception('transient network down during background retry');
+          }
+          recordingActive = false;
+        },
+      );
+      addTearDown(proxy.stop);
+
+      final client = HttpClient();
+      addTearDown(client.close);
+      final req1 = await client.getUrl(proxy.uri);
+      final resp1 = await req1.close();
+      final sub = resp1.listen((_) {});
+      addTearDown(sub.cancel);
+
+      await firstDropObserved.future.timeout(const Duration(seconds: 5));
+      dropUpstream = false;
+      final reauthBeforeSeek = reauthCalls;
+      await proxy.seekToTime(const Duration(seconds: 10));
+      expect(reauthCalls, greaterThan(reauthBeforeSeek));
+
+      final req2 = await client.getUrl(proxy.uri);
+      final resp2 = await req2.close();
+      final resumed = await _readAllBytes(resp2);
+      expect(resumed, Uint8List.sublistView(full, 10 * 188, 16 * 188));
     });
   });
 }
