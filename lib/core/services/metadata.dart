@@ -39,6 +39,31 @@ class DlnaMetadataService {
   static const String _serviceType =
       'urn:schemas-upnp-org:service:ContentDirectory:1';
 
+  /// Fetches metadata for a single item/container (`BrowseMetadata`).
+  Future<DidlDocument> browseMetadata(String objectId) async {
+    SoapServices.contentDirectory.action('Browse');
+    final resp = await _soap.call(
+      controlUrl: _controlUrl,
+      serviceType: _serviceType,
+      action: 'Browse',
+      args: {
+        'ObjectID': objectId,
+        'BrowseFlag': 'BrowseMetadata',
+        'Filter': '*',
+        'StartingIndex': '0',
+        'RequestedCount': '1',
+        'SortCriteria': '',
+      },
+    );
+    final result = resp.result;
+    if (result == null) {
+      throw NasneError.parse('soap:Browse', cause: 'missing Result');
+    }
+    return result.length >= _isolateDidlParseThreshold
+        ? await _parseDidlPageInIsolate(result)
+        : _parseDidlPage(result);
+  }
+
   /// Fetches at most one page ([requestedCount] entries starting at
   /// [startingIndex]) via ContentDirectory Browse without walking all pages.
   Future<DidlDocument> browsePage(
@@ -128,6 +153,10 @@ class CompositeMetadataService implements MetadataService {
     startingIndex: startingIndex,
     requestedCount: requestedCount,
   );
+
+  /// Fetches single-item metadata via [DlnaMetadataService.browseMetadata].
+  Future<DidlDocument> browseMetadata(String objectId) =>
+      _dlna.browseMetadata(objectId);
 
   @override
   Future<EpgGuide> getProgrammeGuide(

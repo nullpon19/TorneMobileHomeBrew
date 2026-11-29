@@ -9090,7 +9090,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _chaseToggleInFlight = true;
     _closeOsd();
     _switchingChannelLabel =
-        enableChase ? '追いかけ再生モード' : '通常Live';
+        enableChase ? '録画タイムシフト' : '通常Live';
     _ringLog('chase_toggle', {'enable': enableChase});
 
     var sessionStopped = false;
@@ -9130,7 +9130,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         setState(() => _switchingChannel = false);
         _setStartError(
           enableChase
-              ? '追いかけ再生モードの開始に失敗しました。\n$detail'
+              ? '録画タイムシフトの開始に失敗しました。\n$detail'
               : '通常 Live 視聴への切り替えに失敗しました。\n$detail',
           allowAfterConflict: true,
         );
@@ -9139,7 +9139,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _switchingChannelLabel = null;
         _showCustomCornerNotice(
           enableChase
-              ? '追いかけ再生モードを開始できませんでした'
+              ? '録画タイムシフトを開始できませんでした'
               : '通常 Live 視聴に切り替えできませんでした',
         );
       }
@@ -11256,7 +11256,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               ),
               const SizedBox(height: 6),
               const Text(
-                '裏録画による「追いかけ再生モード」に切り替えると、途切れた区間を欠けずに補充できます。',
+                '裏録画による「録画タイムシフト」に切り替えると、途切れた区間を欠けずに補充できます。',
                 style: TextStyle(color: Colors.white, fontSize: 13),
               ),
               const SizedBox(height: 4),
@@ -12140,7 +12140,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _buildThroughputBadge(),
       if (widget.isChasePlayback)
         buildPlayerOsdStatusBadge(
-          label: '追いかけ再生',
+          label: '録画タイムシフト',
           color: const Color(0xFF00796B),
           icon: Icons.timelapse,
         ),
@@ -12416,7 +12416,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           icon: widget.isChasePlayback
               ? Icons.timelapse
               : Icons.history_toggle_off,
-          label: widget.isChasePlayback ? '追いかけ再生 ON' : '追いかけ再生 OFF',
+          label: widget.isChasePlayback ? '録画タイムシフト ON' : '録画タイムシフト OFF',
           compact: compact,
           onPressed: (_switchingChannel || _chaseToggleInFlight)
               ? null
@@ -12602,7 +12602,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   if (widget.isChasePlayback) ...[
                     const SizedBox(width: 6),
                     buildPlayerOsdStatusBadge(
-                      label: '追いかけ再生',
+                      label: '録画タイムシフト',
                       color: const Color(0xFF00796B),
                       icon: Icons.timelapse,
                     ),
@@ -13115,7 +13115,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                       onPressed: () =>
                           unawaited(_executeChaseModeToggle(true)),
                       icon: const Icon(Icons.timelapse, size: 18),
-                      label: const Text('追いかけ再生で開く'),
+                      label: const Text('録画タイムシフトで開く'),
                     ),
                   OutlinedButton.icon(
                     focusNode: _closeBannerFocusNode,

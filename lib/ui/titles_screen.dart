@@ -72,6 +72,7 @@ import 'dlna_browser_view.dart';
 import 'epg_title_badges.dart';
 import 'error_messages.dart';
 import 'format.dart';
+import 'live_chase_policy.dart';
 import 'multi_nasne_policy.dart';
 import 'playback_launcher.dart';
 import 'player_screen.dart';
@@ -544,7 +545,18 @@ Widget _buildRecordedPlayerScreen({
                       nextTitle.res.first);
             final PlaybackSession nextSession;
             try {
-              nextSession = await engine.startPlayback(nextTitle, nextRes);
+              final nextChecker = nextTitle.recordingFlag
+                  ? buildNasneRecordingActiveChecker(
+                      container.read(deviceServicesProvider(nextReg)).metadata,
+                      nextTitle.id,
+                    )
+                  : null;
+              nextSession = await engine.startPlayback(
+                nextTitle,
+                nextRes,
+                isChaseRecording: nextTitle.recordingFlag,
+                isRecordingStillActive: nextChecker,
+              );
             } on NasneError {
               return null;
             }
@@ -586,12 +598,28 @@ Widget _buildRecordedPlayerScreen({
             var actualUseMobile = nextUseMobile;
             String? notice;
             PlaybackSession nextSession;
+            final chaseChecker = title.recordingFlag
+                ? buildNasneRecordingActiveChecker(
+                    container.read(deviceServicesProvider(reg)).metadata,
+                    title.id,
+                  )
+                : null;
             try {
-              nextSession = await engine.startPlayback(title, nextRes);
+              nextSession = await engine.startPlayback(
+                title,
+                nextRes,
+                isChaseRecording: title.recordingFlag,
+                isRecordingStillActive: chaseChecker,
+              );
               notice = nextUseMobile ? 'モバイル画質に切り替えました' : '元画質に切り替えました';
             } on NasneError {
               actualUseMobile = useMobile;
-              nextSession = await engine.startPlayback(title, prevRes);
+              nextSession = await engine.startPlayback(
+                title,
+                prevRes,
+                isChaseRecording: title.recordingFlag,
+                isRecordingStillActive: chaseChecker,
+              );
               notice = '画質を切り替えられませんでした（元の画質で継続）';
             }
             if (!playerContext.mounted) {
@@ -1734,7 +1762,8 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
 
   Future<void> _play(BuildContext context, WidgetRef ref) async {
     if (_starting) return;
-    final engine = ref.read(deviceServicesProvider(reg)).playback;
+    final services = ref.read(deviceServicesProvider(reg));
+    final engine = services.playback;
     if (!engine.isSupported) {
       await showPlaybackUnsupportedDialog(context, subject: '録画の再生');
       return;
@@ -1772,7 +1801,14 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
       await startPlaybackAndShowPlayer(
         context: context,
         ref: ref,
-        start: () => engine.startPlayback(title, res),
+        start: () => engine.startPlayback(
+          title,
+          res,
+          isChaseRecording: title.recordingFlag,
+          isRecordingStillActive: title.recordingFlag
+              ? buildNasneRecordingActiveChecker(services.metadata, title.id)
+              : null,
+        ),
         buildPlayer: (session) => _buildRecordedPlayerScreen(
           container: container,
           reg: reg,

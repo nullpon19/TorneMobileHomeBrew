@@ -428,7 +428,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           ),
           ListTile(
-            title: const Text('追いかけ再生終了時の録画の扱い'),
+            title: const Text('録画タイムシフト終了時の録画の扱い'),
             subtitle: Text(
               '設定: ${chaseRetentionPolicy.label}'
               '（${chaseRetentionPolicy.description}）',
@@ -930,12 +930,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final chosen = await showDialog<ChaseRecordingRetentionPolicy>(
       context: context,
       builder: (dialogContext) => SimpleDialog(
-        title: const Text('追いかけ再生終了時の録画の扱い'),
+        title: const Text('録画タイムシフト終了時の録画の扱い'),
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
             child: Text(
-              '視聴中に「追いかけ再生モード」へ切り替えて自動録画した番組を、終了やチャンネル切替時にどう扱うか選びます。',
+              '視聴中に「録画タイムシフト」へ切り替えて自動録画した番組を、終了やチャンネル切替時にどう扱うか選びます。',
               style: Theme.of(dialogContext).textTheme.bodySmall,
             ),
           ),

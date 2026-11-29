@@ -220,3 +220,28 @@ DidlItem? findMatchingChaseRecordingItem(
   }
   return channelMatch ?? inProgressFallback ?? fallback;
 }
+
+/// Returns whether the single-item `BrowseMetadata` result still exposes a
+/// playable video resource whose `duration` is unset (meaning nasne is still
+/// recording the title).
+bool isDidlItemStillRecording(DidlDocument doc) {
+  if (doc.items.isEmpty) return false;
+  return doc.items.first.res.any((r) => isPlayableVideoRes(r) && r.duration == null);
+}
+
+/// Builds a lightweight active-recording check callback for [DtcpProxy] using
+/// single-item `BrowseMetadata` (`0/video/all/pvr?id=<titleId>`).
+Future<bool> Function() buildNasneRecordingActiveChecker(
+  MetadataService metadata,
+  String titleId,
+) {
+  return () async {
+    if (metadata is! CompositeMetadataService || titleId.isEmpty) {
+      return false;
+    }
+    final doc = await metadata
+        .browseMetadata('0/video/all/pvr?id=$titleId')
+        .timeout(const Duration(seconds: 4));
+    return isDidlItemStillRecording(doc);
+  };
+}

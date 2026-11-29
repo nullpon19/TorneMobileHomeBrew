@@ -29,7 +29,7 @@ void main() {
       await tester.pumpAndSettle();
 
       final listFinder = find.byType(ListView);
-      final tileFinder = find.text('追いかけ再生終了時の録画の扱い');
+      final tileFinder = find.text('録画タイムシフト終了時の録画の扱い');
       await tester.scrollUntilVisible(
         tileFinder,
         250,

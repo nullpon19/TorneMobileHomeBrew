@@ -419,6 +419,7 @@ class RecordingPlaybackEngine implements PlaybackEngine {
     RecordedTitle title,
     TitleRes res, {
     bool isChaseRecording = false,
+    Future<bool> Function()? isRecordingStillActive,
   }) async {
     startCalls++;
     lastTitle = title;

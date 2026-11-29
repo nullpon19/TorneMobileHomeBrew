@@ -204,10 +204,13 @@ class DtcpPlaybackEngine implements PlaybackEngine {
     RecordedTitle title,
     TitleRes res, {
     bool isChaseRecording = false,
+    Future<bool> Function()? isRecordingStillActive,
   }) {
+    final effectiveChase = isChaseRecording || title.recordingFlag;
     diag(
       DiagCategory.playback,
-      'start: title=${title.title}; chase=$isChaseRecording; '
+      'start: title=${title.title}; chase=$effectiveChase '
+      '(recFlag=${title.recordingFlag}); '
       'res quality=${res.quality ?? '(none)'}; '
       'credentials -> HEAD -> AKE -> proxy',
     );
@@ -217,9 +220,10 @@ class DtcpPlaybackEngine implements PlaybackEngine {
     // proxy in unfixed-length chunked mode with TimeSeekRange reconnects.
     return _start(
       res,
-      seekTotalBytes: isChaseRecording ? null : res.cleartextSize,
-      seekTotalDuration: isChaseRecording ? null : res.duration,
-      isChaseRecording: isChaseRecording,
+      seekTotalBytes: effectiveChase ? null : res.cleartextSize,
+      seekTotalDuration: effectiveChase ? null : res.duration,
+      isChaseRecording: effectiveChase,
+      isRecordingStillActive: isRecordingStillActive,
     );
   }
 
@@ -258,6 +262,7 @@ class DtcpPlaybackEngine implements PlaybackEngine {
     Duration? seekTotalDuration,
     bool isLive = false,
     bool isChaseRecording = false,
+    Future<bool> Function()? isRecordingStillActive,
   }) async {
     final stopwatch = Stopwatch()..start();
     var stage = 'credentials';
@@ -340,6 +345,7 @@ class DtcpPlaybackEngine implements PlaybackEngine {
             : null,
         isLive: isLive,
         isChaseRecording: isChaseRecording,
+        isRecordingStillActive: isRecordingStillActive,
         isEncrypted: isEncrypted,
         supportsTimeSeek: supportsTimeSeek,
         autoReconnect: autoReconnect,

@@ -538,5 +538,201 @@ void main() {
       expect(seenTimeSeekHeaders[0], isNull);
       expect(seenTimeSeekHeaders[1], startsWith('npt='));
     });
+
+    test('chase proxy continues past empty EOFs & 406 while recording is active and finishes once recording stops', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      final seg1 = _buildSyntheticTsChunk(
+        packetCount: 6,
+        startPts90k: 0,
+        step90k: 18000, // 0..1.0s
+      );
+      final seg2 = _buildSyntheticTsChunk(
+        packetCount: 4,
+        startPts90k: 90000,
+        step90k: 18000,
+      );
+      var callNo = 0;
+      var recordingActive = true;
+      server.listen((req) async {
+        callNo++;
+        if (callNo == 1) {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.add(seg1);
+          await req.response.close();
+          return;
+        }
+        // calls 2..5 simulate growing edge: 4 empty EOFs + 1 HTTP 406 before new data arrives
+        if (callNo <= 4) {
+          req.response.statusCode = HttpStatus.ok;
+          await req.response.close();
+          return;
+        }
+        if (callNo == 5) {
+          req.response.statusCode = HttpStatus.notAcceptable; // 406
+          await req.response.close();
+          return;
+        }
+        if (callNo == 6) {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.headers.set(
+            'TimeSeekRange.dlna.org',
+            'npt=1.000-2.000/*',
+            preserveHeaderCase: true,
+          );
+          req.response.add(seg2);
+          await req.response.close();
+          recordingActive = false;
+          return;
+        }
+        req.response.statusCode = HttpStatus.ok;
+        await req.response.close();
+      });
+
+      final fetcher = DtcpMediaFetcher(headRetryDelays: const []);
+      addTearDown(fetcher.close);
+      final proxy = await DtcpProxy.start(
+        contentUrl: Uri.parse('http://127.0.0.1:${server.port}/chase-active'),
+        keyForLabel: (_) async => Uint8List(16),
+        fetcher: fetcher,
+        isLive: false,
+        isChaseRecording: true,
+        isRecordingStillActive: () async => recordingActive,
+        chaseEdgePollDelay: const Duration(milliseconds: 20),
+        isEncrypted: false,
+        supportsTimeSeek: true,
+        autoReconnect: true,
+        reconnectBackoff: const [Duration(milliseconds: 20)],
+      );
+      addTearDown(proxy.stop);
+
+      final client = HttpClient();
+      addTearDown(client.close);
+      final req = await client.getUrl(proxy.uri);
+      final resp = await req.close();
+      expect(resp.statusCode, HttpStatus.ok);
+      final received = await _readAllBytes(resp);
+
+      expect(received.length, seg1.length + seg2.length);
+      expect(callNo, greaterThanOrEqualTo(7));
+    });
+
+    test('chase proxy guards against duplicate-GOP snapback (endSeconds <= prevResume)', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      final seg1 = _buildSyntheticTsChunk(
+        packetCount: 6,
+        startPts90k: 0,
+        step90k: 18000, // 1.0s
+      );
+      final dupSeg = _buildSyntheticTsChunk(
+        packetCount: 6,
+        startPts90k: 0,
+        step90k: 18000,
+      );
+      final seg2 = _buildSyntheticTsChunk(
+        packetCount: 4,
+        startPts90k: 90000,
+        step90k: 18000,
+      );
+      var callNo = 0;
+      var recordingActive = true;
+      server.listen((req) async {
+        callNo++;
+        req.response.statusCode = HttpStatus.ok;
+        if (callNo == 1) {
+          req.response.add(seg1);
+        } else if (callNo == 2) {
+          // Nasne snaps back to an already-emitted GOP (end=1.000 <= prevResume=1.000)
+          req.response.headers.set(
+            'TimeSeekRange.dlna.org',
+            'npt=0.500-1.000/*',
+            preserveHeaderCase: true,
+          );
+          req.response.add(dupSeg);
+        } else if (callNo == 3) {
+          req.response.headers.set(
+            'TimeSeekRange.dlna.org',
+            'npt=1.000-2.000/*',
+            preserveHeaderCase: true,
+          );
+          req.response.add(seg2);
+          recordingActive = false;
+        }
+        await req.response.close();
+      });
+
+      final fetcher = DtcpMediaFetcher(headRetryDelays: const []);
+      addTearDown(fetcher.close);
+      final proxy = await DtcpProxy.start(
+        contentUrl: Uri.parse('http://127.0.0.1:${server.port}/chase-snapback'),
+        keyForLabel: (_) async => Uint8List(16),
+        fetcher: fetcher,
+        isLive: false,
+        isChaseRecording: true,
+        isRecordingStillActive: () async => recordingActive,
+        chaseEdgePollDelay: const Duration(milliseconds: 20),
+        isEncrypted: false,
+        supportsTimeSeek: true,
+        autoReconnect: true,
+        reconnectBackoff: const [Duration(milliseconds: 20)],
+      );
+      addTearDown(proxy.stop);
+
+      final client = HttpClient();
+      addTearDown(client.close);
+      final req = await client.getUrl(proxy.uri);
+      final resp = await req.close();
+      expect(resp.statusCode, HttpStatus.ok);
+      final received = await _readAllBytes(resp);
+
+      expect(received.length, seg1.length + seg2.length);
+    });
+
+    test('DlnaMetadataService.browseMetadata & isDidlItemStillRecording distinguish recording state', () async {
+      Map<String, String>? seenArgs;
+      final dlna = DlnaMetadataService(
+        soap: _FakeSoapTransport((url, svc, action, args) async {
+          seenArgs = args;
+          return const SoapResponse({
+            'Result':
+                '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+                'xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                '<item id="0/video/all/pvr?id=3001" parentID="0/video/all" restricted="1">'
+                '<dc:title>Live Rec</dc:title>'
+                '<res protocolInfo="http-get:*:application/x-dtcp1:DLNA.ORG_OP=10">http://example.invalid/rec?id=3001</res>'
+                '</item></DIDL-Lite>',
+            'NumberReturned': '1',
+            'TotalMatches': '1',
+          });
+        }),
+        controlUrl: Uri.parse('http://example.invalid/cd'),
+      );
+      final activeDoc = await dlna.browseMetadata('0/video/all/pvr?id=3001');
+      expect(seenArgs?['BrowseFlag'], 'BrowseMetadata');
+      expect(seenArgs?['ObjectID'], '0/video/all/pvr?id=3001');
+      expect(isDidlItemStillRecording(activeDoc), isTrue);
+
+      const finishedDoc = DidlDocument(
+        containers: [],
+        items: [
+          DidlItem(
+            id: '0/video/all/pvr?id=3001',
+            parentId: '0/video/all',
+            title: 'Done Rec',
+            res: [
+              TitleRes(
+                url: 'http://example.invalid/rec?id=3001',
+                protocolInfo: 'http-get:*:application/x-dtcp1:DLNA.ORG_OP=11',
+                duration: Duration(minutes: 30),
+              ),
+            ],
+          ),
+        ],
+      );
+      expect(isDidlItemStillRecording(finishedDoc), isFalse);
+    });
   });
 }

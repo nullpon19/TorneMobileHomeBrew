@@ -2988,7 +2988,7 @@ Future<void> _finalizeChaseRecording({
     final confirmed = await showDialog<bool>(
       context: playerContext,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('追いかけ再生の一時録画'),
+        title: const Text('録画タイムシフトの一時録画'),
         content: const Text(
           '視聴終了またはチャンネル切替に伴い、裏録画を停止しました。\n'
           'この録画データを残しますか？それとも削除しますか？',
@@ -3233,6 +3233,10 @@ Future<Widget?> _startChaseModePlayer({
         chaseTitle,
         primaryRes,
         isChaseRecording: true,
+        isRecordingStillActive: buildNasneRecordingActiveChecker(
+          ownerServices.metadata,
+          titleId,
+        ),
       );
       break;
     } catch (e) {
@@ -3293,7 +3297,7 @@ Future<Widget?> _startChaseModePlayer({
     liveSwitchChannels: switchCtx.entries,
     currentLiveSwitchIndex: switchCtx.currentIndex,
     initialCornerNotice:
-        initialCornerNoticeOverride ?? '追いかけ再生モードに切り替えました',
+        initialCornerNoticeOverride ?? '録画タイムシフトに切り替えました',
     onLiveSessionFinished: onLiveSessionFinished,
   );
 }
@@ -3475,6 +3479,10 @@ PlayerScreen _buildChasePlayerScreen({
               chaseTitle,
               nextRes,
               isChaseRecording: true,
+              isRecordingStillActive: buildNasneRecordingActiveChecker(
+                services.metadata,
+                titleId,
+              ),
             );
             if (!playerContext.mounted) {
               await nextSession.stop();
@@ -3522,7 +3530,7 @@ PlayerScreen _buildChasePlayerScreen({
         multiNasneRegs: multiNasneRegs,
         onLiveSessionFinished: onLiveSessionFinished,
         initialCornerNoticeOverride:
-            '${target.displayChannelName}（追いかけ再生）',
+            '${target.displayChannelName}（録画タイムシフト）',
       );
     },
   );
