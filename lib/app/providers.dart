@@ -9,6 +9,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
@@ -1519,6 +1520,7 @@ final playbackEngineProvider = Provider<PlaybackEngine>(
     credentialStore: ref.watch(credentialStoreProvider),
     srmStore: ref.watch(srmStoreProvider),
     diag: ref.watch(diagLogProvider),
+    traceLog: debugPrint,
     autoReconnect: true,
     akeConnectionFactory: (host, port) =>
         nativeAkeConnectionFactory(host, port, diag: ref.read(diagLogProvider)),
@@ -1611,6 +1613,7 @@ DeviceServices assembleDeviceServices(
           srmStore ??
           KeyValueSrmStore(srmKeyValueStore ?? InMemoryKeyValueStore()),
       diag: diagLog ?? const DiagLog.none(),
+      traceLog: debugPrint,
       autoReconnect: autoReconnect ?? true,
       akeConnectionFactory: (host, port) => nativeAkeConnectionFactory(
         host,

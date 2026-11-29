@@ -46,10 +46,13 @@ class TimeSeekResponse {
   const TimeSeekResponse({
     required this.response,
     required this.startByte,
+    this.hasByteOffset = false,
+    this.endByte,
     this.startSeconds,
     this.endSeconds,
     this.totalBytes,
     this.totalSeconds,
+    this.rawHeader,
   });
 
   /// The response body: PCP ciphertext whose plaintext begins at
@@ -60,6 +63,12 @@ class TimeSeekResponse {
   /// start of the source's TimeSeekRange header). 0 when the source
   /// sent no mapping header (it ignored the seek).
   final int startByte;
+
+  /// Whether the `TimeSeekRange.dlna.org` response included a `bytes=` range.
+  final bool hasByteOffset;
+
+  /// Inclusive end byte offset reported in `bytes=<start>-<end>/...`, if any.
+  final int? endByte;
 
   /// The npt start the source reports, when it sent one.
   final double? startSeconds;
@@ -72,6 +81,9 @@ class TimeSeekResponse {
 
   /// The source-reported total duration, when sent.
   final double? totalSeconds;
+
+  /// Raw `TimeSeekRange.dlna.org` response header value for diagnostics.
+  final String? rawHeader;
 }
 
 /// Supplies the media response: HEAD/GET against the content URL
@@ -294,7 +306,7 @@ class DtcpMediaFetcher {
     r'npt=([0-9:.]+)-([0-9:.]*)/([0-9:.]+|\*)',
   );
   static final RegExp _timeSeekBytesPattern = RegExp(
-    r'bytes=(\d+)-(\d+)/(\d+)',
+    r'bytes=(\d+)-(\d*)/(\d+|\*)',
   );
 
   /// Parses DLNA NPT timestamps (`600.000` or `01:45:02.000`) into seconds.
@@ -381,6 +393,7 @@ class DtcpMediaFetcher {
             startSeconds: startSeconds,
             endSeconds: endSeconds,
             totalSeconds: totalSeconds,
+            rawHeader: header,
           );
         }
         // The source ignored the seek and is streaming from 0.
@@ -389,22 +402,35 @@ class DtcpMediaFetcher {
           'time seek: no mapping header in the response; '
           'assuming a stream from byte 0',
         );
-        return TimeSeekResponse(response: response, startByte: 0);
+        return TimeSeekResponse(
+          response: response,
+          startByte: 0,
+          rawHeader: header,
+        );
       }
       final startByte = int.parse(bytes.group(1)!);
+      final endByteRaw = bytes.group(2) ?? '';
+      final totalBytesRaw = bytes.group(3) ?? '';
+      final endByte = endByteRaw.isEmpty ? null : int.tryParse(endByteRaw);
+      final totalBytes = totalBytesRaw == '*'
+          ? null
+          : int.tryParse(totalBytesRaw);
       diag(
         DiagCategory.network,
         'time seek: source maps npt $startSeconds..$endSeconds to byte '
-        '$startByte (total ${bytes.group(3)} bytes / '
+        '$startByte..$endByte (total ${bytes.group(3)} bytes / '
         '${npt?.group(3)} s)',
       );
       return TimeSeekResponse(
         response: response,
         startByte: startByte,
+        hasByteOffset: true,
+        endByte: endByte,
         startSeconds: startSeconds,
         endSeconds: endSeconds,
-        totalBytes: int.parse(bytes.group(3)!),
+        totalBytes: totalBytes,
         totalSeconds: totalSeconds,
+        rawHeader: header,
       );
     } on NasneError {
       rethrow;
@@ -471,7 +497,9 @@ class DtcpProxy {
     bool isLive = false,
     bool isChaseRecording = false,
     Future<bool> Function()? isRecordingStillActive,
-    Duration chaseEdgePollDelay = const Duration(milliseconds: 2500),
+    Duration chaseEdgePollDelay = const Duration(seconds: 4),
+    Duration chaseSegmentPaceDelay = const Duration(seconds: 5),
+    void Function(String message)? onTraceLog,
     bool isEncrypted = true,
     bool supportsTimeSeek = false,
     bool autoReconnect = false,
@@ -499,6 +527,9 @@ class DtcpProxy {
        // ignore: prefer_initializing_formals
        _isRecordingStillActive = isRecordingStillActive,
        _chaseEdgePollDelay = chaseEdgePollDelay, // ignore: prefer_initializing_formals
+       // ignore: prefer_initializing_formals
+       _chaseSegmentPaceDelay = chaseSegmentPaceDelay,
+       _onTraceLog = onTraceLog, // ignore: prefer_initializing_formals
        _isEncrypted = isEncrypted, // ignore: prefer_initializing_formals
        _supportsTimeSeek = supportsTimeSeek, // ignore: prefer_initializing_formals
        _autoReconnect = autoReconnect, // ignore: prefer_initializing_formals
@@ -521,6 +552,8 @@ class DtcpProxy {
   final bool _isChaseRecording;
   final Future<bool> Function()? _isRecordingStillActive;
   final Duration _chaseEdgePollDelay;
+  final Duration _chaseSegmentPaceDelay;
+  final void Function(String message)? _onTraceLog;
   final bool _isEncrypted;
   final bool _supportsTimeSeek;
   final bool _autoReconnect;
@@ -698,7 +731,9 @@ class DtcpProxy {
     bool isLive = false,
     bool isChaseRecording = false,
     Future<bool> Function()? isRecordingStillActive,
-    Duration chaseEdgePollDelay = const Duration(milliseconds: 2500),
+    Duration chaseEdgePollDelay = const Duration(seconds: 4),
+    Duration chaseSegmentPaceDelay = const Duration(seconds: 5),
+    void Function(String message)? onTraceLog,
     bool isEncrypted = true,
     bool supportsTimeSeek = false,
     bool autoReconnect = false,
@@ -728,6 +763,8 @@ class DtcpProxy {
       isChaseRecording: isChaseRecording,
       isRecordingStillActive: isRecordingStillActive,
       chaseEdgePollDelay: chaseEdgePollDelay,
+      chaseSegmentPaceDelay: chaseSegmentPaceDelay,
+      onTraceLog: onTraceLog,
       isEncrypted: isEncrypted,
       supportsTimeSeek: supportsTimeSeek,
       autoReconnect: autoReconnect,
@@ -813,8 +850,15 @@ class DtcpProxy {
     DateTime? lastActiveCheckAt;
     var lastRecordingActive = _isRecordingStillActive != null;
     var startedNewSegment = false;
+    var completedFirstChaseSegment = false;
+    var chaseFileByteOffset = 0;
     _legacyPumpActive = true;
     final stallLimit = _effectiveStallTimeout;
+    void traceChase(String msg) {
+      _diag(DiagCategory.playback, msg);
+      _onTraceLog?.call(msg);
+    }
+
     try {
       while (pumpGen == _pumpGeneration &&
           !_stopRequested &&
@@ -822,7 +866,12 @@ class DtcpProxy {
         Object? attemptError;
         var unexpectedEof = false;
         var snappedBackToEmitted = false;
-        if (startedNewSegment && (_isLive || _isChaseRecording)) {
+        var byteStitch = false;
+        var bytesToSkip = 0;
+        var initialBytesToSkip = 0;
+        var overlapSeconds = 0.0;
+        String? rawTimeSeekHdr;
+        if (startedNewSegment && _isLive) {
           _liveTsAligner.beginNewSegment();
         }
         var segmentBaseSec = 0.0;
@@ -847,26 +896,63 @@ class DtcpProxy {
                 _contentUrl,
                 chaseTarget,
               );
+              rawTimeSeekHdr = tsr.rawHeader;
               segmentBaseSec = tsr.startSeconds ?? chaseTarget;
               segmentEndSeconds = tsr.endSeconds;
-              if (prevResume != null &&
-                  segmentEndSeconds != null &&
-                  segmentEndSeconds <= prevResume + 0.05) {
-                await _discardResponse(tsr.response).timeout(
-                  const Duration(seconds: 2),
-                  onTimeout: () {},
-                );
-                snappedBackToEmitted = true;
-                unexpectedEof = true;
-                _diag(
-                  DiagCategory.playback,
-                  '[tmhb:chase-proxy] snapback guard target=${chaseTarget.toStringAsFixed(2)}s '
-                  'end=${segmentEndSeconds.toStringAsFixed(2)}s <= prev=${prevResume.toStringAsFixed(2)}s',
-                );
-                throw _ChaseSnapbackNoNewData();
+              byteStitch =
+                  tsr.hasByteOffset &&
+                  tsr.startByte <= chaseFileByteOffset &&
+                  _streamingTimeSeekStartSeconds == null;
+              if (byteStitch) {
+                if (tsr.endByte != null &&
+                    (tsr.endByte! + 1) <= chaseFileByteOffset) {
+                  await _discardResponse(tsr.response).timeout(
+                    const Duration(seconds: 2),
+                    onTimeout: () {},
+                  );
+                  snappedBackToEmitted = true;
+                  unexpectedEof = true;
+                  traceChase(
+                    '[tmhb:chase-proxy] snapback bytes target=${chaseTarget.toStringAsFixed(2)}s '
+                    'hdr=${rawTimeSeekHdr ?? 'none'} endB=${tsr.endByte} < filePos=$chaseFileByteOffset',
+                  );
+                  throw _ChaseSnapbackNoNewData();
+                }
+                bytesToSkip = chaseFileByteOffset - tsr.startByte;
+                initialBytesToSkip = bytesToSkip;
+              } else {
+                if (prevResume != null &&
+                    segmentEndSeconds != null &&
+                    segmentEndSeconds <= prevResume + 0.05) {
+                  await _discardResponse(tsr.response).timeout(
+                    const Duration(seconds: 2),
+                    onTimeout: () {},
+                  );
+                  snappedBackToEmitted = true;
+                  unexpectedEof = true;
+                  traceChase(
+                    '[tmhb:chase-proxy] snapback npt target=${chaseTarget.toStringAsFixed(2)}s '
+                    'hdr=${rawTimeSeekHdr ?? 'none'} end=${segmentEndSeconds.toStringAsFixed(2)}s <= prev=${prevResume.toStringAsFixed(2)}s',
+                  );
+                  throw _ChaseSnapbackNoNewData();
+                }
+                if (prevResume != null &&
+                    tsr.startSeconds != null &&
+                    prevResume > tsr.startSeconds!) {
+                  overlapSeconds = prevResume - tsr.startSeconds!;
+                }
+                if (startedNewSegment) {
+                  _liveTsAligner.beginNewSegment(
+                    skipInitialSeconds: overlapSeconds,
+                    preserveContinuousRawTimeline: true,
+                  );
+                }
               }
               response = tsr.response;
             } else {
+              if (startedNewSegment) {
+                _liveTsAligner.beginNewSegment();
+              }
               response = await _fetcher.openContent(_contentUrl);
             }
           } else {
@@ -939,9 +1025,24 @@ class DtcpProxy {
               }
               for (final rawPiece in rawPieces) {
                 if (pumpGen != _pumpGeneration) break;
+                var effectiveRaw = rawPiece;
+                if (bytesToSkip > 0) {
+                  if (effectiveRaw.length <= bytesToSkip) {
+                    bytesToSkip -= effectiveRaw.length;
+                    continue;
+                  }
+                  effectiveRaw = Uint8List.sublistView(
+                    effectiveRaw,
+                    bytesToSkip,
+                  );
+                  bytesToSkip = 0;
+                }
+                if (_isChaseRecording) {
+                  chaseFileByteOffset += effectiveRaw.length;
+                }
                 final piece = (_isLive || _isChaseRecording)
-                    ? _liveTsAligner.process(rawPiece)
-                    : rawPiece;
+                    ? _liveTsAligner.process(effectiveRaw)
+                    : effectiveRaw;
                 consecutiveErrors = 0;
                 _consecutiveReconnectErrors = 0;
                 _lastUpstreamError = null;
@@ -994,24 +1095,30 @@ class DtcpProxy {
         if (_isChaseRecording && !snappedBackToEmitted) {
           final segDelta =
               _liveTsAligner.emittedDurationSeconds - segmentStartEmittedSec;
+          final effectiveDeltaBase =
+              (prevResume != null && (byteStitch || overlapSeconds > 0.0))
+              ? prevResume
+              : segmentBaseSec;
           if (segmentEndSeconds != null &&
               (prevResume == null || segmentEndSeconds > prevResume + 0.05)) {
             _chaseResumeSeconds = segmentEndSeconds;
           } else if (segDelta > 0.05 &&
               (prevResume == null ||
-                  segmentBaseSec + segDelta > prevResume + 0.05)) {
-            _chaseResumeSeconds = segmentBaseSec + segDelta;
+                  effectiveDeltaBase + segDelta > prevResume + 0.05)) {
+            _chaseResumeSeconds = effectiveDeltaBase + segDelta;
           } else if (_lastKnownPlaybackSeconds != null &&
               (_chaseResumeSeconds == null ||
                   _lastKnownPlaybackSeconds! > _chaseResumeSeconds! + 0.05)) {
             _chaseResumeSeconds = _lastKnownPlaybackSeconds;
           }
           if (segmentPlainBytes > 0) {
-            _diag(
-              DiagCategory.playback,
-              '[tmhb:chase-proxy] segment base=${segmentBaseSec.toStringAsFixed(2)}s '
-              'delta=${segDelta.toStringAsFixed(2)}s end=${segmentEndSeconds?.toStringAsFixed(2)} '
-              'plain=$segmentPlainBytes next=${_chaseResumeSeconds?.toStringAsFixed(2)}s',
+            traceChase(
+              '[tmhb:chase-proxy] seg hdr=${rawTimeSeekHdr ?? 'none'} '
+              'byteStitch=$byteStitch skipB=$initialBytesToSkip '
+              'overlap=${overlapSeconds.toStringAsFixed(2)}s '
+              'delta=${segDelta.toStringAsFixed(2)}s '
+              'plain=$segmentPlainBytes filePos=$chaseFileByteOffset '
+              'next=${_chaseResumeSeconds?.toStringAsFixed(2)}s',
             );
           }
         }
@@ -1051,6 +1158,21 @@ class DtcpProxy {
         if (attemptError == null && !unexpectedEof) {
           queue.close();
           return;
+        }
+        if (_isChaseRecording &&
+            attemptError == null &&
+            unexpectedEof &&
+            segmentPlainBytes > 0) {
+          consecutiveCleanChaseEofs = 0;
+          consecutiveChaseEdge406 = 0;
+          consecutiveErrors = 0;
+          nudgedBackAtEdge = false;
+          if (completedFirstChaseSegment &&
+              _chaseSegmentPaceDelay > Duration.zero) {
+            await Future<void>.delayed(_chaseSegmentPaceDelay);
+          }
+          completedFirstChaseSegment = true;
+          continue;
         }
         final isChaseEdgeRangeError =
             _isChaseRecording &&

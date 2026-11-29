@@ -485,11 +485,11 @@ void main() {
       final seg1 = _buildSyntheticTsChunk(
         packetCount: 6,
         startPts90k: 0,
-        step90k: 18000, // 0.2s per packet => 1.0s duration
+        step90k: 18000, // 0.2s per packet => 0..1.0s
       );
       final seg2 = _buildSyntheticTsChunk(
         packetCount: 4,
-        startPts90k: 90000,
+        startPts90k: 108000,
         step90k: 18000,
       );
       var callNo = 0;
@@ -502,7 +502,7 @@ void main() {
         } else if (callNo == 2) {
           req.response.headers.set(
             'TimeSeekRange.dlna.org',
-            'npt=1.000-*/*',
+            'npt=1.200-*/*',
             preserveHeaderCase: true,
           );
           req.response.add(seg2);
@@ -519,6 +519,7 @@ void main() {
         fetcher: fetcher,
         isLive: false,
         isChaseRecording: true,
+        chaseSegmentPaceDelay: Duration.zero,
         isEncrypted: false,
         supportsTimeSeek: true,
         autoReconnect: true,
@@ -550,7 +551,7 @@ void main() {
       );
       final seg2 = _buildSyntheticTsChunk(
         packetCount: 4,
-        startPts90k: 90000,
+        startPts90k: 108000,
         step90k: 18000,
       );
       var callNo = 0;
@@ -578,7 +579,7 @@ void main() {
           req.response.statusCode = HttpStatus.ok;
           req.response.headers.set(
             'TimeSeekRange.dlna.org',
-            'npt=1.000-2.000/*',
+            'npt=1.200-2.000/*',
             preserveHeaderCase: true,
           );
           req.response.add(seg2);
@@ -600,6 +601,7 @@ void main() {
         isChaseRecording: true,
         isRecordingStillActive: () async => recordingActive,
         chaseEdgePollDelay: const Duration(milliseconds: 20),
+        chaseSegmentPaceDelay: Duration.zero,
         isEncrypted: false,
         supportsTimeSeek: true,
         autoReconnect: true,
@@ -634,7 +636,7 @@ void main() {
       );
       final seg2 = _buildSyntheticTsChunk(
         packetCount: 4,
-        startPts90k: 90000,
+        startPts90k: 108000,
         step90k: 18000,
       );
       var callNo = 0;
@@ -655,7 +657,7 @@ void main() {
         } else if (callNo == 3) {
           req.response.headers.set(
             'TimeSeekRange.dlna.org',
-            'npt=1.000-2.000/*',
+            'npt=1.200-2.000/*',
             preserveHeaderCase: true,
           );
           req.response.add(seg2);
@@ -674,6 +676,7 @@ void main() {
         isChaseRecording: true,
         isRecordingStillActive: () async => recordingActive,
         chaseEdgePollDelay: const Duration(milliseconds: 20),
+        chaseSegmentPaceDelay: Duration.zero,
         isEncrypted: false,
         supportsTimeSeek: true,
         autoReconnect: true,
@@ -733,6 +736,115 @@ void main() {
         ],
       );
       expect(isDidlItemStillRecording(finishedDoc), isFalse);
+    });
+
+    test('chase proxy deduplicates GOP overlap seamlessly via bytes=START-END/* header', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      final full = _buildSyntheticTsChunk(
+        packetCount: 14,
+        startPts90k: 0,
+        step90k: 18000,
+      );
+      final seg1 = Uint8List.sublistView(full, 0, 10 * 188); // bytes 0..1879
+      // Snapback: nasne re-sends from packet 5 (byte 940) through packet 13 (byte 2631)
+      final seg2Overlap = Uint8List.sublistView(full, 5 * 188, 14 * 188);
+      var callNo = 0;
+      var recordingActive = true;
+      server.listen((req) async {
+        callNo++;
+        req.response.statusCode = HttpStatus.ok;
+        if (callNo == 1) {
+          req.response.add(seg1);
+        } else if (callNo == 2) {
+          req.response.headers.set(
+            'TimeSeekRange.dlna.org',
+            'npt=0.900-2.340/* bytes=940-2631/*',
+            preserveHeaderCase: true,
+          );
+          req.response.add(seg2Overlap);
+          recordingActive = false;
+        }
+        await req.response.close();
+      });
+
+      final fetcher = DtcpMediaFetcher(headRetryDelays: const []);
+      addTearDown(fetcher.close);
+      final proxy = await DtcpProxy.start(
+        contentUrl: Uri.parse('http://127.0.0.1:${server.port}/chase-bytes'),
+        keyForLabel: (_) async => Uint8List(16),
+        fetcher: fetcher,
+        isLive: false,
+        isChaseRecording: true,
+        isRecordingStillActive: () async => recordingActive,
+        chaseEdgePollDelay: const Duration(milliseconds: 20),
+        chaseSegmentPaceDelay: Duration.zero,
+        isEncrypted: false,
+        supportsTimeSeek: true,
+        autoReconnect: true,
+        reconnectBackoff: const [Duration(milliseconds: 20)],
+      );
+      addTearDown(proxy.stop);
+
+      final client = HttpClient();
+      addTearDown(client.close);
+      final req = await client.getUrl(proxy.uri);
+      final resp = await req.close();
+      final received = await _readAllBytes(resp);
+
+      expect(received.length, full.length);
+      expect(received, full);
+    });
+
+    test('LiveTsContinuityAligner drops overlapping raw-PTS packets without rebasing', () {
+      final aligner = LiveTsContinuityAligner();
+      final seg1 = _buildSyntheticTsChunk(
+        packetCount: 6,
+        startPts90k: 0,
+        step90k: 18000, // 0, 18k, 36k, 54k, 72k, 90k
+      );
+      final out1 = aligner.process(seg1);
+      expect(out1.length, seg1.length);
+
+      aligner.beginNewSegment(
+        skipInitialSeconds: 0.4,
+        preserveContinuousRawTimeline: true,
+      );
+      // Starts back at 54k (overlapping 54k, 72k, 90k), then 108k, 126k.
+      final seg2 = _buildSyntheticTsChunk(
+        packetCount: 5,
+        startPts90k: 54000,
+        step90k: 18000,
+      );
+      final out2 = aligner.process(seg2);
+      // Only packets strictly > 90k (108k and 126k -> 2 packets) must remain, un-rebased!
+      expect(out2.length, 2 * 188);
+      expect(out2, Uint8List.sublistView(seg2, 3 * 188));
+      expect(aligner.currentPtsOffset90k, 0);
+    });
+
+    test('LiveTsContinuityAligner drops skipInitialSeconds when encoder resets PTS to 0', () {
+      final aligner = LiveTsContinuityAligner();
+      final seg1 = _buildSyntheticTsChunk(
+        packetCount: 5,
+        startPts90k: 900000,
+        step90k: 18000, // 10.0s .. 10.8s
+      );
+      expect(aligner.process(seg1).length, seg1.length);
+
+      aligner.beginNewSegment(
+        skipInitialSeconds: 0.4, // drop 0, 18k (< 36k), keep >= 36k
+        preserveContinuousRawTimeline: true,
+      );
+      final seg2 = _buildSyntheticTsChunk(
+        packetCount: 5,
+        startPts90k: 0,
+        step90k: 18000, // 0, 18k, 36k, 54k, 72k
+      );
+      final out2 = aligner.process(seg2);
+      expect(out2.length, 3 * 188);
+      expect(aligner.currentPtsOffset90k, isNot(0));
     });
   });
 }

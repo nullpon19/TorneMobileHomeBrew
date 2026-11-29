@@ -162,6 +162,7 @@ class DtcpPlaybackEngine implements PlaybackEngine {
     required this.credentialStore,
     required SrmStore srmStore,
     this.diag = const DiagLog.none(),
+    this.traceLog,
     this.autoReconnect = false,
     AkeConnectionFactory? akeConnectionFactory,
     AkeClient Function(DeviceCredentials credentials)? clientFactory,
@@ -186,6 +187,9 @@ class DtcpPlaybackEngine implements PlaybackEngine {
 
   /// Diagnostics sink (plan 28), categories playback/network/ake.
   final DiagLog diag;
+
+  /// Optional always-on concise chase-proxy telemetry logger.
+  final void Function(String message)? traceLog;
 
   /// Enables unlimited background reconnects inside the loopback proxy.
   final bool autoReconnect;
@@ -346,6 +350,7 @@ class DtcpPlaybackEngine implements PlaybackEngine {
         isLive: isLive,
         isChaseRecording: isChaseRecording,
         isRecordingStillActive: isRecordingStillActive,
+        onTraceLog: traceLog,
         isEncrypted: isEncrypted,
         supportsTimeSeek: supportsTimeSeek,
         autoReconnect: autoReconnect,
