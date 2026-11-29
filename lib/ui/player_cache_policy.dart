@@ -380,6 +380,7 @@ MpvBufferPlan computeMpvBufferPlan({
   int? availableDiskBytes,
   String? cacheDirPath,
   bool liveUseMobile = true,
+  bool isChaseOrInProgress = false,
 }) {
   final normalized = bufferSeconds < 0 ? 0 : bufferSeconds;
   final effectiveTargetSeconds = live
@@ -476,19 +477,25 @@ MpvBufferPlan computeMpvBufferPlan({
     }
   }
 
+  final chaseFastStart = isChaseOrInProgress && !live;
   final readaheadSeconds = live
       ? math.max(normalized + 15, liveMaxReadaheadSeconds)
       : (normalized > 0 ? normalized + 15 : 20);
-  final cachePauseInitial = normalized > 0;
+  final cachePauseInitial = chaseFastStart ? false : normalized > 0;
   final cachePause = !live || normalized > 0;
   // Recordings start quickly (~5s) while pre-reading up to [normalized] in the
-  // background; Live waits up to [normalized] before playing initially, then
-  // caps mid-stream rebuffer waits to min(normalized, 15s) to prevent freezes.
+  // background; chase / in-progress recordings cap pause wait to <=2s so newly
+  // written segments never stall behind a long recorded buffer threshold; Live
+  // waits up to [normalized] initially and caps rebuffer waits at 15s.
   final cachePauseWaitSeconds = normalized == 0
       ? 0
+      : chaseFastStart
+      ? math.min(normalized, 2)
       : (live ? normalized : math.min(normalized, 5));
   final rebufferWaitSeconds = normalized == 0
       ? 0
+      : chaseFastStart
+      ? math.min(normalized, 2)
       : (live ? math.min(normalized, 15) : math.min(normalized, 5));
   final networkTimeoutSeconds = live
       ? math.max(360, normalized + 120)

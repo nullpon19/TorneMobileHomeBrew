@@ -14,6 +14,7 @@ import '../core/core.dart';
 import 'error_messages.dart';
 import 'format.dart';
 import 'multi_nasne_policy.dart';
+import 'recording_stop_action.dart';
 import 'schedule_form.dart';
 import 'widgets.dart';
 
@@ -635,6 +636,7 @@ class ScheduleDetailView extends ConsumerWidget {
 
   Future<void> _delete(BuildContext context, WidgetRef ref) async {
     final s = schedule;
+    final container = ProviderScope.containerOf(context, listen: false);
     final ok = await confirmDialog(
       context,
       title: '予約を削除',
@@ -642,15 +644,15 @@ class ScheduleDetailView extends ConsumerWidget {
     );
     if (!ok) return;
     try {
-      await ref
-          .read(deviceServicesProvider(reg))
-          .schedules
-          .deleteSchedule(s.id);
+      await stopRecordingScheduleAndRefresh(
+        container: container,
+        reg: reg,
+        scheduleId: s.id,
+      );
     } on NasneError catch (e) {
       if (context.mounted) showSnack(context, userMessageForError(e));
       return;
     }
-    ref.invalidate(schedulesProvider(reg));
     onDeleted?.call();
     if (context.mounted) {
       showSnack(context, '予約を削除しました');

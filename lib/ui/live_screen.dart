@@ -38,6 +38,7 @@ import 'live_recording_policy.dart';
 import 'multi_nasne_policy.dart';
 import 'playback_launcher.dart';
 import 'player_screen.dart';
+import 'recording_stop_action.dart';
 import 'schedules_screen.dart' show twoPaneBreakpoint;
 import 'widgets.dart';
 
@@ -2829,12 +2830,12 @@ Future<LiveRecordingActionResult> _stopCurrentLiveRecording({
 }) async {
   final ownerReg = scheduleOwnerById[activeSchedule.id] ?? defaultReg;
   try {
-    await container
-        .read(deviceServicesProvider(ownerReg))
-        .schedules
-        .deleteSchedule(activeSchedule.id);
+    await stopRecordingScheduleAndRefresh(
+      container: container,
+      reg: ownerReg,
+      scheduleId: activeSchedule.id,
+    );
     scheduleOwnerById.remove(activeSchedule.id);
-    container.invalidate(schedulesProvider(ownerReg));
     final freshOwner = await _fetchFreshSchedules(container, ownerReg);
     final merged = ownerReg.host == defaultReg.host
         ? freshOwner
@@ -2970,14 +2971,21 @@ Future<void> _finalizeChaseRecording({
   if (!createdByChase) return;
   final services = container.read(deviceServicesProvider(ownerReg));
   try {
-    await services.schedules
-        .deleteSchedule(scheduleId)
-        .timeout(const Duration(seconds: 6));
-  } catch (_) {}
-  container.invalidate(schedulesProvider(ownerReg));
+    await stopRecordingScheduleAndRefresh(
+      container: container,
+      reg: ownerReg,
+      scheduleId: scheduleId,
+      timeout: const Duration(seconds: 6),
+    );
+  } catch (e) {
+    debugPrint('[tmhb:chase] finalize stop scheduleId=$scheduleId error: $e');
+    invalidateRecordingRelatedProviders(container, ownerReg);
+  }
 
   final policy = container.read(chaseRecordingRetentionPolicyProvider);
   if (policy == ChaseRecordingRetentionPolicy.alwaysKeep) {
+    await waitUntilTitleStopped(titles: services.titles, titleId: titleId);
+    invalidateRecordingRelatedProviders(container, ownerReg);
     await _removePendingChaseCleanup(container, ownerReg.host, scheduleId);
     return;
   }
@@ -3010,40 +3018,18 @@ Future<void> _finalizeChaseRecording({
   }
 
   if (!shouldDelete) {
+    await waitUntilTitleStopped(titles: services.titles, titleId: titleId);
+    invalidateRecordingRelatedProviders(container, ownerReg);
     await _removePendingChaseCleanup(container, ownerReg.host, scheduleId);
     return;
   }
 
-  var deleted = false;
-  for (var attempt = 0; attempt < 5; attempt++) {
-    if (attempt > 0) {
-      await Future<void>.delayed(const Duration(milliseconds: 1200));
-    }
-    try {
-      final titles = await services.titles
-          .listTitles(withMetadata: false)
-          .timeout(const Duration(seconds: 6));
-      RecordedTitle? match;
-      for (final t in titles) {
-        if (t.id == titleId) {
-          match = t;
-          break;
-        }
-      }
-      if (match == null) {
-        deleted = true;
-        break;
-      }
-      if (match.recordingFlag) continue;
-      if (match.protectFlag) break;
-      await services.titles
-          .deleteTitle(titleId)
-          .timeout(const Duration(seconds: 6));
-      deleted = true;
-      break;
-    } catch (_) {}
-  }
-  container.invalidate(titlesProvider(ownerReg));
+  final deleted = await waitAndDeleteStoppedTitle(
+    titles: services.titles,
+    titleId: titleId,
+    maxAttempts: 5,
+  );
+  invalidateRecordingRelatedProviders(container, ownerReg);
   if (deleted) {
     await _removePendingChaseCleanup(container, ownerReg.host, scheduleId);
   }
@@ -3372,6 +3358,9 @@ PlayerScreen _buildChasePlayerScreen({
       ? chaseTitle.title
       : (channel.channelName ?? '');
 
+  final scheduleOwnerById = <String, RegisteredNasne>{
+    scheduleId: ownerReg,
+  };
   var finalized = false;
   Future<void> finalizeOnce(BuildContext playerContext) async {
     if (finalized) return;
@@ -3406,6 +3395,22 @@ PlayerScreen _buildChasePlayerScreen({
     initialLiveChannelNumbers: numbers,
     initialLiveChannelLogos: logos,
     initialCornerNotice: initialCornerNotice,
+    onStopCurrentProgramRecording: (activeSchedule) async {
+      final result = await _stopCurrentLiveRecording(
+        container: container,
+        defaultReg: ownerReg,
+        activeSchedule: activeSchedule,
+        multiNasneRegs: multiNasneRegs,
+        scheduleOwnerById: scheduleOwnerById,
+      );
+      if (result.success && activeSchedule.id == scheduleId) {
+        finalized = true;
+        unawaited(
+          _removePendingChaseCleanup(container, ownerReg.host, scheduleId),
+        );
+      }
+      return result;
+    },
     onLivePlaybackFinished: onLiveSessionFinished == null
         ? null
         : (lastChannel) =>

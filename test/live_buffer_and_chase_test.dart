@@ -3,6 +3,7 @@
 /// TimeSeekRange proxy reconnect, TS aligner duration) regression tests.
 library;
 
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -16,6 +17,7 @@ import 'package:tmhb/core/core.dart';
 import 'package:tmhb/ui/live_chase_policy.dart';
 import 'package:tmhb/ui/player_cache_policy.dart';
 import 'package:tmhb/ui/player_screen.dart';
+import 'package:tmhb/ui/recording_stop_action.dart';
 
 class _FakeSoapTransport implements SoapTransport {
   _FakeSoapTransport(this.onCall);
@@ -845,6 +847,228 @@ void main() {
       final out2 = aligner.process(seg2);
       expect(out2.length, 3 * 188);
       expect(aligner.currentPtsOffset90k, isNot(0));
+    });
+
+    test('computeMpvBufferPlan caps chase/in-progress wait to <=2s with no initial pause', () {
+      final chasePlan = computeMpvBufferPlan(
+        live: false,
+        bufferSeconds: 60,
+        isAndroid: true,
+        cacheDirPath: '/tmp/mpv_cache',
+        availableDiskBytes: 4 * 1024 * 1024 * 1024,
+        isChaseOrInProgress: true,
+      );
+      expect(chasePlan.cachePauseInitial, isFalse);
+      expect(chasePlan.cachePauseWaitSeconds, 2);
+      expect(chasePlan.rebufferWaitSeconds, 2);
+      expect(chasePlan.useDiskCache, isTrue);
+
+      final normalRecorded = computeMpvBufferPlan(
+        live: false,
+        bufferSeconds: 60,
+        isAndroid: true,
+        cacheDirPath: '/tmp/mpv_cache',
+        availableDiskBytes: 4 * 1024 * 1024 * 1024,
+      );
+      expect(normalRecorded.cachePauseInitial, isTrue);
+      expect(normalRecorded.cachePauseWaitSeconds, 5);
+    });
+
+    test('chase proxy uses 1.5s lookback, recovers byteStitch after seekToTime, and resyncs offset', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      final full = _buildSyntheticTsChunk(
+        packetCount: 24,
+        startPts90k: 0,
+        step90k: 90000, // 1.0s per packet -> 0..23s
+      );
+      final seenSeekHeaders = <String?>[];
+      final traces = <String>[];
+      var callNo = 0;
+      var recordingActive = true;
+      final seg2Started = Completer<void>();
+      final releaseSeg2 = Completer<void>();
+
+      server.listen((req) async {
+        callNo++;
+        final hdr = req.headers.value('timeseekrange.dlna.org');
+        seenSeekHeaders.add(hdr);
+        req.response.statusCode = HttpStatus.ok;
+        if (callNo == 1) {
+          // Packets 0..9 (bytes 0..1879, npt=0..9)
+          req.response.add(Uint8List.sublistView(full, 0, 10 * 188));
+        } else if (callNo == 2) {
+          // Continuation should request npt=7.500- (1.5s lookback from ~9.0s)
+          // Return packets 7..12 (bytes 1316..2443) and pause before closing so test can seek.
+          req.response.headers.set(
+            'TimeSeekRange.dlna.org',
+            'npt=7.000-12.000/* bytes=1316-2443/*',
+            preserveHeaderCase: true,
+          );
+          req.response.add(Uint8List.sublistView(full, 7 * 188, 13 * 188));
+          if (!seg2Started.isCompleted) seg2Started.complete();
+          await releaseSeg2.future;
+        } else if (callNo == 3) {
+          // Explicit seek to 15.0s -> server snaps to packet 15..18 (bytes 2820..3571, npt=15..18)
+          req.response.headers.set(
+            'TimeSeekRange.dlna.org',
+            'npt=15.000-18.000/* bytes=2820-3571/*',
+            preserveHeaderCase: true,
+          );
+          req.response.add(Uint8List.sublistView(full, 15 * 188, 19 * 188));
+        } else if (callNo == 4) {
+          // Continuation after seek MUST clear explicit seek and re-enable byteStitch=true!
+          // Requested npt=16.500- (18.0 - 1.5), snaps to packet 17..23 (bytes 3196..4511)
+          // Since filePos after call #3 = 3572 and startByte = 3196 <= 3572 -> byteStitch=true!
+          req.response.headers.set(
+            'TimeSeekRange.dlna.org',
+            'npt=17.000-23.000/* bytes=3196-4511/*',
+            preserveHeaderCase: true,
+          );
+          req.response.add(Uint8List.sublistView(full, 17 * 188, 24 * 188));
+          recordingActive = false;
+        }
+        await req.response.close();
+      });
+
+      final fetcher = DtcpMediaFetcher(headRetryDelays: const []);
+      addTearDown(fetcher.close);
+      final proxy = await DtcpProxy.start(
+        contentUrl: Uri.parse('http://127.0.0.1:${server.port}/chase-seek'),
+        keyForLabel: (_) async => Uint8List(16),
+        fetcher: fetcher,
+        isLive: false,
+        isChaseRecording: true,
+        isRecordingStillActive: () async => recordingActive,
+        chaseEdgePollDelay: const Duration(milliseconds: 20),
+        chaseSegmentPaceDelay: Duration.zero,
+        onTraceLog: traces.add,
+        isEncrypted: false,
+        supportsTimeSeek: true,
+        autoReconnect: true,
+        reconnectBackoff: const [Duration(milliseconds: 20)],
+      );
+      addTearDown(proxy.stop);
+
+      final client = HttpClient();
+      addTearDown(client.close);
+      final req1 = await client.getUrl(proxy.uri);
+      final resp1 = await req1.close();
+      final sub = resp1.listen((_) {});
+      addTearDown(sub.cancel);
+
+      await seg2Started.future.timeout(const Duration(seconds: 5));
+      // Allow call #2's byteStitch trace to flush before seeking.
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      if (!releaseSeg2.isCompleted) releaseSeg2.complete();
+
+      await proxy.seekToTime(const Duration(seconds: 15));
+      final req2 = await client.getUrl(proxy.uri);
+      final resp2 = await req2.close();
+      final afterSeekBytes = await _readAllBytes(resp2);
+
+      // Call #2 requested ~1.5s before end of seg1 (~9s or 10s -> <= 8.5s)
+      expect(seenSeekHeaders.length, greaterThanOrEqualTo(4));
+      final seg2ReqNpt = DtcpMediaFetcher.parseDlnaNptSeconds(
+        seenSeekHeaders[1]!.replaceFirst('npt=', '').replaceAll('-', ''),
+      )!;
+      expect(seg2ReqNpt, lessThanOrEqualTo(8.6));
+      expect(seenSeekHeaders[2], 'npt=15.000-');
+      expect(seenSeekHeaders[3], 'npt=16.500-');
+
+      // Bytes delivered after seekToTime(15s) must equal exact packets 15..23 with 0 gaps/dups!
+      expect(afterSeekBytes, Uint8List.sublistView(full, 15 * 188, 24 * 188));
+
+      // Verify post-seek continuation recovered byteStitch=true!
+      expect(
+        traces.any((t) => t.contains('byteStitch=true') && t.contains('3196-4511/*')),
+        isTrue,
+      );
+    });
+
+    test('findActiveScheduleForTitle matches channel+time, fallback, and rejects expired', () {
+      final now = DateTime.parse('2026-11-29T12:15:00+09:00');
+      const ch1 = ScheduleChannel(
+        broadcastingType: 2,
+        channelType: 2,
+        serviceId: 1024,
+      );
+      const ch2 = ScheduleChannel(
+        broadcastingType: 2,
+        channelType: 2,
+        serviceId: 1032,
+      );
+      final expired = RecordSchedule(
+        id: '10',
+        start: DateTime.parse('2026-11-29T11:00:00+09:00'),
+        durationSeconds: 1800,
+        conditionId: '1',
+        channel: ch1,
+        desiredQualityMode: 4,
+        desiredMatchingId: '1',
+        reservationCreatorId: 'id',
+        priorityFlag: 1,
+        recordDestinationId: 'HDD',
+        title: '終了番組',
+      );
+      final activeOther = RecordSchedule(
+        id: '11',
+        start: DateTime.parse('2026-11-29T12:00:00+09:00'),
+        durationSeconds: 3600,
+        conditionId: '1',
+        channel: ch2,
+        desiredQualityMode: 4,
+        desiredMatchingId: '2',
+        reservationCreatorId: 'id',
+        priorityFlag: 1,
+        recordDestinationId: 'HDD',
+        title: '別局番組',
+      );
+      final activeSame = RecordSchedule(
+        id: '12',
+        start: DateTime.parse('2026-11-29T12:10:00+09:00'),
+        durationSeconds: 1800,
+        conditionId: '1',
+        channel: ch1,
+        desiredQualityMode: 4,
+        desiredMatchingId: '3',
+        reservationCreatorId: 'id',
+        priorityFlag: 1,
+        recordDestinationId: 'HDD',
+        title: '対象番組',
+      );
+
+      final titleWithChannel = RecordedTitle(
+        id: 't1',
+        title: '対象番組',
+        scheduledStart: DateTime.parse('2026-11-29T12:10:00+09:00'),
+        scheduledDurationSeconds: 1800,
+        channel: ch1,
+        recordingFlag: true,
+      );
+      expect(
+        findActiveScheduleForTitle(
+          [expired, activeOther, activeSame],
+          titleWithChannel,
+          now: now,
+        )?.id,
+        '12',
+      );
+      expect(
+        findActiveScheduleForTitle([expired], titleWithChannel, now: now),
+        isNull,
+      );
+
+      final titleNoChannel = RecordedTitle(
+        id: 't2',
+        title: '別局番組',
+        recordingFlag: true,
+      );
+      expect(
+        findActiveScheduleForTitle([activeOther], titleNoChannel, now: now)?.id,
+        '11',
+      );
     });
   });
 }

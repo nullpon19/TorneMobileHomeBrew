@@ -2992,6 +2992,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.onPlayNextEpisode,
     this.onLivePlaybackFinished,
     this.isChasePlayback = false,
+    this.isInProgressRecording = false,
     this.onToggleChaseMode,
     this.onFinalizeChaseRecording,
     this.initialCornerNotice,
@@ -3135,8 +3136,11 @@ class PlayerScreen extends ConsumerStatefulWidget {
   final void Function(LiveChannel? lastChannel)? onLivePlaybackFinished;
 
   /// Whether this player is running a background-recorded chase-playback
-  /// session (`追いかけ再生モード`).
+  /// session (`録画タイムシフト`).
   final bool isChasePlayback;
+
+  /// Whether this recorded-title session is still actively recording on nasne.
+  final bool isInProgressRecording;
 
   /// Switches between normal Live and background-recorded chase playback while
   /// preserving the active channel and quality selection.
@@ -4631,7 +4635,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         widget.initialCornerNotice!.isNotEmpty) {
       _showCustomCornerNotice(widget.initialCornerNotice!);
     }
-    if (widget.live && _activeLiveChannel != null) {
+    if ((widget.live || widget.isChasePlayback) && _activeLiveChannel != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _updateSameChannelRecordingStatus();
       });
@@ -4682,6 +4686,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _exitingPlayback) return;
       final nav = Navigator.of(context);
+      if (widget.isChasePlayback && widget.onFinalizeChaseRecording != null) {
+        if (_exitConfirmOpen) {
+          if (nav.canPop()) nav.pop(true);
+          return;
+        }
+        unawaited(_exitPlaybackCleanly());
+        return;
+      }
       if (_exitConfirmOpen) {
         if (nav.canPop()) nav.pop(true);
         return;
@@ -5068,7 +5080,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   void _updateSameChannelRecordingStatus() {
     final channel = _activeLiveChannel;
-    if (!mounted || !widget.live || channel == null) return;
+    if (!mounted || (!widget.live && !widget.isChasePlayback) || channel == null) {
+      return;
+    }
     final effectiveSchedules = schedulesExcludingIds(
       _recordingSchedules,
       _stoppedScheduleIds,
@@ -5079,10 +5093,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       now: _now(),
     );
     final recordingNow = active != null;
-    final notice = resolveLiveRecordingCornerNotice(
-      previousRecording: _lastSameChannelRecording,
-      currentRecording: recordingNow,
-    );
+    final notice = widget.isChasePlayback
+        ? null
+        : resolveLiveRecordingCornerNotice(
+            previousRecording: _lastSameChannelRecording,
+            currentRecording: recordingNow,
+          );
     _lastSameChannelRecording = recordingNow;
     _activeSameChannelSchedule = active;
     if (_sameChannelRecording != recordingNow || notice != null) {
@@ -7067,12 +7083,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         availableDiskBytes: availableDiskBytes,
         cacheDirPath: cacheDir?.path,
         liveUseMobile: widget.liveUseMobile,
+        isChaseOrInProgress:
+            widget.isChasePlayback || widget.isInProgressRecording,
       );
       if (!mounted) return;
       _logPlaybackTrace(
         'open live=${widget.live} chase=${widget.isChasePlayback} '
-        'mobile=${widget.liveUseMobile} '
-        'bufSec=$bufferSeconds disk=${plan.useDiskCache} '
+        'inProg=${widget.isInProgressRecording} mobile=${widget.liveUseMobile} '
+        'bufSec=$bufferSeconds waitSec=${plan.cachePauseWaitSeconds} '
+        'initPause=${plan.cachePauseInitial} disk=${plan.useDiskCache} '
         'hwdec=${_hwdecMode.name} sdk=$_androidSdkInt legacySync=$_useLegacySyncMpvInit',
       );
       _ringLog('open', {
@@ -12433,7 +12452,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               ? null
               : () => unawaited(_openLiveChannelQuickDialog()),
         ),
-      if (widget.live &&
+      if ((widget.live || widget.isChasePlayback) &&
           _sameChannelRecording &&
           _activeSameChannelSchedule != null &&
           widget.onStopCurrentProgramRecording != null)

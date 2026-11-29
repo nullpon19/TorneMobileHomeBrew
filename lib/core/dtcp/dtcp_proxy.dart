@@ -498,7 +498,7 @@ class DtcpProxy {
     bool isChaseRecording = false,
     Future<bool> Function()? isRecordingStillActive,
     Duration chaseEdgePollDelay = const Duration(seconds: 4),
-    Duration chaseSegmentPaceDelay = const Duration(seconds: 5),
+    Duration chaseSegmentPaceDelay = const Duration(seconds: 3),
     void Function(String message)? onTraceLog,
     bool isEncrypted = true,
     bool supportsTimeSeek = false,
@@ -732,7 +732,7 @@ class DtcpProxy {
     bool isChaseRecording = false,
     Future<bool> Function()? isRecordingStillActive,
     Duration chaseEdgePollDelay = const Duration(seconds: 4),
-    Duration chaseSegmentPaceDelay = const Duration(seconds: 5),
+    Duration chaseSegmentPaceDelay = const Duration(seconds: 3),
     void Function(String message)? onTraceLog,
     bool isEncrypted = true,
     bool supportsTimeSeek = false,
@@ -886,23 +886,32 @@ class DtcpProxy {
           );
           final HttpClientResponse response;
           if (_isChaseRecording) {
-            final chaseTarget =
-                _chaseResumeSeconds ?? _streamingTimeSeekStartSeconds;
+            final isExplicitSeek = _streamingTimeSeekStartSeconds != null;
+            final chaseTarget = isExplicitSeek
+                ? _streamingTimeSeekStartSeconds
+                : _chaseResumeSeconds;
+            _streamingTimeSeekStartSeconds = null;
+            if (isExplicitSeek && (chaseTarget == null || chaseTarget <= 0)) {
+              chaseFileByteOffset = 0;
+            }
             segmentBaseSec = (chaseTarget != null && chaseTarget > 0)
                 ? chaseTarget
                 : 0.0;
             if (_supportsTimeSeek && chaseTarget != null && chaseTarget > 0) {
+              final requestSeconds = (!isExplicitSeek && prevResume != null)
+                  ? max(0.0, chaseTarget - 1.5)
+                  : chaseTarget;
               final tsr = await _fetcher.openContentAtTime(
                 _contentUrl,
-                chaseTarget,
+                requestSeconds,
               );
               rawTimeSeekHdr = tsr.rawHeader;
-              segmentBaseSec = tsr.startSeconds ?? chaseTarget;
+              segmentBaseSec = tsr.startSeconds ?? requestSeconds;
               segmentEndSeconds = tsr.endSeconds;
               byteStitch =
+                  !isExplicitSeek &&
                   tsr.hasByteOffset &&
-                  tsr.startByte <= chaseFileByteOffset &&
-                  _streamingTimeSeekStartSeconds == null;
+                  tsr.startByte <= chaseFileByteOffset;
               if (byteStitch) {
                 if (tsr.endByte != null &&
                     (tsr.endByte! + 1) <= chaseFileByteOffset) {
@@ -914,6 +923,7 @@ class DtcpProxy {
                   unexpectedEof = true;
                   traceChase(
                     '[tmhb:chase-proxy] snapback bytes target=${chaseTarget.toStringAsFixed(2)}s '
+                    'req=${requestSeconds.toStringAsFixed(2)}s '
                     'hdr=${rawTimeSeekHdr ?? 'none'} endB=${tsr.endByte} < filePos=$chaseFileByteOffset',
                   );
                   throw _ChaseSnapbackNoNewData();
@@ -921,7 +931,8 @@ class DtcpProxy {
                 bytesToSkip = chaseFileByteOffset - tsr.startByte;
                 initialBytesToSkip = bytesToSkip;
               } else {
-                if (prevResume != null &&
+                if (!isExplicitSeek &&
+                    prevResume != null &&
                     segmentEndSeconds != null &&
                     segmentEndSeconds <= prevResume + 0.05) {
                   await _discardResponse(tsr.response).timeout(
@@ -932,11 +943,16 @@ class DtcpProxy {
                   unexpectedEof = true;
                   traceChase(
                     '[tmhb:chase-proxy] snapback npt target=${chaseTarget.toStringAsFixed(2)}s '
+                    'req=${requestSeconds.toStringAsFixed(2)}s '
                     'hdr=${rawTimeSeekHdr ?? 'none'} end=${segmentEndSeconds.toStringAsFixed(2)}s <= prev=${prevResume.toStringAsFixed(2)}s',
                   );
                   throw _ChaseSnapbackNoNewData();
                 }
-                if (prevResume != null &&
+                if (tsr.hasByteOffset) {
+                  chaseFileByteOffset = tsr.startByte;
+                }
+                if (!isExplicitSeek &&
+                    prevResume != null &&
                     tsr.startSeconds != null &&
                     prevResume > tsr.startSeconds!) {
                   overlapSeconds = prevResume - tsr.startSeconds!;
@@ -1167,9 +1183,13 @@ class DtcpProxy {
           consecutiveChaseEdge406 = 0;
           consecutiveErrors = 0;
           nudgedBackAtEdge = false;
-          if (completedFirstChaseSegment &&
-              _chaseSegmentPaceDelay > Duration.zero) {
-            await Future<void>.delayed(_chaseSegmentPaceDelay);
+          if (_chaseSegmentPaceDelay > Duration.zero) {
+            final delay =
+                !completedFirstChaseSegment &&
+                    _chaseSegmentPaceDelay > const Duration(seconds: 2)
+                ? const Duration(seconds: 2)
+                : _chaseSegmentPaceDelay;
+            await Future<void>.delayed(delay);
           }
           completedFirstChaseSegment = true;
           continue;
