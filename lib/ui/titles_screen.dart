@@ -72,9 +72,11 @@ import 'dlna_browser_view.dart';
 import 'epg_title_badges.dart';
 import 'error_messages.dart';
 import 'format.dart';
+import 'live_chase_policy.dart';
 import 'multi_nasne_policy.dart';
 import 'playback_launcher.dart';
 import 'player_screen.dart';
+import 'recording_stop_action.dart';
 import 'title_list_filter.dart';
 import 'schedules_screen.dart' show twoPaneBreakpoint;
 import 'widgets.dart';
@@ -147,11 +149,143 @@ Future<bool?> showResumeChoiceDialog(
   );
 }
 
+enum _RecordingStopChoice { cancel, stopAndKeep, stopAndDelete }
+
+/// Stops an active recording from the Recorded Titles screen, optionally
+/// waiting for nasne to clear `recordingFlag` and deleting the title.
+Future<void> stopRecordingTitleFlow({
+  required BuildContext context,
+  required ProviderContainer container,
+  required RegisteredNasne reg,
+  required RecordedTitle title,
+  required bool askKeepOrDelete,
+  VoidCallback? onDeleted,
+}) async {
+  final choice = await showDialog<_RecordingStopChoice>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: Text(askKeepOrDelete ? '録画を停止しますか？' : '録画中のタイトルです'),
+      content: Text(
+        askKeepOrDelete
+            ? '「${title.title}」の録画を停止します。\nこれまでの録画を残すか、停止して削除するかを選択してください。'
+            : '「${title.title}」は現在録画中です。\n録画を停止してから削除しますか？',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () =>
+              Navigator.of(dialogContext).pop(_RecordingStopChoice.cancel),
+          child: const Text('キャンセル'),
+        ),
+        if (askKeepOrDelete)
+          OutlinedButton(
+            autofocus: true,
+            onPressed: () => Navigator.of(dialogContext)
+                .pop(_RecordingStopChoice.stopAndKeep),
+            child: const Text('停止して残す'),
+          ),
+        FilledButton(
+          autofocus: !askKeepOrDelete,
+          onPressed: () => Navigator.of(dialogContext)
+              .pop(_RecordingStopChoice.stopAndDelete),
+          child: const Text('停止して削除'),
+        ),
+      ],
+    ),
+  );
+  if (choice == null ||
+      choice == _RecordingStopChoice.cancel ||
+      !context.mounted) {
+    return;
+  }
+
+  final services = container.read(deviceServicesProvider(reg));
+  try {
+    final schedules = await services.schedules
+        .listSchedules()
+        .timeout(const Duration(seconds: 6));
+    final active = findActiveScheduleForTitle(
+      schedules,
+      title,
+      now: DateTime.now(),
+    );
+    if (active == null) {
+      invalidateRecordingRelatedProviders(container, reg);
+      if (choice == _RecordingStopChoice.stopAndDelete && !title.protectFlag) {
+        final deleted = await waitAndDeleteStoppedTitle(
+          titles: services.titles,
+          titleId: title.id,
+          maxAttempts: 2,
+          retryDelay: const Duration(milliseconds: 600),
+        );
+        invalidateRecordingRelatedProviders(container, reg);
+        if (deleted && context.mounted) {
+          showSnack(context, '録画済みタイトルを削除しました');
+          onDeleted?.call();
+          return;
+        }
+      }
+      if (context.mounted) {
+        showSnack(context, '録画は既に終了しています（一覧を更新しました）');
+      }
+      return;
+    }
+
+    await stopRecordingScheduleAndRefresh(
+      container: container,
+      reg: reg,
+      scheduleId: active.id,
+      timeout: const Duration(seconds: 6),
+    );
+    if (!context.mounted) return;
+
+    if (choice == _RecordingStopChoice.stopAndKeep) {
+      await waitUntilTitleStopped(
+        titles: services.titles,
+        titleId: title.id,
+      );
+      invalidateRecordingRelatedProviders(container, reg);
+      if (context.mounted) {
+        showSnack(context, '録画を停止しました');
+      }
+      return;
+    }
+
+    if (title.protectFlag) {
+      await waitUntilTitleStopped(
+        titles: services.titles,
+        titleId: title.id,
+      );
+      invalidateRecordingRelatedProviders(container, reg);
+      if (context.mounted) {
+        showSnack(context, '録画を停止しました（保護されているため削除されません）');
+      }
+      return;
+    }
+
+    final deleted = await waitAndDeleteStoppedTitle(
+      titles: services.titles,
+      titleId: title.id,
+    );
+    invalidateRecordingRelatedProviders(container, reg);
+    if (!context.mounted) return;
+    if (deleted) {
+      showSnack(context, '録画を停止して削除しました');
+      onDeleted?.call();
+    } else {
+      showSnack(context, '録画を停止しました（削除は少し待ってから再度お試しください）');
+    }
+  } catch (e) {
+    if (context.mounted) {
+      showSnack(context, userMessageForError(e));
+    }
+  }
+}
+
 /// The title deletion flow (plan 86.3), shared by the detail
 /// view's delete button and the list's long-press. Protected
-/// titles (the unit's guard against accidental deletion) and
-/// titles still being recorded are refused with the reason and
-/// never reach the confirmation. Anything else asks first —
+/// titles (the unit's guard against accidental deletion) are
+/// refused with the reason; currently-recording titles offer
+/// stopping first. Anything else asks first —
 /// deletion cannot be undone — then deletes, refreshes the
 /// list and counts, and reports. [onDeleted] runs after a
 /// successful deletion (the detail page uses it to go back to
@@ -169,7 +303,14 @@ Future<void> deleteRecordedTitle({
     return;
   }
   if (title.recordingFlag) {
-    await _showDeleteRefusal(context, '録画中のタイトルは削除できません。');
+    await stopRecordingTitleFlow(
+      context: context,
+      container: ProviderScope.containerOf(context, listen: false),
+      reg: reg,
+      title: title,
+      askKeepOrDelete: false,
+      onDeleted: onDeleted,
+    );
     return;
   }
   final confirmed = await confirmDialog(
@@ -504,6 +645,7 @@ Widget _buildRecordedPlayerScreen({
   return PlayerScreen(
     title: title.title,
     session: session,
+    isInProgressRecording: title.recordingFlag,
     initialStart: initialStart,
     knownDuration: knownDuration,
     recordedChannelName: title.channelName,
@@ -544,7 +686,18 @@ Widget _buildRecordedPlayerScreen({
                       nextTitle.res.first);
             final PlaybackSession nextSession;
             try {
-              nextSession = await engine.startPlayback(nextTitle, nextRes);
+              final nextChecker = nextTitle.recordingFlag
+                  ? buildNasneRecordingActiveChecker(
+                      container.read(deviceServicesProvider(nextReg)).metadata,
+                      nextTitle.id,
+                    )
+                  : null;
+              nextSession = await engine.startPlayback(
+                nextTitle,
+                nextRes,
+                isChaseRecording: nextTitle.recordingFlag,
+                isRecordingStillActive: nextChecker,
+              );
             } on NasneError {
               return null;
             }
@@ -586,12 +739,28 @@ Widget _buildRecordedPlayerScreen({
             var actualUseMobile = nextUseMobile;
             String? notice;
             PlaybackSession nextSession;
+            final chaseChecker = title.recordingFlag
+                ? buildNasneRecordingActiveChecker(
+                    container.read(deviceServicesProvider(reg)).metadata,
+                    title.id,
+                  )
+                : null;
             try {
-              nextSession = await engine.startPlayback(title, nextRes);
+              nextSession = await engine.startPlayback(
+                title,
+                nextRes,
+                isChaseRecording: title.recordingFlag,
+                isRecordingStillActive: chaseChecker,
+              );
               notice = nextUseMobile ? 'モバイル画質に切り替えました' : '元画質に切り替えました';
             } on NasneError {
               actualUseMobile = useMobile;
-              nextSession = await engine.startPlayback(title, prevRes);
+              nextSession = await engine.startPlayback(
+                title,
+                prevRes,
+                isChaseRecording: title.recordingFlag,
+                isRecordingStillActive: chaseChecker,
+              );
               notice = '画質を切り替えられませんでした（元の画質で継続）';
             }
             if (!playerContext.mounted) {
@@ -1565,6 +1734,7 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
   /// same listed document as the first, and the two updates
   /// have no order between them worth having.
   bool _protectBusy = false;
+  bool _stopBusy = false;
 
   RegisteredNasne get reg => widget.reg;
   RecordedTitle get title => widget.title;
@@ -1575,6 +1745,23 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
     if (oldWidget.title.id != widget.title.id ||
         oldWidget.reg.host != widget.reg.host) {
       _useMobileChoice = null;
+    }
+  }
+
+  Future<void> _stopRecording() async {
+    if (_stopBusy) return;
+    setState(() => _stopBusy = true);
+    try {
+      await stopRecordingTitleFlow(
+        context: context,
+        container: ProviderScope.containerOf(context, listen: false),
+        reg: reg,
+        title: title,
+        askKeepOrDelete: true,
+        onDeleted: widget.onDeleted,
+      );
+    } finally {
+      if (mounted) setState(() => _stopBusy = false);
     }
   }
 
@@ -1686,14 +1873,29 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
               icon: const Icon(Icons.play_arrow),
               label: const Text('再生'),
             ),
-            OutlinedButton.icon(
-              onPressed: () => deleteRecordedTitle(
-                context: context,
-                ref: ref,
-                reg: reg,
-                title: title,
-                onDeleted: widget.onDeleted,
+            if (t.recordingFlag)
+              OutlinedButton.icon(
+                key: const ValueKey('title_detail_stop_recording_button'),
+                onPressed: (_starting || _stopBusy) ? null : _stopRecording,
+                icon: Icon(
+                  Icons.stop_circle_outlined,
+                  color: Theme.of(context).colorScheme.error,
+                ),
+                label: Text(
+                  _stopBusy ? '停止中...' : '録画を停止',
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
               ),
+            OutlinedButton.icon(
+              onPressed: (_starting || _stopBusy)
+                  ? null
+                  : () => deleteRecordedTitle(
+                      context: context,
+                      ref: ref,
+                      reg: reg,
+                      title: title,
+                      onDeleted: widget.onDeleted,
+                    ),
               icon: Icon(
                 Icons.delete_outline,
                 color: Theme.of(context).colorScheme.error,
@@ -1734,7 +1936,8 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
 
   Future<void> _play(BuildContext context, WidgetRef ref) async {
     if (_starting) return;
-    final engine = ref.read(deviceServicesProvider(reg)).playback;
+    final services = ref.read(deviceServicesProvider(reg));
+    final engine = services.playback;
     if (!engine.isSupported) {
       await showPlaybackUnsupportedDialog(context, subject: '録画の再生');
       return;
@@ -1772,7 +1975,14 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
       await startPlaybackAndShowPlayer(
         context: context,
         ref: ref,
-        start: () => engine.startPlayback(title, res),
+        start: () => engine.startPlayback(
+          title,
+          res,
+          isChaseRecording: title.recordingFlag,
+          isRecordingStillActive: title.recordingFlag
+              ? buildNasneRecordingActiveChecker(services.metadata, title.id)
+              : null,
+        ),
         buildPlayer: (session) => _buildRecordedPlayerScreen(
           container: container,
           reg: reg,

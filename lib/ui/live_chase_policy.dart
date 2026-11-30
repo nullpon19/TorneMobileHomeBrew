@@ -165,8 +165,9 @@ String extractCanonicalTitleIdFromDidlId(String didlId) {
   return didlId;
 }
 
-/// Finds a newly started recording item in [items] by excluding pre-existing
-/// [existingTitleIds] and ensuring a playable video resource is present.
+/// Finds a newly started (or currently recording) item in [items] by excluding
+/// pre-existing [existingTitleIds] and ensuring a playable video resource is
+/// present.
 DidlItem? findMatchingChaseRecordingItem(
   List<DidlItem> items, {
   required Set<String> existingTitleIds,
@@ -174,6 +175,8 @@ DidlItem? findMatchingChaseRecordingItem(
   DateTime? startedAfter,
 }) {
   final normalizedChannel = expectedChannelName?.trim();
+  DidlItem? channelMatch;
+  DidlItem? inProgressFallback;
   DidlItem? fallback;
   for (final item in items) {
     final canonicalId = item.titleId ?? extractCanonicalTitleIdFromDidlId(item.id);
@@ -182,19 +185,80 @@ DidlItem? findMatchingChaseRecordingItem(
     }
     final hasPlayable = item.res.any(isPlayableVideoRes);
     if (!hasPlayable) continue;
-    if (startedAfter != null && item.date != null) {
+    final isInProgress = item.res.any(
+      (r) => isPlayableVideoRes(r) && r.duration == null,
+    );
+    // When joining an existing schedule without baseline IDs, skip ancient
+    // finished items whose dc:date is over 6 hours before startedAfter. For
+    // newly created chase recordings (!existingTitleIds.contains(canonicalId)),
+    // dc:date reflects the programme's scheduled start time rather than
+    // recording start time, so never exclude new IDs by dc:date.
+    if (existingTitleIds.isEmpty &&
+        !isInProgress &&
+        startedAfter != null &&
+        item.date != null) {
       final parsed = parseJstDateTime(item.date);
       if (parsed != null &&
-          parsed.isBefore(startedAfter.subtract(const Duration(minutes: 5)))) {
+          parsed.isBefore(startedAfter.subtract(const Duration(hours: 6)))) {
         continue;
       }
     }
-    if (normalizedChannel != null &&
+    final channelMatches =
+        normalizedChannel != null &&
         normalizedChannel.isNotEmpty &&
-        item.channelName?.trim() == normalizedChannel) {
+        item.channelName?.trim() == normalizedChannel;
+    if (isInProgress && channelMatches) {
       return item;
+    }
+    if (channelMatches) {
+      channelMatch ??= item;
+    }
+    if (isInProgress) {
+      inProgressFallback ??= item;
     }
     fallback ??= item;
   }
-  return fallback;
+  return channelMatch ?? inProgressFallback ?? fallback;
+}
+
+/// Returns whether the single-item `BrowseMetadata` result still exposes a
+/// playable video resource whose `duration` is unset (meaning nasne is still
+/// recording the title).
+bool isDidlItemStillRecording(DidlDocument doc) {
+  if (doc.items.isEmpty) return false;
+  return doc.items.first.res.any((r) => isPlayableVideoRes(r) && r.duration == null);
+}
+
+/// Builds a lightweight active-recording check callback for [DtcpProxy] using
+/// single-item `BrowseMetadata` (`0/video/all/pvr?id=<titleId>`).
+Future<bool> Function() buildNasneRecordingActiveChecker(
+  MetadataService metadata,
+  String titleId,
+) {
+  return () async {
+    if (metadata is! CompositeMetadataService || titleId.isEmpty) {
+      return false;
+    }
+    final doc = await metadata
+        .browseMetadata('0/video/all/pvr?id=$titleId')
+        .timeout(const Duration(seconds: 4));
+    return isDidlItemStillRecording(doc);
+  };
+}
+
+/// User-selected disposition for a temporary chase-playback recording when
+/// exiting or switching away.
+enum ChaseFinalizeAction { continueRecording, stopAndKeep, stopAndDelete }
+
+/// Returns whether offering "このまま録画を続ける" is valid on chase exit/switch
+/// (only when tuner rules permit keeping the recording and [scheduleEnd] has not
+/// passed).
+bool canOfferContinueChaseRecording({
+  required bool allowContinueRecording,
+  required DateTime? scheduleEnd,
+  required DateTime now,
+}) {
+  if (!allowContinueRecording) return false;
+  if (scheduleEnd == null) return true;
+  return now.isBefore(scheduleEnd);
 }

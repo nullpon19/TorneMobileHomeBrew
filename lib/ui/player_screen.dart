@@ -193,6 +193,7 @@ import '../core/core.dart';
 import '../core/dtcp/arib_ts_caption_tap.dart';
 import 'epg_genre.dart';
 import 'epg_title_badges.dart';
+import 'error_messages.dart';
 import 'format.dart';
 import 'jikkyo_momentum_graph.dart';
 import 'jikkyo_overlay.dart';
@@ -1439,6 +1440,18 @@ int resolveLiveJikkyoDelaySeconds({
       ? math.min(measured, configured + 5.0).round()
       : configuredLiveBufferSeconds;
   return baseLiveDelaySeconds + effectiveBufferDelay;
+}
+
+/// Computes the wall-clock broadcast timestamp for Niconico Jikkyo during
+/// chase playback (`recordingStartedAt + playbackPosition`), clamped to [now].
+DateTime resolveChaseJikkyoPlaybackClock({
+  required DateTime now,
+  required DateTime? recordingStartedAt,
+  required Duration playbackPosition,
+}) {
+  if (recordingStartedAt == null) return now;
+  final computed = recordingStartedAt.add(playbackPosition);
+  return computed.isAfter(now) ? now : computed;
 }
 
 /// Returns `true` when cached live EPG data in the player has exceeded [maxAge]
@@ -2991,8 +3004,11 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.onPlayNextEpisode,
     this.onLivePlaybackFinished,
     this.isChasePlayback = false,
+    this.isInProgressRecording = false,
+    this.chaseRecordingStartedAt,
     this.onToggleChaseMode,
     this.onFinalizeChaseRecording,
+    this.onRolloverChaseProgramme,
     this.initialCornerNotice,
     this.nowProvider,
   });
@@ -3134,8 +3150,15 @@ class PlayerScreen extends ConsumerStatefulWidget {
   final void Function(LiveChannel? lastChannel)? onLivePlaybackFinished;
 
   /// Whether this player is running a background-recorded chase-playback
-  /// session (`追いかけ再生モード`).
+  /// session (`録画タイムシフト`).
   final bool isChasePlayback;
+
+  /// Whether this recorded-title session is still actively recording on nasne.
+  final bool isInProgressRecording;
+
+  /// Actual start wall-clock timestamp of the chase recording on nasne, used to
+  /// map playback offset to real-time Niconico Jikkyo timestamps.
+  final DateTime? chaseRecordingStartedAt;
 
   /// Switches between normal Live and background-recorded chase playback while
   /// preserving the active channel and quality selection.
@@ -3149,6 +3172,14 @@ class PlayerScreen extends ConsumerStatefulWidget {
   /// Finalizes any temporary background recording created for chase playback
   /// when exiting the player cleanly.
   final Future<void> Function(BuildContext context)? onFinalizeChaseRecording;
+
+  /// Automatically advances chase playback to the next broadcast programme on
+  /// the same channel once the current programme's recording completes.
+  final Future<Widget?> Function(
+    BuildContext context,
+    Future<void> Function() stopCurrentSession,
+  )?
+  onRolloverChaseProgramme;
 
   /// Switches to another live channel, calling [stopCurrentSession] only after
   /// any conflict prompt is accepted so cancelled switches keep playing cleanly.
@@ -3808,7 +3839,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _isPreBuffering ||
       _osdBufferToppingUp ||
       _preBufferingEnforcedPause ||
-      (widget.live &&
+      ((widget.live ||
+              (!widget.isChasePlayback &&
+                  !widget.isInProgressRecording &&
+                  (_bufferPlan?.rebufferWaitSeconds ?? 0) > 5)) &&
           (_bufferPlan?.cachePauseWaitSeconds ?? 0) > 0 &&
           (!_initialPlaybackStarted || _buffering));
 
@@ -4630,7 +4664,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         widget.initialCornerNotice!.isNotEmpty) {
       _showCustomCornerNotice(widget.initialCornerNotice!);
     }
-    if (widget.live && _activeLiveChannel != null) {
+    if ((widget.live || widget.isChasePlayback) && _activeLiveChannel != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _updateSameChannelRecordingStatus();
       });
@@ -4644,7 +4678,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool get _isEffectivelyCompleted =>
       _completed ||
       isNearRecordedEnd(
-        live: widget.live,
+        live: widget.live ||
+            widget.isChasePlayback ||
+            widget.isInProgressRecording,
         position: _effectiveRecordedPosition,
         duration: _effectiveDuration,
       );
@@ -4667,6 +4703,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       });
     }
     if (_autoPoppedOnComplete) return;
+    if (widget.isChasePlayback &&
+        widget.onRolloverChaseProgramme != null &&
+        !_switchingChannel &&
+        !_exitingPlayback &&
+        !_exitConfirmOpen) {
+      unawaited(_executeChaseProgrammeRollover());
+      return;
+    }
     _autoPoppedOnComplete = true;
     final canAutoNext =
         ref.read(autoPlayNextEpisodeProvider) &&
@@ -4681,6 +4725,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _exitingPlayback) return;
       final nav = Navigator.of(context);
+      if (widget.isChasePlayback && widget.onFinalizeChaseRecording != null) {
+        if (_exitConfirmOpen) {
+          if (nav.canPop()) nav.pop(true);
+          return;
+        }
+        unawaited(_exitPlaybackCleanly());
+        return;
+      }
       if (_exitConfirmOpen) {
         if (nav.canPop()) nav.pop(true);
         return;
@@ -4689,6 +4741,59 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         nav.pop();
       }
     });
+  }
+
+  Future<void> _executeChaseProgrammeRollover() async {
+    final rollover = widget.onRolloverChaseProgramme;
+    if (rollover == null ||
+        _switchingChannel ||
+        _exitingPlayback ||
+        _exitConfirmOpen ||
+        !mounted) {
+      return;
+    }
+    setState(() {
+      _switchingChannel = true;
+      _switchingChannelLabel = '次の番組（録画タイムシフト）';
+      _error = null;
+      _completed = false;
+    });
+    _suppressResumeReportOnDispose = true;
+
+    var sessionStopped = false;
+    Future<void> stopCurrentSession() async {
+      if (sessionStopped) return;
+      sessionStopped = true;
+      await _stopPlaybackForReplacement();
+    }
+
+    try {
+      final nextPlayer = await rollover(context, stopCurrentSession);
+      if (!mounted) {
+        _stopOrphanedReplacementPlayer(nextPlayer);
+        return;
+      }
+      if (nextPlayer != null) {
+        try {
+          await _pushReplacementPlayer(nextPlayer);
+        } catch (_) {
+          _stopOrphanedReplacementPlayer(nextPlayer);
+          rethrow;
+        }
+        return;
+      }
+      if (mounted) {
+        await _exitPlaybackCleanly();
+      }
+    } catch (e) {
+      _diag(DiagCategory.playback, 'player: chase rollover failed: $e');
+      if (!mounted) return;
+      setState(() => _switchingChannel = false);
+      _setStartError(
+        '次の番組の録画タイムシフト開始に失敗しました: ${userMessageForError(e)}',
+        allowAfterConflict: true,
+      );
+    }
   }
 
   ({bool visible, int remainingSeconds}) _currentNextEpisodeCountdown() =>
@@ -5067,7 +5172,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   void _updateSameChannelRecordingStatus() {
     final channel = _activeLiveChannel;
-    if (!mounted || !widget.live || channel == null) return;
+    if (!mounted || (!widget.live && !widget.isChasePlayback) || channel == null) {
+      return;
+    }
     final effectiveSchedules = schedulesExcludingIds(
       _recordingSchedules,
       _stoppedScheduleIds,
@@ -5078,10 +5185,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       now: _now(),
     );
     final recordingNow = active != null;
-    final notice = resolveLiveRecordingCornerNotice(
-      previousRecording: _lastSameChannelRecording,
-      currentRecording: recordingNow,
-    );
+    final notice = widget.isChasePlayback
+        ? null
+        : resolveLiveRecordingCornerNotice(
+            previousRecording: _lastSameChannelRecording,
+            currentRecording: recordingNow,
+          );
     _lastSameChannelRecording = recordingNow;
     _activeSameChannelSchedule = active;
     if (_sameChannelRecording != recordingNow || notice != null) {
@@ -5704,6 +5813,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         await (widget.session as TimeSeekableSession).seekToTime(resumeStart);
         resumeStart = null;
       }
+      if (!widget.live &&
+          (resumeStart != null ||
+              widget.isChasePlayback ||
+              widget.isInProgressRecording ||
+              widget.session is TimeSeekableSession)) {
+        resumeUri = resumeUri.replace(
+          queryParameters: {
+            ...resumeUri.queryParameters,
+            'resume_seq': '${++_liveEdgeSeq}',
+          },
+        );
+      }
       await _player.open(
         Media(
           resumeUri.toString(),
@@ -5971,7 +6092,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   JikkyoChannelMatch _resolveCurrentJikkyoMatch(JikkyoSettings settings) {
-    if (widget.live) {
+    if (widget.live || widget.isChasePlayback) {
       final ch = _activeLiveChannel;
       final chNum = ch != null ? _liveChannelNumbers[liveServiceKey(ch)] : null;
       return resolveJikkyoChannel(
@@ -6009,13 +6130,23 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       },
     );
     _jikkyoController = controller;
-    if (widget.live) {
+    if (widget.live || widget.isChasePlayback) {
       final ch = _activeLiveChannel;
+      final now = _now();
+      final clock = widget.isChasePlayback
+          ? resolveChaseJikkyoPlaybackClock(
+              now: now,
+              recordingStartedAt:
+                  widget.chaseRecordingStartedAt ??
+                  widget.recordedScheduledStart,
+              playbackPosition: _effectiveRecordedPosition,
+            )
+          : _effectiveLivePlaybackClock(now);
       final liveTitle = ch != null
           ? resolveLiveOsdProgramInfo(
               channel: ch,
               guideEvents: _guideEventsForChannel(ch),
-              now: _effectiveLivePlaybackClock(_now()),
+              now: clock,
             ).currentTitle
           : widget.title;
       controller.startLive(jkId: match.jkId!, initialNasneTitle: liveTitle);
@@ -6062,9 +6193,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (controller == null) return;
     final settings = ref.read(jikkyoSettingsProvider);
 
-    if (widget.live) {
+    if (widget.live || widget.isChasePlayback) {
       final now = _now();
-      final playbackClock = _effectiveLivePlaybackClock(now);
+      final playbackClock = widget.isChasePlayback
+          ? resolveChaseJikkyoPlaybackClock(
+              now: now,
+              recordingStartedAt:
+                  widget.chaseRecordingStartedAt ??
+                  widget.recordedScheduledStart,
+              playbackPosition: _effectiveRecordedPosition,
+            )
+          : _effectiveLivePlaybackClock(now);
       final ch = _activeLiveChannel;
       if (ch != null) {
         final currentTitle = resolveLiveOsdProgramInfo(
@@ -6075,14 +6214,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         controller.updateLiveProgramTitle(currentTitle);
       }
       if (!_playingNow || _buffering || _interrupted) return;
+      final delaySeconds = widget.isChasePlayback
+          ? settings.liveDelaySeconds
+          : resolveLiveJikkyoDelaySeconds(
+              baseLiveDelaySeconds: settings.liveDelaySeconds,
+              liveDelayedByPause: _liveDelayedByPause,
+              configuredLiveBufferSeconds: _bufferPlan?.configuredSeconds ?? 0,
+              bufferedAheadSeconds: _bufferedAheadSeconds,
+            );
       final incoming = controller.pollLiveComments(
         effectivePlaybackClock: playbackClock,
-        delaySeconds: resolveLiveJikkyoDelaySeconds(
-          baseLiveDelaySeconds: settings.liveDelaySeconds,
-          liveDelayedByPause: _liveDelayedByPause,
-          configuredLiveBufferSeconds: _bufferPlan?.configuredSeconds ?? 0,
-          bufferedAheadSeconds: _bufferedAheadSeconds,
-        ),
+        delaySeconds: delaySeconds,
         manualOffsetSeconds: _jikkyoManualOffsetSeconds,
       );
       if (incoming.isNotEmpty) {
@@ -6129,7 +6271,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       statusText = '実況: 対応チャンネル未割当（「実況調整」から選択可）';
     } else {
       final chLabel = match.channelDef?.displayLabel ?? match.jkId!;
-      if (widget.live) {
+      if (widget.live || widget.isChasePlayback) {
         final jkTitle = controller?.jikkyoProgramTitle;
         if (jkTitle != null && jkTitle.isNotEmpty) {
           statusText = '実況: $chLabel「$jkTitle」$offsetSuffix';
@@ -6150,7 +6292,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
     }
     final showMismatch =
-        widget.live && (controller?.isProgramLikelyDifferent ?? false);
+        (widget.live || widget.isChasePlayback) &&
+        (controller?.isProgramLikelyDifferent ?? false);
     return Row(
       children: [
         const Icon(Icons.chat_bubble_outline, color: Colors.white70, size: 14),
@@ -7059,6 +7202,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (!mounted || _conflictHandled || _switchingChannel || _exitingPlayback) {
         return;
       }
+      final recordedPreBufferWaitSeconds = ref.read(
+        recordedPreBufferWaitSecondsProvider,
+      );
       final plan = computeMpvBufferPlan(
         live: widget.live,
         bufferSeconds: bufferSeconds,
@@ -7066,12 +7212,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         availableDiskBytes: availableDiskBytes,
         cacheDirPath: cacheDir?.path,
         liveUseMobile: widget.liveUseMobile,
+        isChaseOrInProgress:
+            widget.isChasePlayback || widget.isInProgressRecording,
+        recordedPreBufferWaitSeconds: recordedPreBufferWaitSeconds,
       );
       if (!mounted) return;
       _logPlaybackTrace(
         'open live=${widget.live} chase=${widget.isChasePlayback} '
-        'mobile=${widget.liveUseMobile} '
-        'bufSec=$bufferSeconds disk=${plan.useDiskCache} '
+        'inProg=${widget.isInProgressRecording} mobile=${widget.liveUseMobile} '
+        'bufSec=$bufferSeconds waitSec=${plan.cachePauseWaitSeconds} '
+        'initPause=${plan.cachePauseInitial} disk=${plan.useDiskCache} '
         'hwdec=${_hwdecMode.name} sdk=$_androidSdkInt legacySync=$_useLegacySyncMpvInit',
       );
       _ringLog('open', {
@@ -9089,7 +9239,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _chaseToggleInFlight = true;
     _closeOsd();
     _switchingChannelLabel =
-        enableChase ? '追いかけ再生に切り替え' : '通常Liveに切り替え';
+        enableChase ? '録画タイムシフト' : '通常Live';
     _ringLog('chase_toggle', {'enable': enableChase});
 
     var sessionStopped = false;
@@ -9120,14 +9270,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         rethrow;
       }
     } catch (e) {
+      debugPrint('[tmhb:play] chase toggle failed: $e');
       _diag(DiagCategory.playback, 'player: chase toggle failed: $e');
+      _ringLog('chase_toggle_error', {'enable': enableChase, 'error': '$e'});
       if (!mounted) return;
+      final detail = userMessageForError(e);
       if (sessionStopped) {
         setState(() => _switchingChannel = false);
         _setStartError(
           enableChase
-              ? '追いかけ再生モードの開始に失敗しました。'
-              : '通常 Live 視聴への切り替えに失敗しました。',
+              ? '録画タイムシフトの開始に失敗しました。\n$detail'
+              : '通常 Live 視聴への切り替えに失敗しました。\n$detail',
           allowAfterConflict: true,
         );
       } else {
@@ -9135,7 +9288,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _switchingChannelLabel = null;
         _showCustomCornerNotice(
           enableChase
-              ? '追いかけ再生モードを開始できませんでした'
+              ? '録画タイムシフトを開始できませんでした'
               : '通常 Live 視聴に切り替えできませんでした',
         );
       }
@@ -10272,7 +10425,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                     const CircularProgressIndicator(color: Colors.white),
                     const SizedBox(height: 16),
                     Text(
-                      '${_switchingChannelLabel ?? '録画中のチャンネル'} に切り替えています…',
+                      '${_switchingChannelLabel ?? '録画中のチャンネル'}に切り替えています…',
                       style: const TextStyle(color: Colors.white, fontSize: 16),
                     ),
                   ],
@@ -11252,7 +11405,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               ),
               const SizedBox(height: 6),
               const Text(
-                '裏録画による「追いかけ再生モード」に切り替えると、途切れた区間を欠けずに補充できます。',
+                '裏録画による「録画タイムシフト」に切り替えると、途切れた区間を欠けずに補充できます。',
                 style: TextStyle(color: Colors.white, fontSize: 13),
               ),
               const SizedBox(height: 4),
@@ -11456,7 +11609,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         : _effectiveLoadingCurrentSeconds;
     final spec = liveLoadingOverlaySpec(
       isLive: widget.live,
-      isPreBuffering: _isPreBuffering || _osdBufferToppingUp,
+      isPreBuffering:
+          _isPreBuffering ||
+          _osdBufferToppingUp ||
+          (!widget.live && _buffering && targetSeconds > 5),
       targetSeconds: targetSeconds,
       currentSeconds: currentSeconds,
       bufferingPercentage: _bufferingPercentage,
@@ -12136,7 +12292,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _buildThroughputBadge(),
       if (widget.isChasePlayback)
         buildPlayerOsdStatusBadge(
-          label: '追いかけ再生',
+          label: '録画タイムシフト',
           color: const Color(0xFF00796B),
           icon: Icons.timelapse,
         ),
@@ -12412,7 +12568,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           icon: widget.isChasePlayback
               ? Icons.timelapse
               : Icons.history_toggle_off,
-          label: widget.isChasePlayback ? '追いかけ再生 ON' : '追いかけ再生 OFF',
+          label: widget.isChasePlayback ? '録画タイムシフト ON' : '録画タイムシフト OFF',
           compact: compact,
           onPressed: (_switchingChannel || _chaseToggleInFlight)
               ? null
@@ -12429,7 +12585,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               ? null
               : () => unawaited(_openLiveChannelQuickDialog()),
         ),
-      if (widget.live &&
+      if ((widget.live || widget.isChasePlayback) &&
           _sameChannelRecording &&
           _activeSameChannelSchedule != null &&
           widget.onStopCurrentProgramRecording != null)
@@ -12598,7 +12754,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   if (widget.isChasePlayback) ...[
                     const SizedBox(width: 6),
                     buildPlayerOsdStatusBadge(
-                      label: '追いかけ再生',
+                      label: '録画タイムシフト',
                       color: const Color(0xFF00796B),
                       icon: Icons.timelapse,
                     ),
@@ -13111,7 +13267,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                       onPressed: () =>
                           unawaited(_executeChaseModeToggle(true)),
                       icon: const Icon(Icons.timelapse, size: 18),
-                      label: const Text('追いかけ再生で開く'),
+                      label: const Text('録画タイムシフトで開く'),
                     ),
                   OutlinedButton.icon(
                     focusNode: _closeBannerFocusNode,

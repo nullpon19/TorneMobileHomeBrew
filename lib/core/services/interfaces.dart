@@ -253,12 +253,15 @@ abstract interface class PlaybackEngine {
   bool get isSupported;
 
   /// Starts playback of [title] via [res] and returns the live
-  /// session. When [isChaseRecording] is `true`, starts in streaming chase mode
-  /// using DLNA time-seek reconnects for an in-progress recording.
+  /// session. When [isChaseRecording] is `true` (or `title.recordingFlag`),
+  /// starts in streaming chase mode using DLNA time-seek reconnects for an
+  /// in-progress recording, optionally consulting [isRecordingStillActive]
+  /// before concluding EOF.
   Future<PlaybackSession> startPlayback(
     RecordedTitle title,
     TitleRes res, {
     bool isChaseRecording = false,
+    Future<bool> Function()? isRecordingStillActive,
   });
 
   /// Starts live viewing of [channel] via [res] (plan 39): the

@@ -27,6 +27,30 @@ import 'player_cache_policy.dart';
 import 'subtitle_settings_screen.dart';
 import 'widgets.dart';
 
+/// nasne Web API `bitrateInfo` value for standard / quality-priority mode
+/// (`BITRATE_STANDARD` in nasne HOME).
+const int nasneMobileBitrateQualityPriority = 0;
+
+/// nasne Web API `bitrateInfo` value for high-speed / lower-bitrate mode
+/// (`BITRATE_HIGHSPEED` in nasne HOME).
+const int nasneMobileBitrateSpeedPriority = 1;
+
+/// Returns the short UI label for a nasne mobile viewing mode value.
+String mobileBitrateShortLabel(int mode) => switch (mode) {
+  nasneMobileBitrateQualityPriority => '画質優先',
+  nasneMobileBitrateSpeedPriority => '速度優先',
+  _ => 'モード $mode',
+};
+
+/// Returns the descriptive subtitle for a nasne mobile viewing mode value.
+String mobileBitrateDescription(int mode) => switch (mode) {
+  nasneMobileBitrateQualityPriority =>
+    '現在: 画質優先（標準・設定変更後に新しく録画する番組から反映）',
+  nasneMobileBitrateSpeedPriority =>
+    '現在: 速度優先（低ビットレート・設定変更後に新しく録画する番組から反映）',
+  _ => '現在: モード $mode',
+};
+
 class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({super.key});
 
@@ -56,7 +80,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final debugSettings = ref.watch(debugSettingsProvider);
     final storeDir = ref.watch(storeDirectoryProvider);
     final recordedBufferSeconds = ref.watch(recordedBufferSecondsProvider);
+    final recordedPreBufferWaitSeconds = ref.watch(
+      recordedPreBufferWaitSecondsProvider,
+    );
     final liveBufferSeconds = ref.watch(liveBufferSecondsProvider);
+    final mobileBitrateAsync = selected != null
+        ? ref.watch(mobileBitrateProvider(selected))
+        : null;
     final chaseRetentionPolicy = ref.watch(
       chaseRecordingRetentionPolicyProvider,
     );
@@ -428,7 +458,60 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           ),
           ListTile(
-            title: const Text('追いかけ再生終了時の録画の扱い'),
+            title: const Text('録画の再生前バッファ待ち（低速回線向け）'),
+            subtitle: Text(
+              recordedBufferSeconds == 0
+                  ? '設定: ${formatRecordedPreBufferWaitLabel(recordedPreBufferWaitSeconds)}（※録画バッファ標準 0秒のため無効）'
+                  : '設定: ${formatRecordedPreBufferWaitLabel(recordedPreBufferWaitSeconds)}（1Mbps以下では 1分〜3分 推奨）',
+            ),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  formatRecordedPreBufferWaitLabel(
+                    recordedPreBufferWaitSeconds,
+                  ),
+                  style: Theme.of(context).textTheme.labelLarge,
+                ),
+                const SizedBox(width: 4),
+                const Icon(Icons.chevron_right),
+              ],
+            ),
+            onTap: () => _pickRecordedPreBufferWait(
+              recordedPreBufferWaitSeconds,
+              recordedBufferSeconds,
+            ),
+          ),
+          if (selected != null)
+            ListTile(
+              title: const Text('nasne モバイル視聴モード（本体設定）'),
+              subtitle: Text(
+                mobileBitrateAsync!.when(
+                  data: mobileBitrateDescription,
+                  loading: () => '読み込み中…',
+                  error: (_, _) => '取得できませんでした（タップで再試行／設定）',
+                ),
+              ),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    mobileBitrateAsync.when(
+                      data: mobileBitrateShortLabel,
+                      loading: () => '確認中',
+                      error: (_, _) => '未取得',
+                    ),
+                    style: Theme.of(context).textTheme.labelLarge,
+                  ),
+                  const SizedBox(width: 4),
+                  const Icon(Icons.chevron_right),
+                ],
+              ),
+              onTap: () =>
+                  _pickMobileBitrate(selected, mobileBitrateAsync.value),
+            ),
+          ListTile(
+            title: const Text('録画タイムシフト終了時の録画の扱い'),
             subtitle: Text(
               '設定: ${chaseRetentionPolicy.label}'
               '（${chaseRetentionPolicy.description}）',
@@ -924,18 +1007,117 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     }
   }
 
+  Future<void> _pickRecordedPreBufferWait(
+    int currentWait,
+    int currentRecordedBuffer,
+  ) async {
+    final chosen = await showDialog<int>(
+      context: context,
+      builder: (dialogContext) => SimpleDialog(
+        title: const Text('録画の再生前バッファ待ち'),
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+            child: Text(
+              '再生開始前にどれだけ先読みバッファを貯めてから流し始めるか選びます。'
+              '1Mbps以下のモバイル回線では「1分」〜「3分」にすると途中で止まりにくくなります。',
+              style: Theme.of(dialogContext).textTheme.bodySmall,
+            ),
+          ),
+          for (final sec in recordedPreBufferWaitOptionsSeconds)
+            _BufferOptionTile(
+              label: formatRecordedPreBufferWaitLabel(sec),
+              selected: sec == currentWait,
+              autofocus: sec == currentWait,
+              isRecommended: sec == 60 || sec == 180,
+              badge: sec == 60 ? '低速推奨' : null,
+              onTap: () => Navigator.of(dialogContext).pop(sec),
+            ),
+        ],
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    await ref.read(recordedPreBufferWaitSecondsProvider.notifier).set(chosen);
+    if (currentRecordedBuffer < chosen) {
+      final minBuffer = recordedBufferOptionsSeconds.firstWhere(
+        (b) => b >= chosen,
+        orElse: () => recordedBufferOptionsSeconds.last,
+      );
+      await ref.read(recordedBufferSecondsProvider.notifier).set(minBuffer);
+    }
+  }
+
+  Future<void> _pickMobileBitrate(
+    RegisteredNasne reg,
+    int? currentMode,
+  ) async {
+    final chosen = await showDialog<int>(
+      context: context,
+      builder: (dialogContext) => SimpleDialog(
+        title: Text('${reg.friendlyName} のモバイル視聴モード'),
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+            child: Text(
+              'nasne 本体のモバイル視聴モードを切り替えます。'
+              '設定変更後に新しく録画する番組のモバイル用データから反映されます'
+              '（既存の録画済み番組や LIVE 配信の最低ビットレートには影響しません）。',
+              style: Theme.of(dialogContext).textTheme.bodySmall,
+            ),
+          ),
+          _BufferOptionTile(
+            label: '速度優先（低ビットレート）',
+            subtitleText: '低速・不安定なモバイル回線向け（通信量も抑えます）',
+            selected: currentMode == nasneMobileBitrateSpeedPriority,
+            autofocus: currentMode != nasneMobileBitrateQualityPriority,
+            isRecommended: true,
+            badge: '低速推奨',
+            onTap: () => Navigator.of(
+              dialogContext,
+            ).pop(nasneMobileBitrateSpeedPriority),
+          ),
+          _BufferOptionTile(
+            label: '画質優先（標準）',
+            subtitleText: '宅内 Wi-Fi や高速回線向け（nasne 初期設定）',
+            selected: currentMode == nasneMobileBitrateQualityPriority,
+            autofocus: currentMode == nasneMobileBitrateQualityPriority,
+            onTap: () => Navigator.of(
+              dialogContext,
+            ).pop(nasneMobileBitrateQualityPriority),
+          ),
+        ],
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    try {
+      await ref
+          .read(deviceServicesProvider(reg))
+          .settings
+          .setMobileBitrate(chosen);
+      ref.invalidate(mobileBitrateProvider(reg));
+      if (!mounted) return;
+      showSnack(
+        context,
+        'nasne のモバイル視聴モードを「${mobileBitrateShortLabel(chosen)}」に変更しました',
+      );
+    } catch (e) {
+      if (!mounted) return;
+      showSnack(context, userMessageForError(e));
+    }
+  }
+
   Future<void> _pickChaseRetentionPolicy(
     ChaseRecordingRetentionPolicy current,
   ) async {
     final chosen = await showDialog<ChaseRecordingRetentionPolicy>(
       context: context,
       builder: (dialogContext) => SimpleDialog(
-        title: const Text('追いかけ再生終了時の録画の扱い'),
+        title: const Text('録画タイムシフト終了時の録画の扱い'),
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
             child: Text(
-              '視聴中に「追いかけ再生モード」へ切り替えて自動録画した番組を、終了やチャンネル切替時にどう扱うか選びます。',
+              '視聴中に「録画タイムシフト」へ切り替えて自動録画した番組を、終了やチャンネル切替時にどう扱うか選びます。',
               style: Theme.of(dialogContext).textTheme.bodySmall,
             ),
           ),

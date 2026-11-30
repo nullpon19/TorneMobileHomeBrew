@@ -14,6 +14,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:tmhb/app/providers.dart';
 import 'package:tmhb/core/core.dart';
 import 'package:tmhb/main.dart';
+import 'package:tmhb/ui/settings_screen.dart';
 import 'package:tmhb/ui/titles_screen.dart';
 import 'package:tmhb/ui/widgets.dart';
 
@@ -419,6 +420,7 @@ class RecordingPlaybackEngine implements PlaybackEngine {
     RecordedTitle title,
     TitleRes res, {
     bool isChaseRecording = false,
+    Future<bool> Function()? isRecordingStillActive,
   }) async {
     startCalls++;
     lastTitle = title;
@@ -1667,5 +1669,20 @@ void main() {
     expect(engine.lastLiveRes?.quality, 'dr');
     await tester.tap(find.text('閉じる'));
     await tester.pumpAndSettle();
+  });
+
+  test('nasne mobile viewing mode maps 0 to quality and 1 to speed', () {
+    expect(nasneMobileBitrateQualityPriority, 0);
+    expect(nasneMobileBitrateSpeedPriority, 1);
+
+    expect(mobileBitrateShortLabel(0), '画質優先');
+    expect(mobileBitrateShortLabel(1), '速度優先');
+
+    final qualityDesc = mobileBitrateDescription(0);
+    final speedDesc = mobileBitrateDescription(1);
+    expect(qualityDesc, contains('画質優先'));
+    expect(speedDesc, contains('速度優先'));
+    expect(qualityDesc, contains('設定変更後に新しく録画する番組から反映'));
+    expect(speedDesc, contains('設定変更後に新しく録画する番組から反映'));
   });
 }

@@ -33,6 +33,7 @@ import 'live_channel_switch_policy.dart';
 import 'live_recording_policy.dart';
 import 'live_screen.dart';
 import 'multi_nasne_policy.dart';
+import 'recording_stop_action.dart';
 import 'schedule_form.dart';
 import 'schedules_screen.dart';
 import 'epg_subchannel_visibility.dart';
@@ -2385,17 +2386,17 @@ void showEpgEventDetail(
                 if (!scopeContext.mounted) return;
                 final container = ProviderScope.containerOf(scopeContext);
                 try {
-                  await container
-                      .read(deviceServicesProvider(ownerReg))
-                      .schedules
-                      .deleteSchedule(existingSchedule.id);
+                  await stopRecordingScheduleAndRefresh(
+                    container: container,
+                    reg: ownerReg,
+                    scheduleId: existingSchedule.id,
+                  );
                 } catch (e) {
                   if (context.mounted) {
                     showSnack(context, userMessageForError(e));
                   }
                   return;
                 }
-                container.invalidate(schedulesProvider(ownerReg));
                 if (dialogContext.mounted) Navigator.of(dialogContext).pop();
                 if (context.mounted) showSnack(context, '録画を停止しました');
               } finally {

@@ -448,6 +448,13 @@ final titleCountsProvider = FutureProvider.family<TitleCounts, RegisteredNasne>(
   },
 );
 
+/// Current nasne mobile transcode bitrate profile (`0` = quality priority /
+/// BITRATE_STANDARD, `1` = speed priority / BITRATE_HIGHSPEED).
+final mobileBitrateProvider = FutureProvider.family<int, RegisteredNasne>(
+  (ref, reg) =>
+      ref.read(deviceServicesProvider(reg)).settings.getMobileBitrate(),
+);
+
 /// Invalidates every per-device data provider for [reg]; used by the
 /// refresh actions. The device stays the source of truth.
 void invalidateDeviceData(
@@ -474,6 +481,7 @@ void invalidateDeviceData(
   ref.invalidate(titlesProvider(reg));
   ref.invalidate(titleCountsProvider(reg));
   ref.invalidate(liveChannelsProvider(reg));
+  ref.invalidate(mobileBitrateProvider(reg));
 }
 
 /// Closes pooled pre-VPN/stale HTTP connections and refreshes all registered

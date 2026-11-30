@@ -55,6 +55,14 @@ class LiveTsContinuityAligner {
   int _ttsOffset30 = 0;
   int? _lastEmittedTts30;
 
+  int? _lastRawSourcePts90k;
+  bool _dropUntilPastRawPts = false;
+  int _dropRawPtsTarget90k = 0;
+  int _dropInitialDuration90k = 0;
+  int? _segmentFirstRawPts90k;
+  bool _decidedSegmentTimelineMode = false;
+  bool _preserveRawTimelineOnSegment = false;
+
   final List<Uint8List> _pendingRebasePackets = <Uint8List>[];
 
   /// Detected packet stride (`188` or `192`), or `null` if undetected yet.
@@ -88,21 +96,51 @@ class LiveTsContinuityAligner {
     _ttsOffset30 = 0;
     _lastEmittedTts30 = null;
     _pendingRebasePackets.clear();
+    _lastRawSourcePts90k = null;
+    _dropUntilPastRawPts = false;
+    _dropRawPtsTarget90k = 0;
+    _dropInitialDuration90k = 0;
+    _segmentFirstRawPts90k = null;
+    _decidedSegmentTimelineMode = false;
+    _preserveRawTimelineOnSegment = false;
   }
 
   /// Marks the start of a fresh upstream HTTP response after a live drop.
   ///
   /// Drops any truncated trailing bytes buffered before the socket died and
   /// arms timestamp rebasing so the next segment continues monotonically past
-  /// the last emitted timestamp.
-  void beginNewSegment() {
+  /// the last emitted timestamp. When [preserveContinuousRawTimeline] is
+  /// `true` (e.g. TimeSeekRange chase reconnects), if the new segment keeps
+  /// the same continuous raw source PTS timeline, overlapping packets up to
+  /// [_lastRawSourcePts90k] are dropped and no timestamp rebasing is applied;
+  /// if the encoder reset PTS or [skipInitialSeconds] > 0 is requested, the
+  /// first [skipInitialSeconds] of media are dropped before rebasing.
+  void beginNewSegment({
+    double skipInitialSeconds = 0.0,
+    bool preserveContinuousRawTimeline = false,
+  }) {
     _carry = Uint8List(0);
     _pendingRebasePackets.clear();
     _rebaseSawPcr = false;
     _rebaseSawAnyTs = false;
     _packetsSinceReconnect = 0;
+    _dropUntilPastRawPts = false;
+    _dropRawPtsTarget90k = 0;
+    _segmentFirstRawPts90k = null;
+    final skipTicks = skipInitialSeconds > 0.05
+        ? (skipInitialSeconds * 90000.0).round()
+        : 0;
     if (_passthrough) return;
     _resyncNeeded = true;
+    if (preserveContinuousRawTimeline && _lastRawSourcePts90k != null) {
+      _preserveRawTimelineOnSegment = true;
+      _decidedSegmentTimelineMode = false;
+      _dropInitialDuration90k = skipTicks;
+    } else {
+      _preserveRawTimelineOnSegment = false;
+      _decidedSegmentTimelineMode = true;
+      _dropInitialDuration90k = skipTicks;
+    }
     if (_maxEmittedPts90k != null) {
       _needsRebase = true;
       _markDiscontinuityAfterReconnect = true;
@@ -205,15 +243,67 @@ class LiveTsContinuityAligner {
       final pktStart = offset;
       offset += pktSize;
 
-      if (_needsRebase) {
-        _pendingRebasePackets.add(
-          Uint8List.fromList(Uint8List.sublistView(combined, pktStart, offset)),
-        );
+      final needsOverlapCheck =
+          (!_decidedSegmentTimelineMode && _preserveRawTimelineOnSegment) ||
+          _dropUntilPastRawPts ||
+          _dropInitialDuration90k > 0;
+      if (needsOverlapCheck) {
         final ts = _extractPacketTimestamps90k(
           combined,
           pktStart,
           tsOffsetInPacket,
         );
+        final rawTs = ts.pcr ?? ts.pts ?? ts.dts;
+        if (rawTs == null) {
+          continue;
+        }
+        if (!_decidedSegmentTimelineMode && _preserveRawTimelineOnSegment) {
+          _decidedSegmentTimelineMode = true;
+          final signedDiff =
+              ((rawTs - _lastRawSourcePts90k! + 0x100000000) & _ptsMask33) -
+              0x100000000;
+          final resetNearZero =
+              _lastRawSourcePts90k! > 270000 && rawTs <= 180000;
+          if (!resetNearZero &&
+              signedDiff >= -1350000 &&
+              signedDiff <= 450000) {
+            // Same continuous source timeline: strip overlap without rebasing.
+            _needsRebase = false;
+            _markDiscontinuityAfterReconnect = false;
+            _ptsOffset90k = 0;
+            _ttsOffset30 = 0;
+            _dropUntilPastRawPts = true;
+            _dropRawPtsTarget90k = _lastRawSourcePts90k!;
+            _dropInitialDuration90k = 0;
+          } else {
+            _segmentFirstRawPts90k = rawTs;
+          }
+        }
+        if (_dropUntilPastRawPts) {
+          final signedDiff =
+              ((rawTs - _dropRawPtsTarget90k + 0x100000000) & _ptsMask33) -
+              0x100000000;
+          if (signedDiff <= 0) {
+            continue;
+          }
+          _dropUntilPastRawPts = false;
+        } else if (_dropInitialDuration90k > 0) {
+          _segmentFirstRawPts90k ??= rawTs;
+          final elapsed = (rawTs - _segmentFirstRawPts90k!) & _ptsMask33;
+          if (elapsed < _dropInitialDuration90k && elapsed < 18000000) {
+            continue;
+          }
+          _dropInitialDuration90k = 0;
+        }
+      }
+
+      if (_needsRebase) {
+        final pktCopy = Uint8List.fromList(
+          Uint8List.sublistView(combined, pktStart, offset),
+        );
+        final ts = _extractPacketTimestamps90k(pktCopy, 0, tsOffsetInPacket);
+        _observeRawSourceTimestamps(ts);
+        _pendingRebasePackets.add(pktCopy);
         if (ts.pcr != null) {
           _rebaseSawPcr = true;
           _rebaseSawAnyTs = true;
@@ -449,11 +539,27 @@ class LiveTsContinuityAligner {
       _lastEmittedTts30 = _readTts30At(buf, pktOffset);
     }
     final ts = _extractPacketTimestamps90k(buf, pktOffset, tsOff);
+    _observeRawSourceTimestamps(ts);
     if (ts.pcr != null) {
       _streamHasPcr = true;
       _observeEmittedPts90k(ts.pcr!);
     }
     if (ts.pts != null) _observeEmittedPts90k(ts.pts!);
+  }
+
+  void _observeRawSourceTimestamps(({int? pcr, int? dts, int? pts}) ts) {
+    for (final raw in [ts.pcr, ts.pts]) {
+      if (raw == null) continue;
+      final cur = _lastRawSourcePts90k;
+      if (cur == null) {
+        _lastRawSourcePts90k = raw;
+      } else {
+        final forwardDelta = (raw - cur) & _ptsMask33;
+        if (forwardDelta > 0 && forwardDelta < 18000000) {
+          _lastRawSourcePts90k = raw;
+        }
+      }
+    }
   }
 
   void _rewriteAndTrackPacketAt(Uint8List buf, int pktOffset, int tsOff) {
@@ -488,6 +594,7 @@ class LiveTsContinuityAligner {
         if ((flags & 0x10) != 0 && cursor + 6 <= afEnd) {
           _streamHasPcr = true;
           final pcrBase = _readPcrBase33(buf, cursor);
+          _observeRawSourceTimestamps((pcr: pcrBase, dts: null, pts: null));
           final nextPcr = (pcrBase + _ptsOffset90k) & _ptsMask33;
           if (_ptsOffset90k != 0) {
             _writePcrBase33(buf, cursor, nextPcr);
@@ -521,6 +628,7 @@ class LiveTsContinuityAligner {
         if ((ptsDtsFlags == 2 || ptsDtsFlags == 3) && pesHeaderDataLen >= 5) {
           final pts = _readPesTimestamp33(buf, payloadStart + 9);
           if (pts != null) {
+            _observeRawSourceTimestamps((pcr: null, dts: null, pts: pts));
             final nextPts = (pts + _ptsOffset90k) & _ptsMask33;
             if (_ptsOffset90k != 0) {
               _writePesTimestamp33(buf, payloadStart + 9, nextPts);
