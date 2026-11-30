@@ -3839,7 +3839,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _isPreBuffering ||
       _osdBufferToppingUp ||
       _preBufferingEnforcedPause ||
-      (widget.live &&
+      ((widget.live ||
+              (!widget.isChasePlayback &&
+                  !widget.isInProgressRecording &&
+                  (_bufferPlan?.rebufferWaitSeconds ?? 0) > 5)) &&
           (_bufferPlan?.cachePauseWaitSeconds ?? 0) > 0 &&
           (!_initialPlaybackStarted || _buffering));
 
@@ -7199,6 +7202,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (!mounted || _conflictHandled || _switchingChannel || _exitingPlayback) {
         return;
       }
+      final recordedPreBufferWaitSeconds = ref.read(
+        recordedPreBufferWaitSecondsProvider,
+      );
       final plan = computeMpvBufferPlan(
         live: widget.live,
         bufferSeconds: bufferSeconds,
@@ -7208,6 +7214,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         liveUseMobile: widget.liveUseMobile,
         isChaseOrInProgress:
             widget.isChasePlayback || widget.isInProgressRecording,
+        recordedPreBufferWaitSeconds: recordedPreBufferWaitSeconds,
       );
       if (!mounted) return;
       _logPlaybackTrace(
@@ -11602,7 +11609,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         : _effectiveLoadingCurrentSeconds;
     final spec = liveLoadingOverlaySpec(
       isLive: widget.live,
-      isPreBuffering: _isPreBuffering || _osdBufferToppingUp,
+      isPreBuffering:
+          _isPreBuffering ||
+          _osdBufferToppingUp ||
+          (!widget.live && _buffering && targetSeconds > 5),
       targetSeconds: targetSeconds,
       currentSeconds: currentSeconds,
       bufferingPercentage: _bufferingPercentage,

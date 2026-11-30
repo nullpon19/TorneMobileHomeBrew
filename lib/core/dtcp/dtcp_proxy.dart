@@ -92,7 +92,7 @@ class DtcpMediaFetcher {
   DtcpMediaFetcher({
     HttpClient Function()? clientFactory,
     this.diag = const DiagLog.none(),
-    this.responseHeaderTimeout = const Duration(seconds: 12),
+    this.responseHeaderTimeout = const Duration(seconds: 20),
     this.headRetryDelays = const [
       Duration(milliseconds: 500),
       Duration(seconds: 1),
@@ -658,14 +658,15 @@ class DtcpProxy {
   /// before the proxy gives up (plan 29). The reference client
   /// applies its 30 s timeout as the socket read timeout; an
   /// unbounded wait here left the player spinning forever.
-  static const Duration stallTimeout = Duration(seconds: 30);
+  static const Duration stallTimeout = Duration(seconds: 45);
 
   /// Fast upstream stall detection for live LTE connections so buffered
   /// seconds in mpv can be preserved while reconnecting upstream.
-  static const Duration liveStallTimeout = Duration(seconds: 12);
+  static const Duration liveStallTimeout = Duration(seconds: 15);
 
-  /// Upstream stall detection for recorded connections.
-  static const Duration recordedStallTimeout = Duration(seconds: 15);
+  /// Upstream stall detection for recorded connections (tolerant of slow
+  /// <1 Mbps cellular links while still detecting genuine stalls).
+  static const Duration recordedStallTimeout = Duration(seconds: 30);
 
   /// Maximum forward plaintext discard accepted on a VBR time-seek undershoot
   /// before refining using the learned map.
@@ -852,6 +853,13 @@ class DtcpProxy {
     var startedNewSegment = false;
     var completedFirstChaseSegment = false;
     var chaseFileByteOffset = 0;
+    final canRecordedReconnect =
+        _autoReconnect &&
+        !_isLive &&
+        !_isChaseRecording &&
+        !_seekable &&
+        _supportsTimeSeek;
+    final useTimeSeekStream = _isChaseRecording || canRecordedReconnect;
     _legacyPumpActive = true;
     final stallLimit = _effectiveStallTimeout;
     void traceChase(String msg) {
@@ -885,7 +893,7 @@ class DtcpProxy {
             'proxy: prefetch started, content GET started',
           );
           final HttpClientResponse response;
-          if (_isChaseRecording) {
+          if (useTimeSeekStream) {
             final isExplicitSeek = _streamingTimeSeekStartSeconds != null;
             final chaseTarget = isExplicitSeek
                 ? _streamingTimeSeekStartSeconds
@@ -920,7 +928,7 @@ class DtcpProxy {
                     onTimeout: () {},
                   );
                   snappedBackToEmitted = true;
-                  unexpectedEof = true;
+                  unexpectedEof = _isChaseRecording;
                   traceChase(
                     '[tmhb:chase-proxy] snapback bytes target=${chaseTarget.toStringAsFixed(2)}s '
                     'req=${requestSeconds.toStringAsFixed(2)}s '
@@ -940,7 +948,7 @@ class DtcpProxy {
                     onTimeout: () {},
                   );
                   snappedBackToEmitted = true;
-                  unexpectedEof = true;
+                  unexpectedEof = _isChaseRecording;
                   traceChase(
                     '[tmhb:chase-proxy] snapback npt target=${chaseTarget.toStringAsFixed(2)}s '
                     'req=${requestSeconds.toStringAsFixed(2)}s '
@@ -1053,10 +1061,10 @@ class DtcpProxy {
                   );
                   bytesToSkip = 0;
                 }
-                if (_isChaseRecording) {
+                if (useTimeSeekStream) {
                   chaseFileByteOffset += effectiveRaw.length;
                 }
-                final piece = (_isLive || _isChaseRecording)
+                final piece = (_isLive || useTimeSeekStream)
                     ? _liveTsAligner.process(effectiveRaw)
                     : effectiveRaw;
                 consecutiveErrors = 0;
@@ -1108,14 +1116,15 @@ class DtcpProxy {
           return;
         }
 
-        if (_isChaseRecording && !snappedBackToEmitted) {
+        if (useTimeSeekStream && !snappedBackToEmitted) {
           final segDelta =
               _liveTsAligner.emittedDurationSeconds - segmentStartEmittedSec;
           final effectiveDeltaBase =
               (prevResume != null && (byteStitch || overlapSeconds > 0.0))
               ? prevResume
               : segmentBaseSec;
-          if (segmentEndSeconds != null &&
+          if (_isChaseRecording &&
+              segmentEndSeconds != null &&
               (prevResume == null || segmentEndSeconds > prevResume + 0.05)) {
             _chaseResumeSeconds = segmentEndSeconds;
           } else if (segDelta > 0.05 &&
@@ -1127,7 +1136,7 @@ class DtcpProxy {
                   _lastKnownPlaybackSeconds! > _chaseResumeSeconds! + 0.05)) {
             _chaseResumeSeconds = _lastKnownPlaybackSeconds;
           }
-          if (segmentPlainBytes > 0) {
+          if (segmentPlainBytes > 0 && (_isChaseRecording || startedNewSegment)) {
             traceChase(
               '[tmhb:chase-proxy] seg hdr=${rawTimeSeekHdr ?? 'none'} '
               'byteStitch=$byteStitch skipB=$initialBytesToSkip '
@@ -1139,7 +1148,7 @@ class DtcpProxy {
           }
         }
 
-        if (!_autoReconnect || (!_isLive && !_isChaseRecording)) {
+        if (!_autoReconnect || (!_isLive && !_isChaseRecording && !canRecordedReconnect)) {
           if (attemptError != null) {
             queue.close(attemptError);
             _diag(

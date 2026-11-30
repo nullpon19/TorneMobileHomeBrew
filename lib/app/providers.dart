@@ -293,6 +293,9 @@ final mpvCacheDirectoryProvider = Provider<Directory?>((ref) => null);
 final initialRecordedBufferSecondsProvider = Provider<int>(
   (ref) => defaultRecordedBufferSeconds,
 );
+final initialRecordedPreBufferWaitSecondsProvider = Provider<int>(
+  (ref) => defaultRecordedPreBufferWaitSeconds,
+);
 final initialLiveBufferSecondsProvider = Provider<int>(
   (ref) => defaultLiveBufferSeconds,
 );
@@ -338,6 +341,42 @@ class RecordedBufferSecondsNotifier extends Notifier<int> {
 final recordedBufferSecondsProvider =
     NotifierProvider<RecordedBufferSecondsNotifier, int>(
       RecordedBufferSecondsNotifier.new,
+    );
+
+/// Persisted recorded startup pre-buffer wait in seconds (default 5s).
+class RecordedPreBufferWaitSecondsNotifier extends Notifier<int> {
+  static const storageKey = 'firetv_recorded_pre_buffer_wait_seconds';
+  bool _dirty = false;
+
+  @override
+  int build() {
+    _dirty = false;
+    final store = ref.watch(keyValueStoreProvider);
+    final initial = ref.watch(initialRecordedPreBufferWaitSecondsProvider);
+    Future.microtask(() async {
+      final raw = await store.read(storageKey);
+      if (!ref.mounted || _dirty) return;
+      final parsed = raw == null ? null : int.tryParse(raw);
+      if (parsed != null &&
+          recordedPreBufferWaitOptionsSeconds.contains(parsed) &&
+          parsed != state) {
+        state = parsed;
+      }
+    });
+    return initial;
+  }
+
+  Future<void> set(int seconds) async {
+    if (!recordedPreBufferWaitOptionsSeconds.contains(seconds)) return;
+    _dirty = true;
+    state = seconds;
+    await ref.read(keyValueStoreProvider).write(storageKey, '$seconds');
+  }
+}
+
+final recordedPreBufferWaitSecondsProvider =
+    NotifierProvider<RecordedPreBufferWaitSecondsNotifier, int>(
+      RecordedPreBufferWaitSecondsNotifier.new,
     );
 
 /// Persisted live playback initial buffer target in seconds (default 0 = off).

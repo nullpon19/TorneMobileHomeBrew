@@ -4,6 +4,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -135,6 +136,7 @@ void main() {
       final kv = JsonFileKeyValueStore(File('${dir.path}/$keyValueFileName'));
       await kv.write(LiveBufferSecondsNotifier.storageKey, '180');
       await kv.write(RecordedBufferSecondsNotifier.storageKey, '600');
+      await kv.write(RecordedPreBufferWaitSecondsNotifier.storageKey, '180');
       await kv.write(
         ChaseRecordingRetentionPolicyNotifier.storageKey,
         ChaseRecordingRetentionPolicy.autoDelete.storageValue,
@@ -143,6 +145,7 @@ void main() {
       final preloaded = await loadInitialPlaybackSettings(dir);
       expect(preloaded.liveBufferSeconds, 180);
       expect(preloaded.recordedBufferSeconds, 600);
+      expect(preloaded.recordedPreBufferWaitSeconds, 180);
       expect(
         preloaded.chaseRetentionPolicy,
         ChaseRecordingRetentionPolicy.autoDelete,
@@ -157,6 +160,7 @@ void main() {
       // Immediate synchronous read must return 180 (not 0).
       expect(container.read(liveBufferSecondsProvider), 180);
       expect(container.read(recordedBufferSecondsProvider), 600);
+      expect(container.read(recordedPreBufferWaitSecondsProvider), 180);
       expect(
         container.read(chaseRecordingRetentionPolicyProvider),
         ChaseRecordingRetentionPolicy.autoDelete,
@@ -1304,6 +1308,103 @@ void main() {
         delaySeconds: 0,
       );
       expect(out.map((c) => c.text), ['chase delayed comment']);
+    });
+
+    test('computeMpvBufferPlan honors recordedPreBufferWaitSeconds for low-speed recorded playback', () {
+      final lowSpeedPlan = computeMpvBufferPlan(
+        live: false,
+        bufferSeconds: 300,
+        isAndroid: true,
+        cacheDirPath: '/tmp/mpv_cache',
+        availableDiskBytes: 4 * 1024 * 1024 * 1024,
+        recordedPreBufferWaitSeconds: 180,
+      );
+      expect(lowSpeedPlan.cachePauseInitial, isTrue);
+      expect(lowSpeedPlan.cachePauseWaitSeconds, 180);
+      expect(lowSpeedPlan.rebufferWaitSeconds, 60);
+      expect(lowSpeedPlan.startTimeoutSeconds, greaterThanOrEqualTo(600));
+
+      final defaultPlan = computeMpvBufferPlan(
+        live: false,
+        bufferSeconds: 300,
+        isAndroid: true,
+        cacheDirPath: '/tmp/mpv_cache',
+        availableDiskBytes: 4 * 1024 * 1024 * 1024,
+      );
+      expect(defaultPlan.cachePauseWaitSeconds, 5);
+      expect(defaultPlan.rebufferWaitSeconds, 5);
+    });
+
+    test('DtcpProxy reconnects completed recorded mobile stream via TimeSeekRange on mid-stream error and closes cleanly on EOF', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      final full = _buildSyntheticTsChunk(
+        packetCount: 14,
+        startPts90k: 0,
+        step90k: 90000,
+      );
+      var callNo = 0;
+      final seenHeaders = <String?>[];
+      final traces = <String>[];
+
+      server.listen((req) async {
+        callNo++;
+        seenHeaders.add(req.headers.value('timeseekrange.dlna.org'));
+        if (callNo == 1) {
+          // Deliver packets 0..7 then drop mid-stream with truncated Content-Length!
+          final socket = await req.response.detachSocket(writeHeaders: false);
+          socket.add(
+            ascii.encode(
+              'HTTP/1.1 200 OK\r\n'
+              'Content-Length: ${full.length}\r\n'
+              'Connection: close\r\n\r\n',
+            ),
+          );
+          socket.add(Uint8List.sublistView(full, 0, 8 * 188));
+          await socket.flush();
+          socket.destroy();
+          return;
+        }
+        // Reconnect requests npt=~5.5s, server snaps to packet 5..13 and sends total end=13.0s
+        // Completed recording closes cleanly at genuine EOF -> proxy must close cleanly.
+        req.response.statusCode = HttpStatus.ok;
+        req.response.headers.set(
+          'TimeSeekRange.dlna.org',
+          'npt=5.000-13.000/13.000 bytes=940-2631/2632',
+          preserveHeaderCase: true,
+        );
+        req.response.add(Uint8List.sublistView(full, 5 * 188, 14 * 188));
+        await req.response.close();
+      });
+
+      final fetcher = DtcpMediaFetcher(headRetryDelays: const []);
+      addTearDown(fetcher.close);
+      final proxy = await DtcpProxy.start(
+        contentUrl: Uri.parse('http://127.0.0.1:${server.port}/recorded-mobile'),
+        keyForLabel: (_) async => Uint8List(16),
+        fetcher: fetcher,
+        isLive: false,
+        isChaseRecording: false,
+        chaseSegmentPaceDelay: Duration.zero,
+        onTraceLog: traces.add,
+        isEncrypted: false,
+        supportsTimeSeek: true,
+        autoReconnect: true,
+        reconnectBackoff: const [Duration(milliseconds: 20)],
+      );
+      addTearDown(proxy.stop);
+
+      final client = HttpClient();
+      addTearDown(client.close);
+      final req = await client.getUrl(proxy.uri);
+      final resp = await req.close();
+      final received = await _readAllBytes(resp);
+
+      expect(received, full);
+      expect(callNo, 2);
+      expect(seenHeaders[1], startsWith('npt='));
+      expect(traces.any((t) => t.contains('byteStitch=true')), isTrue);
     });
   });
 }

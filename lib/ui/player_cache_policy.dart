@@ -69,6 +69,24 @@ const List<int> recordedBufferOptionsSeconds = [
 /// Default recorded buffer duration: 5 minutes (background disk cache).
 const int defaultRecordedBufferSeconds = 300;
 
+/// Startup pre-buffer wait options (seconds) before starting recorded playback.
+/// Higher waits help sub-1 Mbps cellular links build a deep buffer up front.
+const List<int> recordedPreBufferWaitOptionsSeconds = [5, 15, 30, 60, 180, 300];
+
+/// Default recorded pre-buffer wait: 5 seconds (fast startup on normal LAN/LTE).
+const int defaultRecordedPreBufferWaitSeconds = 5;
+
+/// Human-readable label for a recorded pre-buffer wait option in seconds.
+String formatRecordedPreBufferWaitLabel(int seconds) => switch (seconds) {
+  5 => '5秒（標準・すぐ再生）',
+  15 => '15秒',
+  30 => '30秒',
+  60 => '1分（低速回線向け）',
+  180 => '3分（低速回線向け）',
+  300 => '5分（極低速回線向け）',
+  _ => formatBufferDurationLabel(seconds),
+};
+
 /// Buffer duration choices (in seconds) for live delayed buffering.
 const List<int> liveBufferOptionsSeconds = [0, 15, 30, 60, 180, 300];
 
@@ -381,6 +399,7 @@ MpvBufferPlan computeMpvBufferPlan({
   String? cacheDirPath,
   bool liveUseMobile = true,
   bool isChaseOrInProgress = false,
+  int recordedPreBufferWaitSeconds = defaultRecordedPreBufferWaitSeconds,
 }) {
   final normalized = bufferSeconds < 0 ? 0 : bufferSeconds;
   final effectiveTargetSeconds = live
@@ -483,24 +502,30 @@ MpvBufferPlan computeMpvBufferPlan({
       : (normalized > 0 ? normalized + 15 : 20);
   final cachePauseInitial = chaseFastStart ? false : normalized > 0;
   final cachePause = !live || normalized > 0;
-  // Recordings start quickly (~5s) while pre-reading up to [normalized] in the
-  // background; chase / in-progress recordings cap pause wait to <=2s so newly
-  // written segments never stall behind a long recorded buffer threshold; Live
-  // waits up to [normalized] initially and caps rebuffer waits at 15s.
+  // Recordings honor [recordedPreBufferWaitSeconds] (capped by [normalized],
+  // min 5s); chase / in-progress recordings cap pause wait to <=2s so newly
+  // written segments never stall; Live waits up to [normalized] initially and
+  // caps rebuffer waits at 15s.
+  final normalizedRecordedWait = math.min(
+    normalized,
+    math.max(defaultRecordedPreBufferWaitSeconds, recordedPreBufferWaitSeconds),
+  );
   final cachePauseWaitSeconds = normalized == 0
       ? 0
       : chaseFastStart
       ? math.min(normalized, 2)
-      : (live ? normalized : math.min(normalized, 5));
+      : (live ? normalized : normalizedRecordedWait);
   final rebufferWaitSeconds = normalized == 0
       ? 0
       : chaseFastStart
       ? math.min(normalized, 2)
-      : (live ? math.min(normalized, 15) : math.min(normalized, 5));
+      : (live ? math.min(normalized, 15) : math.min(normalizedRecordedWait, 60));
   final networkTimeoutSeconds = live
       ? math.max(360, normalized + 120)
       : math.max(600, normalized + 120);
-  final startTimeoutSeconds = live ? (45 + normalized) : 90;
+  final startTimeoutSeconds = live
+      ? (45 + normalized)
+      : math.max(90, 60 + normalizedRecordedWait * 3);
 
   return MpvBufferPlan(
     useCache: true,

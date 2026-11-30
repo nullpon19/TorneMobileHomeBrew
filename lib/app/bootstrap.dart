@@ -31,11 +31,13 @@ class InitialPlaybackSettings {
   const InitialPlaybackSettings({
     this.liveBufferSeconds = defaultLiveBufferSeconds,
     this.recordedBufferSeconds = defaultRecordedBufferSeconds,
+    this.recordedPreBufferWaitSeconds = defaultRecordedPreBufferWaitSeconds,
     this.chaseRetentionPolicy = ChaseRecordingRetentionPolicy.ask,
   });
 
   final int liveBufferSeconds;
   final int recordedBufferSeconds;
+  final int recordedPreBufferWaitSeconds;
   final ChaseRecordingRetentionPolicy chaseRetentionPolicy;
 }
 
@@ -65,12 +67,21 @@ Future<InitialPlaybackSettings> loadInitialPlaybackSettings(
             recordedBufferOptionsSeconds.contains(rawRecorded))
         ? rawRecorded
         : defaultRecordedBufferSeconds;
+    final rawPreWait = int.tryParse(
+      entries[RecordedPreBufferWaitSecondsNotifier.storageKey] ?? '',
+    );
+    final recordedPreBufferWaitSeconds =
+        (rawPreWait != null &&
+            recordedPreBufferWaitOptionsSeconds.contains(rawPreWait))
+        ? rawPreWait
+        : defaultRecordedPreBufferWaitSeconds;
     final chaseRetentionPolicy = ChaseRecordingRetentionPolicy.fromStorage(
       entries[ChaseRecordingRetentionPolicyNotifier.storageKey],
     );
     return InitialPlaybackSettings(
       liveBufferSeconds: liveBufferSeconds,
       recordedBufferSeconds: recordedBufferSeconds,
+      recordedPreBufferWaitSeconds: recordedPreBufferWaitSeconds,
       chaseRetentionPolicy: chaseRetentionPolicy,
     );
   } catch (_) {
@@ -142,6 +153,9 @@ ProviderContainer fileStoreContainer(
       ),
       initialRecordedBufferSecondsProvider.overrideWithValue(
         initialPlaybackSettings.recordedBufferSeconds,
+      ),
+      initialRecordedPreBufferWaitSecondsProvider.overrideWithValue(
+        initialPlaybackSettings.recordedPreBufferWaitSeconds,
       ),
       initialChaseRetentionPolicyProvider.overrideWithValue(
         initialPlaybackSettings.chaseRetentionPolicy,

@@ -8,6 +8,7 @@ import 'package:tmhb/app/providers.dart';
 import 'package:tmhb/app/state.dart';
 import 'package:tmhb/core/core.dart';
 import 'package:tmhb/ui/live_chase_policy.dart';
+import 'package:tmhb/ui/player_cache_policy.dart';
 import 'package:tmhb/ui/player_screen.dart';
 import 'package:tmhb/ui/settings_screen.dart';
 import 'package:tmhb/ui/titles_screen.dart';
@@ -60,6 +61,50 @@ void main() {
       expect(
         await store.read(ChaseRecordingRetentionPolicyNotifier.storageKey),
         'autoDelete',
+      );
+    });
+
+    testWidgets('shows recorded pre-buffer wait picker and persists low-speed choice', (
+      tester,
+    ) async {
+      final store = InMemoryKeyValueStore();
+      final container = ProviderContainer(
+        overrides: [keyValueStoreProvider.overrideWithValue(store)],
+      );
+      addTearDown(container.dispose);
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(home: SettingsScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final listFinder = find.byType(ListView);
+      final waitTile = find.text('録画の再生前バッファ待ち（低速回線向け）');
+      await tester.scrollUntilVisible(
+        waitTile,
+        250,
+        scrollable: find.descendant(
+          of: listFinder,
+          matching: find.byType(Scrollable),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(waitTile, findsOneWidget);
+      await tester.tap(waitTile);
+      await tester.pumpAndSettle();
+
+      expect(find.text(formatRecordedPreBufferWaitLabel(180)), findsOneWidget);
+      await tester.tap(find.text(formatRecordedPreBufferWaitLabel(180)));
+      await tester.pumpAndSettle();
+
+      expect(container.read(recordedPreBufferWaitSecondsProvider), 180);
+      expect(
+        await store.read(RecordedPreBufferWaitSecondsNotifier.storageKey),
+        '180',
       );
     });
   });
