@@ -7,12 +7,25 @@
 library;
 
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../core/arib_chime_wav.dart';
 import 'firetv_helper.dart';
+
+/// Maps a physical antenna reception level (`0..maxLevel`) to a musical
+/// continuous alignment beep pitch (`260 Hz` at level 0 up to `1320 Hz` at
+/// max level).
+double antennaToneFrequencyHz({
+  required int level,
+  required int maxLevel,
+}) {
+  final safeMax = maxLevel <= 0 ? 80 : maxLevel;
+  final ratio = (level / safeMax).clamp(0.0, 1.0);
+  return 260.0 * math.pow(1320.0 / 260.0, ratio);
+}
 
 class AribSoundPlayer {
   AribSoundPlayer({
@@ -50,6 +63,41 @@ class AribSoundPlayer {
       return false;
     } on PlatformException {
       return false;
+    }
+  }
+
+  /// Starts or smoothly glides a continuous antenna alignment tone at
+  /// [frequencyHz] across Android / Fire TV, iOS / iPadOS, macOS, and Windows.
+  Future<bool> setAntennaTone(double frequencyHz) async {
+    if (_isAndroid) {
+      return _fireTvHelper.setAntennaTone(frequencyHz);
+    }
+    if (!_isNativeWavSupported) return false;
+    try {
+      return await _channel.invokeMethod<bool>('setAntennaTone', {
+            'frequencyHz': frequencyHz,
+          }) ??
+          false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Stops the continuous antenna alignment tone cleanly.
+  Future<void> stopAntennaTone() async {
+    if (_isAndroid) {
+      await _fireTvHelper.stopAntennaTone();
+      return;
+    }
+    if (!_isNativeWavSupported) return;
+    try {
+      await _channel.invokeMethod<bool>('stopAntennaTone');
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
     }
   }
 }

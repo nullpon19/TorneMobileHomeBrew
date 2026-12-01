@@ -2406,6 +2406,40 @@ Widget _buildLivePlayerScreen({
       channel,
       multiNasneRegs: multiNasneRegs,
     ),
+    onStartLiveAntennaMonitor: (
+      activeChannel,
+      onMonitorCreated,
+      onStateChanged,
+    ) async {
+      final helper = container.read(fireTvHelperProvider);
+      var tailscaleRelevant = isTailscaleIpv4Address(reg.host);
+      var vpnActive = false;
+      if (helper.isAndroid) {
+        try {
+          if (await helper.isTailscaleInstalled()) {
+            tailscaleRelevant = true;
+          }
+          vpnActive = await helper.isVpnActive();
+        } catch (_) {}
+      }
+      final client = container.read(httpClientProvider);
+      final monitor = AntennaSignalMonitor(
+        plain: WebApiTransport(reg.host, client: client),
+        authed: WebApiTransport(
+          reg.host,
+          client: client,
+          tokenProvider: reg.tokenProvider,
+        ),
+        isReceptionCheckOnly: false,
+        onStateChanged: onStateChanged,
+      );
+      onMonitorCreated(monitor);
+      await monitor.startForLiveChannel(
+        channel: activeChannel ?? channel,
+        tailscaleRelevant: tailscaleRelevant,
+        vpnActive: vpnActive,
+      );
+    },
     onDiagnoseLiveStartFailure: (
       activeChannel, {
       void Function(String statusText)? onProgress,

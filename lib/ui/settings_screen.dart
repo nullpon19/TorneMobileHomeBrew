@@ -16,6 +16,7 @@ import '../app/state.dart';
 import '../app/store_directory.dart';
 import '../app/ui_control_mode.dart';
 import '../core/core.dart';
+import 'antenna_monitor_screen.dart';
 import 'dlna_browser_view.dart';
 import 'dtcp_credential_screen.dart';
 import 'epg_hidden_genres_screen.dart';
@@ -509,6 +510,22 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ),
               onTap: () =>
                   _pickMobileBitrate(selected, mobileBitrateAsync.value),
+            ),
+          if (selected != null)
+            ListTile(
+              key: const ValueKey('settings_antenna_monitor_tile'),
+              title: const Text('アンテナ受信レベル確認（リアルタイム診断）'),
+              subtitle: Text(
+                '${selected.friendlyName} の地デジ・BS・CS 受信レベルとエラー率（BER）を動くグラフで確認します',
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) =>
+                      AntennaMonitorScreen(initialHost: selected.host),
+                ),
+              ),
             ),
           ListTile(
             title: const Text('録画タイムシフト終了時の録画の扱い'),

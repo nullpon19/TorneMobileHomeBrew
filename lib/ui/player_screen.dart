@@ -205,6 +205,7 @@ import 'multi_nasne_policy.dart';
 import 'nasuka_pip_frame.dart';
 import 'player_multiplatform_controls.dart';
 import 'widgets.dart';
+import 'antenna_signal_graph.dart';
 import 'player_cache_policy.dart';
 import 'player_chapter_policy.dart';
 import 'player_error_policy.dart';
@@ -3002,6 +3003,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.loadLiveChannelMetadata,
     this.onSwitchLiveChannel,
     this.onCheckRecordingConflict,
+    this.onStartLiveAntennaMonitor,
     this.onDiagnoseLiveStartFailure,
     this.onBuildRecordingChannelPlayer,
     this.onBuildFailoverPlayer,
@@ -3204,6 +3206,15 @@ class PlayerScreen extends ConsumerStatefulWidget {
   /// scheduled recording on another channel claimed the single tuner.
   final Future<LiveRecordingConflict?> Function()? onCheckRecordingConflict;
 
+  /// Called when live playback fails to start or cannot continue after the
+  /// upstream stream has been suspended so the error view can display a
+  /// continuous real-time antenna signal monitor (60s scrolling graph).
+  final Future<void> Function(
+    LiveChannel? channel,
+    void Function(AntennaSignalMonitor monitor) onMonitorCreated,
+    void Function(AntennaMonitorState state) onStateChanged,
+  )? onStartLiveAntennaMonitor;
+
   /// Called when live playback fails to start (e.g. 45s timeout) after the
   /// upstream stream has been suspended so the error view can display a
   /// concrete two-stage cause diagnosis (network/B-CAS/tuner/antenna BER).
@@ -3277,7 +3288,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
 }
 
 class _PlayerScreenState extends ConsumerState<PlayerScreen>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   late final Player _player;
   late final VideoController _videoController;
   late final WakelockSession _wakelockSession;
@@ -3584,6 +3595,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   String? _liveDiagnosisProgress;
   int _liveDiagnosisSeq = 0;
   Future<void>? _activeDiagnosisFuture;
+  AntennaSignalMonitor? _liveAntennaMonitor;
+  AntennaMonitorState _antennaMonitorState = const AntennaMonitorState();
+  bool _errorFromMidStream = false;
+  Duration _lastLiveProgressPosition = Duration.zero;
+  DateTime? _lastLiveProgressAt;
+  int _liveSilentFreezeRecoveries = 0;
+  DateTime? _lastLiveSilentFreezeRecoveryAt;
   final FocusNode _nextPlayNowFocusNode = FocusNode(
     debugLabel: 'nextEpPlayNow',
   );
@@ -4160,6 +4178,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _osdFadeController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 180),
@@ -4283,6 +4302,52 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           unawaited(_pollMpvBufferProperties());
         } else if (next && _initialPlaybackStarted && !_interrupted) {
           unawaited(_pollMpvBufferProperties());
+        }
+        // Live silent-freeze watchdog: catch mpv freezing on a corrupted
+        // MPEG-TS frame where playing=true & buffering=false yet position
+        // stops advancing altogether.
+        if (widget.live &&
+            _initialPlaybackStarted &&
+            _playingNow &&
+            !_buffering &&
+            !_userPaused &&
+            !_interrupted &&
+            _error == null &&
+            !_isPreBuffering &&
+            !_osdBufferToppingUp) {
+          final now = _now();
+          final lastAdvance = _lastLiveProgressAt;
+          if (lastAdvance == null) {
+            _lastLiveProgressPosition = _lastPosition;
+            _lastLiveProgressAt = now;
+          } else if (now.difference(lastAdvance) >=
+              const Duration(seconds: 12)) {
+            _lastLiveProgressAt = now;
+            final recentRecovery =
+                _lastLiveSilentFreezeRecoveryAt != null &&
+                now.difference(_lastLiveSilentFreezeRecoveryAt!) <
+                    const Duration(seconds: 45);
+            _diag(
+              DiagCategory.playback,
+              'player: live silent freeze detected (no position advance '
+              'for >=12s while buffering=false, recoveries=$_liveSilentFreezeRecoveries)',
+            );
+            _ringLog('live_silent_freeze', {
+              'posMs': _lastPosition.inMilliseconds,
+              'recoveries': _liveSilentFreezeRecoveries,
+            });
+            if (!recentRecovery) {
+              _liveSilentFreezeRecoveries = 1;
+              _lastLiveSilentFreezeRecoveryAt = now;
+              unawaited(_resume());
+            } else {
+              _liveSilentFreezeRecoveries++;
+              _lastLiveSilentFreezeRecoveryAt = now;
+              _enterInterruptedState('映像が停止したため再接続しています。');
+            }
+          }
+        } else {
+          _lastLiveProgressAt = null;
         }
       },
     );
@@ -4496,6 +4561,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _subscriptions.add(
       _player.stream.position.listen((position) {
         _lastPosition = position;
+        if (widget.live &&
+            _initialPlaybackStarted &&
+            _playingNow &&
+            !_buffering &&
+            !_userPaused) {
+          if (_lastLiveProgressAt == null ||
+              (position - _lastLiveProgressPosition).abs() >=
+                  const Duration(milliseconds: 250)) {
+            _lastLiveProgressPosition = position;
+            _lastLiveProgressAt = _now();
+          }
+        }
         if (widget.isChasePlayback) {
           if (widget.session case final ChasePositionTrackable trackable) {
             trackable.updatePlaybackPosition(_effectiveRecordedPosition);
@@ -4963,8 +5040,31 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      final monitor = _liveAntennaMonitor;
+      if (monitor != null && monitor.state.isActive) {
+        unawaited(
+          monitor.stop(
+            reason: 'バックグラウンド移行のため計測を停止しました（受信状態を再確認で再計測）',
+          ),
+        );
+      }
+    }
+  }
+
   Future<void> _cancelActiveLiveDiagnosis() async {
     _liveDiagnosisSeq++;
+    final monitor = _liveAntennaMonitor;
+    _liveAntennaMonitor = null;
+    if (monitor != null) {
+      try {
+        await monitor.dispose().timeout(const Duration(seconds: 3));
+      } catch (_) {}
+    }
     final pending = _activeDiagnosisFuture;
     if (pending != null) {
       try {
@@ -4973,15 +5073,78 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
+  Future<void> _toggleLiveAntennaMonitorFromError() async {
+    final monitor = _liveAntennaMonitor;
+    if (monitor != null && _antennaMonitorState.isActive) {
+      await monitor.stop(reason: '手動で計測を停止しました（受信状態を再確認で再計測）');
+      return;
+    }
+    await _runLiveStartFailureDiagnosis(refocusDiagnoseButton: true);
+  }
+
   Future<void> _runLiveStartFailureDiagnosis({
     Future<void>? waitForUpstreamStop,
     bool refocusDiagnoseButton = false,
   }) async {
+    final startMonitor = widget.onStartLiveAntennaMonitor;
     final diagnose = widget.onDiagnoseLiveStartFailure;
-    if (!widget.live || diagnose == null || !mounted || _conflictHandled) {
+    if (!widget.live ||
+        (startMonitor == null && diagnose == null) ||
+        !mounted ||
+        _conflictHandled) {
       return;
     }
+    await _cancelActiveLiveDiagnosis();
+    if (!mounted || _error == null || _conflictHandled) return;
     final seq = ++_liveDiagnosisSeq;
+    if (startMonitor != null) {
+      setState(() {
+        _diagnosingLiveFailure = false;
+        _liveDiagnosisProgress = null;
+        _antennaMonitorState = const AntennaMonitorState(
+          phase: AntennaMonitorPhase.checking,
+        );
+      });
+      final runFuture = () async {
+        if (waitForUpstreamStop != null) {
+          try {
+            await waitForUpstreamStop;
+          } catch (_) {}
+        }
+        if (!mounted || _error == null || seq != _liveDiagnosisSeq) return;
+        try {
+          await startMonitor(
+            _activeLiveChannel,
+            (monitor) {
+              if (!mounted || _error == null || seq != _liveDiagnosisSeq) {
+                unawaited(monitor.dispose());
+                return;
+              }
+              _liveAntennaMonitor = monitor;
+            },
+            (nextState) {
+              if (!mounted || _error == null || seq != _liveDiagnosisSeq) return;
+              setState(() => _antennaMonitorState = nextState);
+            },
+          );
+        } catch (e) {
+          _diag(
+            DiagCategory.playback,
+            'player: live antenna monitor failed: $e',
+          );
+        }
+      }();
+      _activeDiagnosisFuture = runFuture;
+      try {
+        await runFuture;
+      } finally {
+        if (identical(_activeDiagnosisFuture, runFuture)) {
+          _activeDiagnosisFuture = null;
+        }
+      }
+      return;
+    }
+    if (diagnose == null) return;
     setState(() {
       _diagnosingLiveFailure = true;
       _liveDiagnosisProgress = null;
@@ -5042,25 +5205,37 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
-  void _setStartError(String error, {bool allowAfterConflict = false}) {
+  void _setStartError(
+    String error, {
+    bool allowAfterConflict = false,
+    bool fromMidStream = false,
+  }) {
     _resuming = false;
     _watchdog?.cancel();
+    _stallTimer?.cancel();
+    _autoResumeTimer?.cancel();
+    _resumeWatchdogTimer?.cancel();
     _stopPreBufferPoller();
     _stopStartupTraceTimer();
     _stopLiveConflictPoller();
-    _logPlaybackTrace('start error: $error');
+    _logPlaybackTrace('start error (mid=$fromMidStream): $error');
     if (!mounted) return;
     if (!allowAfterConflict && (_conflictHandled || _switchingChannel)) return;
     final stopFuture = _suspendUpstreamOnStartError();
     unawaited(stopFuture);
     setState(() {
       _error = error;
+      _errorFromMidStream = fromMidStream;
+      _interrupted = false;
+      _autoResumeCountdown = 0;
       _liveDiagnosis = null;
       _diagnosingLiveFailure = false;
       _liveDiagnosisProgress = null;
+      _antennaMonitorState = const AntennaMonitorState();
     });
     if (widget.live &&
-        widget.onDiagnoseLiveStartFailure != null &&
+        (widget.onStartLiveAntennaMonitor != null ||
+            widget.onDiagnoseLiveStartFailure != null) &&
         !_conflictHandled &&
         !_switchingChannel) {
       unawaited(_runLiveStartFailureDiagnosis(waitForUpstreamStop: stopFuture));
@@ -5120,9 +5295,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
     setState(() {
       _error = null;
+      _errorFromMidStream = false;
       _liveDiagnosis = null;
       _diagnosingLiveFailure = false;
       _liveDiagnosisProgress = null;
+      _antennaMonitorState = const AntennaMonitorState();
+      _autoResumeAttempts = 0;
+      _liveSilentFreezeRecoveries = 0;
+      _lastLiveProgressAt = null;
       _resuming = false;
       _playing = false;
       _playingNow = false;
@@ -5176,6 +5356,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
     if (widget.live && widget.onCheckRecordingConflict != null) {
       unawaited(_handlePossibleLiveRecordingConflict());
+    }
+    // After 2 failed live auto-resumes, stop looping blindly and switch to the
+    // real-time antenna reception monitor screen so the user can immediately
+    // see why the signal dropped and retry once reception settles.
+    if (widget.live &&
+        !widget.isChasePlayback &&
+        widget.onStartLiveAntennaMonitor != null &&
+        _autoResumeAttempts >= 2) {
+      _setStartError(
+        detail ?? '自動再接続で復帰できませんでした。受信状態を確認しています。',
+        fromMidStream: true,
+      );
+      return;
     }
     setState(() {
       _interrupted = true;
@@ -5813,8 +6006,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         recentTransfer = true;
       }
     }
+    final maxDefers = (widget.live && _buffering) ? 2 : 12;
     final canDefer =
-        _stallDeferCount < 12 &&
+        _stallDeferCount < maxDefers &&
         (_canAbsorbTransientInterruption() || recentTransfer);
     if (canDefer) {
       _stallDeferCount++;
@@ -5941,7 +6135,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             recentTransfer = true;
           }
         }
-        if (_resumeWatchdogDeferCount < 24 &&
+        final maxResumeDefers =
+            (widget.live && !_isPreBuffering) ? 2 : 24;
+        if (_resumeWatchdogDeferCount < maxResumeDefers &&
             (served > _lastResumeWatchdogServedBytes ||
                 recentTransfer ||
                 _readProxyReconnecting())) {
@@ -7837,7 +8033,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // stop — always run, whichever exit path got here.
     runTeardownSteps(
       [
-        (name: 'live diagnosis', run: () => _liveDiagnosisSeq++),
+        (
+          name: 'lifecycle observer',
+          run: () => WidgetsBinding.instance.removeObserver(this),
+        ),
+        (
+          name: 'live diagnosis',
+          run: () {
+            _liveDiagnosisSeq++;
+            final monitor = _liveAntennaMonitor;
+            _liveAntennaMonitor = null;
+            if (monitor != null) {
+              unawaited(monitor.dispose());
+            }
+          },
+        ),
         (name: 'watchdog', run: () => _watchdog?.cancel()),
         (name: 'startup trace timer', run: () => _stopStartupTraceTimer()),
         (
@@ -10682,24 +10892,80 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             ? Center(
                 child: SingleChildScrollView(
                   child: Padding(
-                    padding: const EdgeInsets.all(24),
+                    padding: EdgeInsets.all(
+                      widget.live &&
+                              (_liveAntennaMonitor != null ||
+                                  _antennaMonitorState.phase !=
+                                      AntennaMonitorPhase.idle)
+                          ? 14
+                          : 24,
+                    ),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        const Icon(
-                          Icons.error_outline,
-                          size: 48,
-                          color: Colors.redAccent,
-                        ),
-                        const SizedBox(height: 16),
-                        Text(
-                          '再生を開始できませんでした。',
-                          style: Theme.of(context).textTheme.titleMedium
-                              ?.copyWith(color: Colors.white),
-                          textAlign: TextAlign.center,
-                        ),
-                        const SizedBox(height: 10),
-                        if (_diagnosingLiveFailure)
+                        if (widget.live &&
+                            (_liveAntennaMonitor != null ||
+                                _antennaMonitorState.phase !=
+                                    AntennaMonitorPhase.idle))
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.error_outline,
+                                size: 26,
+                                color: Colors.redAccent,
+                              ),
+                              const SizedBox(width: 8),
+                              Flexible(
+                                child: Text(
+                                  _errorFromMidStream
+                                      ? '視聴を続けられませんでした。'
+                                      : '視聴を開始できませんでした。',
+                                  key: const ValueKey('player_error_title'),
+                                  style: Theme.of(context).textTheme.titleMedium
+                                      ?.copyWith(color: Colors.white),
+                                  textAlign: TextAlign.center,
+                                ),
+                              ),
+                            ],
+                          )
+                        else ...[
+                          const Icon(
+                            Icons.error_outline,
+                            size: 48,
+                            color: Colors.redAccent,
+                          ),
+                          const SizedBox(height: 16),
+                          Text(
+                            widget.live
+                                ? (_errorFromMidStream
+                                      ? '視聴を続けられませんでした。'
+                                      : '視聴を開始できませんでした。')
+                                : (_errorFromMidStream
+                                      ? '再生を続けられませんでした。'
+                                      : '再生を開始できませんでした。'),
+                            key: const ValueKey('player_error_title'),
+                            style: Theme.of(context).textTheme.titleMedium
+                                ?.copyWith(color: Colors.white),
+                            textAlign: TextAlign.center,
+                          ),
+                        ],
+                        const SizedBox(height: 8),
+                        if (widget.live &&
+                            (_liveAntennaMonitor != null ||
+                                _antennaMonitorState.phase !=
+                                    AntennaMonitorPhase.idle))
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 660),
+                            child: AntennaSignalPanel(
+                              state: _antennaMonitorState,
+                              compact: true,
+                              chartHeight: 88,
+                              forceDark: true,
+                              channelSubtitle: _activeLiveChannel?.channelName,
+                            ),
+                          )
+                        else if (_diagnosingLiveFailure)
                           ConstrainedBox(
                             constraints: const BoxConstraints(maxWidth: 560),
                             child: Row(
@@ -10827,22 +11093,35 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                 label: const Text('再試行'),
                               ),
                             if (widget.live &&
-                                widget.onDiagnoseLiveStartFailure != null &&
+                                (widget.onStartLiveAntennaMonitor != null ||
+                                    widget.onDiagnoseLiveStartFailure != null) &&
                                 !_conflictHandled)
                               OutlinedButton.icon(
                                 key: const ValueKey(
                                   'error_recheck_reception_button',
                                 ),
                                 focusNode: _errorDiagnoseFocusNode,
-                                onPressed: _diagnosingLiveFailure
-                                    ? null
-                                    : () => unawaited(
-                                        _runLiveStartFailureDiagnosis(
-                                          refocusDiagnoseButton: true,
-                                        ),
-                                      ),
-                                icon: const Icon(Icons.settings_input_antenna),
-                                label: const Text('受信状態を再確認'),
+                                onPressed: widget.onStartLiveAntennaMonitor != null
+                                    ? () => unawaited(
+                                        _toggleLiveAntennaMonitorFromError(),
+                                      )
+                                    : (_diagnosingLiveFailure
+                                          ? null
+                                          : () => unawaited(
+                                              _runLiveStartFailureDiagnosis(
+                                                refocusDiagnoseButton: true,
+                                              ),
+                                            )),
+                                icon: Icon(
+                                  _antennaMonitorState.isActive
+                                      ? Icons.stop_circle_outlined
+                                      : Icons.settings_input_antenna,
+                                ),
+                                label: Text(
+                                  _antennaMonitorState.isActive
+                                      ? '計測を停止'
+                                      : '受信状態を再確認',
+                                ),
                               ),
                             OutlinedButton.icon(
                               focusNode: _errorBackFocusNode,
@@ -13648,9 +13927,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
-                    '再生が中断されました',
-                    style: TextStyle(
+                  Text(
+                    widget.live ? '視聴が中断されました' : '再生が中断されました',
+                    style: const TextStyle(
                       color: Colors.white,
                       fontWeight: FontWeight.bold,
                     ),
@@ -13688,6 +13967,25 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                     icon: const Icon(Icons.refresh),
                     label: const Text('今すぐ再開'),
                   ),
+                  if (widget.live &&
+                      (widget.onStartLiveAntennaMonitor != null ||
+                          widget.onDiagnoseLiveStartFailure != null))
+                    OutlinedButton.icon(
+                      key: const ValueKey('interrupt_check_reception_button'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFF4DD0E1),
+                        side: const BorderSide(color: Color(0xFF4DD0E1)),
+                      ),
+                      onPressed: () {
+                        _autoResumeTimer?.cancel();
+                        _setStartError(
+                          _interruptDetail ?? '視聴が中断されたため受信状態を確認しています。',
+                          fromMidStream: true,
+                        );
+                      },
+                      icon: const Icon(Icons.settings_input_antenna, size: 18),
+                      label: const Text('受信状態を確認'),
+                    ),
                   if (widget.live &&
                       !widget.isChasePlayback &&
                       widget.onToggleChaseMode != null)

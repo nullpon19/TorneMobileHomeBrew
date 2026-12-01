@@ -55,6 +55,12 @@ class MainActivity : FlutterActivity() {
     private val akeSendExecutor = Executors.newSingleThreadExecutor()
     private val soundExecutor = Executors.newSingleThreadExecutor()
     private val soundGeneration = AtomicInteger(0)
+    private val antennaToneExecutor = Executors.newSingleThreadExecutor()
+    private val antennaToneGeneration = AtomicInteger(0)
+    @Volatile
+    private var antennaToneActive = false
+    @Volatile
+    private var antennaToneTargetHz = 440.0
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingStoragePermissionResult: MethodChannel.Result? = null
     private var pipEventSink: EventChannel.EventSink? = null
@@ -201,6 +207,15 @@ class MainActivity : FlutterActivity() {
                         soundExecutor.execute { playAribBuiltinSound(soundId, urgent, gen) }
                         result.success(true)
                     }
+                    "setAntennaTone" -> {
+                        val freq = call.argument<Number>("frequencyHz")?.toDouble() ?: 0.0
+                        setAntennaTone(freq)
+                        result.success(true)
+                    }
+                    "stopAntennaTone" -> {
+                        stopAntennaTone()
+                        result.success(true)
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -254,7 +269,14 @@ class MainActivity : FlutterActivity() {
             })
     }
 
+    override fun onPause() {
+        stopAntennaTone()
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        stopAntennaTone()
+        antennaToneExecutor.shutdownNow()
         val snapshot = synchronized(akeConnections) {
             val copy = akeConnections.values.toList()
             akeConnections.clear()
@@ -839,6 +861,102 @@ class MainActivity : FlutterActivity() {
             val deadline = System.currentTimeMillis() + totalMs + 60L
             while (gen == soundGeneration.get() && System.currentTimeMillis() < deadline) {
                 Thread.sleep(50L)
+            }
+        } catch (_: Exception) {
+        } finally {
+            try {
+                track?.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                track?.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun setAntennaTone(frequencyHz: Double) {
+        if (!frequencyHz.isFinite() || frequencyHz <= 0.0) {
+            stopAntennaTone()
+            return
+        }
+        val clamped = frequencyHz.coerceIn(120.0, 3000.0)
+        antennaToneTargetHz = clamped
+        if (!antennaToneActive) {
+            antennaToneActive = true
+            val gen = antennaToneGeneration.incrementAndGet()
+            antennaToneExecutor.execute { runAntennaToneLoop(gen, clamped) }
+        }
+    }
+
+    private fun stopAntennaTone() {
+        antennaToneActive = false
+        antennaToneGeneration.incrementAndGet()
+    }
+
+    private fun runAntennaToneLoop(gen: Int, initialHz: Double) {
+        val sampleRate = 44100
+        val chunkSamples = 882 // 20 ms
+        val minBuf = AudioTrack.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        )
+        val bufferBytes = maxOf(minBuf, chunkSamples * 2 * 3)
+        var track: AudioTrack? = null
+        try {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            val format = AudioFormat.Builder()
+                .setSampleRate(sampleRate)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build()
+            track = AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(bufferBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+            track.play()
+
+            val chunk = ShortArray(chunkSamples)
+            val twoPi = 2.0 * PI
+            val maxAmplitude = 0.20 * Short.MAX_VALUE
+            var currentFreq = initialHz
+            var phase = 0.0
+            var envelope = 0.0
+            val envStep = 1.0 / (sampleRate * 0.020) // 20 ms smooth fade-in / fade-out
+            val glideAlpha = 0.00055 // smooth portamento across level jumps
+
+            while (true) {
+                val keepPlaying = antennaToneActive && gen == antennaToneGeneration.get()
+                val targetFreq = antennaToneTargetHz
+                var anyAudible = false
+                for (i in 0 until chunkSamples) {
+                    currentFreq += (targetFreq - currentFreq) * glideAlpha
+                    if (keepPlaying) {
+                        if (envelope < 1.0) {
+                            envelope = (envelope + envStep).coerceAtMost(1.0)
+                        }
+                    } else {
+                        if (envelope > 0.0) {
+                            envelope = (envelope - envStep).coerceAtLeast(0.0)
+                        }
+                    }
+                    if (envelope > 0.0) anyAudible = true
+                    phase += twoPi * currentFreq / sampleRate
+                    if (phase >= twoPi) phase -= twoPi
+                    val sample = (sin(phase) * envelope * maxAmplitude)
+                        .toInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                    chunk[i] = sample.toShort()
+                }
+                val written = track.write(chunk, 0, chunkSamples)
+                if (written < 0) break
+                if (!keepPlaying && !anyAudible) break
             }
         } catch (_: Exception) {
         } finally {

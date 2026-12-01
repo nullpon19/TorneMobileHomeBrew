@@ -97,6 +97,7 @@ Future<void> startPlaybackAndShowPlayer({
       e,
       canRetry: true,
       allowWaitForTuner: isTunerBusyError(e),
+      title: startFailureMessage,
     );
     if (!context.mounted) return;
     if (action == _PlaybackErrorAction.close) return;
@@ -169,13 +170,14 @@ Future<_PlaybackErrorAction> _showPlaybackErrorActionDialog(
   NasneError e, {
   required bool canRetry,
   required bool allowWaitForTuner,
+  String title = '再生を開始できませんでした',
 }) async {
   final nextStep = errorNextStepForError(e);
   final showWait = canRetry && allowWaitForTuner;
   final action = await showDialog<_PlaybackErrorAction>(
     context: context,
     builder: (context) => AlertDialog(
-      title: const Text('再生を開始できませんでした'),
+      title: Text(title),
       content: SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,

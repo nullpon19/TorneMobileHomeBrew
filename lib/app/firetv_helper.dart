@@ -236,6 +236,34 @@ class FireTvHelper {
     }
   }
 
+  /// Starts or updates a continuous phase-coherent sine tone on Android / Fire TV
+  /// used for antenna alignment feedback. Safe no-op on non-Android platforms.
+  Future<bool> setAntennaTone(double frequencyHz) async {
+    if (!isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('setAntennaTone', {
+            'frequencyHz': frequencyHz,
+          }) ??
+          false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Stops the continuous antenna alignment tone on Android / Fire TV.
+  Future<void> stopAntennaTone() async {
+    if (!isAndroid) return;
+    try {
+      await _channel.invokeMethod<bool>('stopAntennaTone');
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
+    }
+  }
+
   /// Checks TCP reachability to [host] on nasne's WebAPI port (64210) or
   /// UPnP port (64220) in parallel, returning as soon as either connects.
   Future<bool> isNasneReachable(
