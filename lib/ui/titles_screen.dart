@@ -58,8 +58,9 @@
 /// lagged, which made the recording look unrecorded.
 library;
 
-import 'dart:typed_data';
+import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -347,6 +348,249 @@ Future<void> deleteRecordedTitle({
   if (!context.mounted) return;
   showSnack(context, '削除しました');
   onDeleted?.call();
+}
+
+/// Returns whether [title] is eligible for multi-select batch deletion.
+/// Protected titles and actively recording titles are excluded for safety.
+bool canBatchDeleteRecordedTitle(RecordedTitle title) =>
+    !title.protectFlag && !title.recordingFlag;
+
+enum RecordedTitleQuickAction { delete, multiSelect, toggleProtect }
+
+/// Shows the quick action menu for a recorded title row (triggered via long-press,
+/// Fire TV remote select-hold / menu key, or desktop right-click).
+Future<RecordedTitleQuickAction?> showRecordedTitleQuickMenu({
+  required BuildContext context,
+  required RecordedTitle title,
+}) {
+  final isProtected = title.protectFlag;
+  final isRecording = title.recordingFlag;
+  final deleteLabel = isRecording
+      ? '録画を停止して削除'
+      : isProtected
+      ? '保護されているため削除できません'
+      : 'この番組を削除';
+  return showDialog<RecordedTitleQuickAction>(
+    context: context,
+    builder: (dialogContext) => SimpleDialog(
+      title: Text(
+        title.title,
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(fontSize: 16),
+      ),
+      children: [
+        SimpleDialogOption(
+          onPressed: () =>
+              Navigator.of(dialogContext).pop(RecordedTitleQuickAction.delete),
+          child: Row(
+            children: [
+              Icon(
+                isRecording
+                    ? Icons.stop_circle_outlined
+                    : Icons.delete_outline,
+                color: isProtected
+                    ? Theme.of(dialogContext).disabledColor
+                    : Theme.of(dialogContext).colorScheme.error,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  deleteLabel,
+                  style: TextStyle(
+                    color: isProtected
+                        ? Theme.of(dialogContext).disabledColor
+                        : null,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        SimpleDialogOption(
+          onPressed: () => Navigator.of(
+            dialogContext,
+          ).pop(RecordedTitleQuickAction.multiSelect),
+          child: const Row(
+            children: [
+              Icon(Icons.checklist),
+              SizedBox(width: 12),
+              Expanded(child: Text('複数選択して一括削除…')),
+            ],
+          ),
+        ),
+        if (!isRecording)
+          SimpleDialogOption(
+            onPressed: () => Navigator.of(
+              dialogContext,
+            ).pop(RecordedTitleQuickAction.toggleProtect),
+            child: Row(
+              children: [
+                Icon(isProtected ? Icons.lock_open : Icons.lock_outline),
+                const SizedBox(width: 12),
+                Expanded(child: Text(isProtected ? '保護を解除' : '保護する')),
+              ],
+            ),
+          ),
+        SimpleDialogOption(
+          onPressed: () => Navigator.of(dialogContext).pop(),
+          child: const Row(
+            children: [
+              Icon(Icons.close),
+              SizedBox(width: 12),
+              Expanded(child: Text('キャンセル')),
+            ],
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+/// Sequentially deletes multiple recorded titles after a single confirmation,
+/// showing live progress and invalidating each affected nasne once at the end.
+Future<({int deleted, int failed, int protectedSkipped})>
+batchDeleteRecordedTitles({
+  required BuildContext context,
+  required WidgetRef ref,
+  required List<({RegisteredNasne reg, RecordedTitle title})> targets,
+  VoidCallback? onCompleted,
+}) async {
+  final eligible = [
+    for (final item in targets)
+      if (canBatchDeleteRecordedTitle(item.title)) item,
+  ];
+  if (eligible.isEmpty) {
+    if (context.mounted) {
+      showSnack(context, '削除できる番組が選択されていません');
+    }
+    return (deleted: 0, failed: 0, protectedSkipped: 0);
+  }
+
+  final previewLines = <String>[
+    for (final item in eligible.take(5)) '・${item.title.title}',
+    if (eligible.length > 5) 'ほか ${eligible.length - 5} 件',
+  ];
+  final confirmed = await confirmDialog(
+    context,
+    title: '${eligible.length} 件の録画を削除',
+    message:
+        '選択した ${eligible.length} 件の録画を削除しますか？\n'
+        '${previewLines.join('\n')}\n\n'
+        '削除した録画は元に戻せません。',
+    confirmLabel: '${eligible.length} 件を削除',
+  );
+  if (!confirmed || !context.mounted) {
+    return (deleted: 0, failed: 0, protectedSkipped: 0);
+  }
+
+  final container = ProviderScope.containerOf(context, listen: false);
+  final progressNotifier = ValueNotifier<({int done, int total, String title})>(
+    (done: 0, total: eligible.length, title: eligible.first.title.title),
+  );
+  var progressDialogOpen = true;
+  final dialogFuture = showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (dialogContext) => PopScope(
+      canPop: false,
+      child: AlertDialog(
+        title: const Text('録画を削除中…'),
+        content: ValueListenableBuilder<({int done, int total, String title})>(
+          valueListenable: progressNotifier,
+          builder: (_, state, _) => Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('${state.done} / ${state.total} 件完了'),
+              const SizedBox(height: 8),
+              LinearProgressIndicator(
+                value: state.total > 0 ? state.done / state.total : null,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                state.title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(dialogContext).textTheme.bodySmall,
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  ).whenComplete(() => progressDialogOpen = false);
+
+  var deleted = 0;
+  var failed = 0;
+  var protectedSkipped = 0;
+  final affectedRegs = <RegisteredNasne>{};
+
+  try {
+    for (var i = 0; i < eligible.length; i++) {
+      final item = eligible[i];
+      progressNotifier.value = (
+        done: i,
+        total: eligible.length,
+        title: item.title.title,
+      );
+      try {
+        await container
+            .read(deviceServicesProvider(item.reg))
+            .titles
+            .deleteTitle(item.title.id);
+        deleted++;
+        affectedRegs.add(item.reg);
+      } on NasneError catch (e) {
+        container.read(diagLogProvider)(
+          DiagCategory.ui,
+          'batch title delete failed (${item.title.id}): $e',
+        );
+        affectedRegs.add(item.reg);
+        if (e.code == '877') {
+          protectedSkipped++;
+        } else {
+          failed++;
+        }
+      } catch (e) {
+        container.read(diagLogProvider)(
+          DiagCategory.ui,
+          'batch title delete failed (${item.title.id}): $e',
+        );
+        failed++;
+      }
+    }
+    progressNotifier.value = (
+      done: eligible.length,
+      total: eligible.length,
+      title: '一覧を更新しています…',
+    );
+  } finally {
+    if (progressDialogOpen && context.mounted) {
+      Navigator.of(context, rootNavigator: true).pop();
+    }
+    await dialogFuture;
+    progressNotifier.dispose();
+  }
+
+  for (final r in affectedRegs) {
+    container.invalidate(titlesProvider(r));
+    container.invalidate(titleCountsProvider(r));
+  }
+  onCompleted?.call();
+
+  if (context.mounted) {
+    if (failed == 0 && protectedSkipped == 0) {
+      showSnack(context, '$deleted 件の録画を削除しました');
+    } else {
+      final details = <String>[
+        if (protectedSkipped > 0) '保護中 $protectedSkipped 件',
+        if (failed > 0) '失敗 $failed 件',
+      ].join('・');
+      showSnack(context, '$deleted 件を削除しました（$details）');
+    }
+  }
+  return (deleted: deleted, failed: failed, protectedSkipped: protectedSkipped);
 }
 
 /// The protection toggle flow (plan 98), driven by the title
@@ -829,12 +1073,48 @@ class TitlesScreen extends ConsumerStatefulWidget {
 class _TitlesScreenState extends ConsumerState<TitlesScreen> {
   String? _selectedKey;
   String? _selectedSourceId;
+  bool _selectionMode = false;
+  final Set<String> _batchSelectedKeys = <String>{};
   final FocusNode _detailPlayFocusNode = FocusNode(debugLabel: 'titlePlay');
 
   @override
   void dispose() {
     _detailPlayFocusNode.dispose();
     super.dispose();
+  }
+
+  void _enterSelectionMode({String? initialKey}) {
+    setState(() {
+      _selectionMode = true;
+      _batchSelectedKeys.clear();
+      if (initialKey != null) {
+        _batchSelectedKeys.add(initialKey);
+      }
+    });
+  }
+
+  void _exitSelectionMode() {
+    if (!_selectionMode && _batchSelectedKeys.isEmpty) return;
+    setState(() {
+      _selectionMode = false;
+      _batchSelectedKeys.clear();
+    });
+  }
+
+  void _toggleBatchSelection(String key) {
+    setState(() {
+      if (!_batchSelectedKeys.add(key)) {
+        _batchSelectedKeys.remove(key);
+      }
+    });
+  }
+
+  void _setBatchSelection(Set<String> keys) {
+    setState(() {
+      _batchSelectedKeys
+        ..clear()
+        ..addAll(keys);
+    });
   }
 
   @override
@@ -874,6 +1154,12 @@ class _TitlesScreenState extends ConsumerState<TitlesScreen> {
             activeRegs: activeRegs,
             selectedKey: _selectedKey,
             detailPlayFocusNode: _detailPlayFocusNode,
+            selectionMode: _selectionMode,
+            batchSelectedKeys: _batchSelectedKeys,
+            onEnterSelectionMode: _enterSelectionMode,
+            onExitSelectionMode: _exitSelectionMode,
+            onToggleBatchSelection: _toggleBatchSelection,
+            onSetBatchSelection: _setBatchSelection,
             onSelect: (title, owner, showNasneName, twoPane) {
               if (twoPane) {
                 setState(() => _selectedKey = ownedItemKey(owner, title.id));
@@ -920,8 +1206,11 @@ class _TitlesScreenState extends ConsumerState<TitlesScreen> {
                     avatar: const Icon(Icons.dns_outlined, size: 16),
                     label: Text(s.friendlyName),
                     selected: activeDlna?.id == s.id,
-                    onSelected: (_) =>
-                        setState(() => _selectedSourceId = 'dlna:${s.id}'),
+                    onSelected: (_) => setState(() {
+                      _selectedSourceId = 'dlna:${s.id}';
+                      _selectionMode = false;
+                      _batchSelectedKeys.clear();
+                    }),
                   ),
                   const SizedBox(width: 8),
                 ],
@@ -937,24 +1226,49 @@ class _TitlesScreenState extends ConsumerState<TitlesScreen> {
       );
     }
 
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('録画済み'),
-        actions: [
-          if (reg != null && activeDlna == null)
-            IconButton(
-              icon: const Icon(Icons.refresh),
-              tooltip: '更新',
-              onPressed: () {
-                for (final r in activeRegs) {
-                  ref.invalidate(titlesProvider(r));
-                  ref.invalidate(titleCountsProvider(r));
-                }
-              },
-            ),
-        ],
+    final inSelection = _selectionMode && reg != null && activeDlna == null;
+    return PopScope(
+      canPop: !inSelection,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && inSelection) {
+          _exitSelectionMode();
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          leading: inSelection
+              ? IconButton(
+                  icon: const Icon(Icons.close),
+                  tooltip: '選択モードを終了',
+                  onPressed: _exitSelectionMode,
+                )
+              : null,
+          title: Text(
+            inSelection ? '${_batchSelectedKeys.length} 件選択中' : '録画済み',
+          ),
+          actions: [
+            if (reg != null && activeDlna == null && !inSelection)
+              IconButton(
+                key: const ValueKey('titles_multi_select_button'),
+                icon: const Icon(Icons.checklist),
+                tooltip: '複数選択して削除',
+                onPressed: () => _enterSelectionMode(),
+              ),
+            if (reg != null && activeDlna == null)
+              IconButton(
+                icon: const Icon(Icons.refresh),
+                tooltip: '更新',
+                onPressed: () {
+                  for (final r in activeRegs) {
+                    ref.invalidate(titlesProvider(r));
+                    ref.invalidate(titleCountsProvider(r));
+                  }
+                },
+              ),
+          ],
+        ),
+        body: body,
       ),
-      body: body,
     );
   }
 }
@@ -965,6 +1279,12 @@ class _TitleList extends ConsumerStatefulWidget {
     required this.activeRegs,
     required this.selectedKey,
     required this.detailPlayFocusNode,
+    required this.selectionMode,
+    required this.batchSelectedKeys,
+    required this.onEnterSelectionMode,
+    required this.onExitSelectionMode,
+    required this.onToggleBatchSelection,
+    required this.onSetBatchSelection,
     required this.onSelect,
   });
 
@@ -972,6 +1292,12 @@ class _TitleList extends ConsumerStatefulWidget {
   final List<RegisteredNasne> activeRegs;
   final String? selectedKey;
   final FocusNode detailPlayFocusNode;
+  final bool selectionMode;
+  final Set<String> batchSelectedKeys;
+  final void Function({String? initialKey}) onEnterSelectionMode;
+  final VoidCallback onExitSelectionMode;
+  final ValueChanged<String> onToggleBatchSelection;
+  final ValueChanged<Set<String>> onSetBatchSelection;
   final void Function(
     RecordedTitle title,
     RegisteredNasne owner,
@@ -1362,6 +1688,67 @@ class _TitleListState extends ConsumerState<_TitleList> {
       entries = [for (final t in view) _ItemTitleEntry(t)];
     }
 
+    final deletableItems = <({String key, RegisteredNasne reg, RecordedTitle title})>[
+      for (final t in view)
+        if (canBatchDeleteRecordedTitle(t))
+          (
+            key: ownedItemKey(ownerByTitle[t] ?? reg, t.id),
+            reg: ownerByTitle[t] ?? reg,
+            title: t,
+          ),
+    ];
+    final selectedTargets = <({RegisteredNasne reg, RecordedTitle title})>[
+      for (final d in deletableItems)
+        if (widget.batchSelectedKeys.contains(d.key))
+          (reg: d.reg, title: d.title),
+    ];
+    final allVisibleSelected =
+        deletableItems.isNotEmpty &&
+        selectedTargets.length == deletableItems.length;
+
+    Future<void> openQuickMenu(
+      RecordedTitle t,
+      RegisteredNasne owner,
+      String itemKey,
+    ) async {
+      final action = await showRecordedTitleQuickMenu(
+        context: context,
+        title: t,
+      );
+      if (action == null || !mounted) return;
+      switch (action) {
+        case RecordedTitleQuickAction.delete:
+          await deleteRecordedTitle(
+            context: context,
+            ref: ref,
+            reg: owner,
+            title: t,
+          );
+        case RecordedTitleQuickAction.multiSelect:
+          if (canBatchDeleteRecordedTitle(t)) {
+            widget.onEnterSelectionMode(initialKey: itemKey);
+          } else {
+            widget.onEnterSelectionMode();
+            if (mounted) {
+              showSnack(
+                context,
+                t.recordingFlag
+                    ? '録画中の番組は一括削除の対象外です（他の番組を選択できます）'
+                    : '保護中の番組は一括削除の対象外です（他の番組を選択できます）',
+              );
+            }
+          }
+        case RecordedTitleQuickAction.toggleProtect:
+          await setRecordedTitleProtection(
+            context: context,
+            ref: ref,
+            reg: owner,
+            title: t,
+            protect: !t.protectFlag,
+          );
+      }
+    }
+
     return LayoutBuilder(
       builder: (context, constraints) {
         final twoPane = constraints.maxWidth >= twoPaneBreakpoint;
@@ -1390,20 +1777,66 @@ class _TitleListState extends ConsumerState<_TitleList> {
                 final itemKey = ownedItemKey(owner, t.id);
                 final ownerSuffix =
                     isMultiNasne ? ' · ${nasneDisplayLabel(owner)}' : '';
+                final deletable = canBatchDeleteRecordedTitle(t);
+                final isBatchChecked =
+                    widget.selectionMode &&
+                    deletable &&
+                    widget.batchSelectedKeys.contains(itemKey);
+
+                void handleTap() {
+                  if (widget.selectionMode) {
+                    if (deletable) {
+                      widget.onToggleBatchSelection(itemKey);
+                    } else {
+                      showSnack(
+                        context,
+                        t.recordingFlag
+                            ? '録画中の番組は一括削除できません'
+                            : '保護されている番組は一括削除できません',
+                      );
+                    }
+                    return;
+                  }
+                  widget.onSelect(t, owner, isMultiNasne, twoPane);
+                }
+
                 final tile = ListTile(
                   key: indented ? null : ValueKey('title:$itemKey'),
-                  selected: itemKey == widget.selectedKey,
-                  leading: _TitleLeading(reg: owner, title: t),
-                  title: BroadcastTitleLine(
-                    rawTitle: t.title,
-                    maxLines: 2,
-                    darkSurface: Theme.of(context).brightness == Brightness.dark,
+                  selected: widget.selectionMode
+                      ? isBatchChecked
+                      : itemKey == widget.selectedKey,
+                  leading: widget.selectionMode
+                      ? Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            ExcludeFocus(
+                              child: Checkbox(
+                                value: isBatchChecked,
+                                onChanged: deletable
+                                    ? (_) =>
+                                          widget.onToggleBatchSelection(itemKey)
+                                    : null,
+                              ),
+                            ),
+                            _TitleLeading(reg: owner, title: t),
+                          ],
+                        )
+                      : _TitleLeading(reg: owner, title: t),
+                  title: Opacity(
+                    opacity: widget.selectionMode && !deletable ? 0.55 : 1.0,
+                    child: BroadcastTitleLine(
+                      rawTitle: t.title,
+                      maxLines: 2,
+                      darkSurface:
+                          Theme.of(context).brightness == Brightness.dark,
+                    ),
                   ),
                   subtitle: Text(
                     '${t.scheduledStart != null ? formatDateTimeJst(t.scheduledStart!) : ''}'
                     '${t.scheduledDurationSeconds != null ? ' (${formatDurationSeconds(t.scheduledDurationSeconds!)})' : ''}'
                     '${t.channelName != null ? ' ${t.channelName}' : ''}'
-                    '$ownerSuffix',
+                    '$ownerSuffix'
+                    '${widget.selectionMode && !deletable ? (t.recordingFlag ? ' · 録画中（選択不可）' : ' · 保護中（選択不可）') : ''}',
                   ),
                   trailing: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -1421,15 +1854,19 @@ class _TitleListState extends ConsumerState<_TitleList> {
                         ),
                     ],
                   ),
-                  onTap: () => widget.onSelect(t, owner, isMultiNasne, twoPane),
-                  onLongPress: () => deleteRecordedTitle(
-                    context: context,
-                    ref: ref,
-                    reg: owner,
-                    title: t,
-                  ),
+                  onTap: handleTap,
+                  onLongPress: widget.selectionMode
+                      ? handleTap
+                      : () => unawaited(openQuickMenu(t, owner, itemKey)),
                 );
-                if (!indented) return tile;
+                final wrappedTile = _TitleRowActionWrapper(
+                  selectionMode: widget.selectionMode,
+                  onShortActivate: handleTap,
+                  onOpenQuickMenu: () =>
+                      unawaited(openQuickMenu(t, owner, itemKey)),
+                  child: tile,
+                );
+                if (!indented) return wrappedTile;
                 return Padding(
                   key: ValueKey('title:$itemKey'),
                   padding: const EdgeInsets.only(left: 20),
@@ -1442,13 +1879,92 @@ class _TitleListState extends ConsumerState<_TitleList> {
                         ),
                       ),
                     ),
-                    child: tile,
+                    child: wrappedTile,
                   ),
                 );
             }
           },
         );
-        if (!twoPane) return listView;
+        final Widget listSection = widget.selectionMode
+            ? Column(
+                children: [
+                  Material(
+                    color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          FilledButton.icon(
+                            key: const ValueKey('titles_batch_delete_button'),
+                            icon: const Icon(Icons.delete_outline, size: 18),
+                            label: Text('選択を削除 (${selectedTargets.length})'),
+                            style: FilledButton.styleFrom(
+                              backgroundColor: Theme.of(
+                                context,
+                              ).colorScheme.error,
+                              foregroundColor: Theme.of(
+                                context,
+                              ).colorScheme.onError,
+                            ),
+                            onPressed: selectedTargets.isEmpty
+                                ? null
+                                : () => unawaited(
+                                    batchDeleteRecordedTitles(
+                                      context: context,
+                                      ref: ref,
+                                      targets: selectedTargets,
+                                      onCompleted: widget.onExitSelectionMode,
+                                    ),
+                                  ),
+                          ),
+                          OutlinedButton.icon(
+                            key: const ValueKey(
+                              'titles_batch_toggle_all_button',
+                            ),
+                            icon: Icon(
+                              allVisibleSelected
+                                  ? Icons.deselect
+                                  : Icons.select_all,
+                              size: 18,
+                            ),
+                            label: Text(
+                              allVisibleSelected
+                                  ? '全解除'
+                                  : '表示中を全選択 (${deletableItems.length})',
+                            ),
+                            onPressed: deletableItems.isEmpty
+                                ? null
+                                : () {
+                                    if (allVisibleSelected) {
+                                      widget.onSetBatchSelection(const {});
+                                    } else {
+                                      widget.onSetBatchSelection({
+                                        for (final d in deletableItems) d.key,
+                                      });
+                                    }
+                                  },
+                          ),
+                          TextButton(
+                            key: const ValueKey('titles_batch_cancel_button'),
+                            onPressed: widget.onExitSelectionMode,
+                            child: const Text('終了'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const Divider(height: 1),
+                  Expanded(child: listView),
+                ],
+              )
+            : listView;
+        if (!twoPane) return listSection;
         RecordedTitle? selected;
         RegisteredNasne? selectedOwner;
         for (final t in view) {
@@ -1461,7 +1977,7 @@ class _TitleListState extends ConsumerState<_TitleList> {
         }
         return Row(
           children: [
-            Expanded(flex: 5, child: listView),
+            Expanded(flex: 5, child: listSection),
             const VerticalDivider(thickness: 1, width: 1),
             Expanded(
               flex: 6,
@@ -1477,6 +1993,113 @@ class _TitleListState extends ConsumerState<_TitleList> {
           ],
         );
       },
+    );
+  }
+}
+
+/// Wraps a recorded-title row so Fire TV D-pad select-hold (~500ms),
+/// remote Menu key (`contextMenu`), and desktop right-click open the quick
+/// action menu while short presses open the title detail as usual.
+class _TitleRowActionWrapper extends StatefulWidget {
+  const _TitleRowActionWrapper({
+    required this.selectionMode,
+    required this.onShortActivate,
+    required this.onOpenQuickMenu,
+    required this.child,
+  });
+
+  final bool selectionMode;
+  final VoidCallback onShortActivate;
+  final VoidCallback onOpenQuickMenu;
+  final Widget child;
+
+  @override
+  State<_TitleRowActionWrapper> createState() => _TitleRowActionWrapperState();
+}
+
+class _TitleRowActionWrapperState extends State<_TitleRowActionWrapper> {
+  static const Duration _holdDuration = Duration(milliseconds: 500);
+
+  Timer? _holdTimer;
+  bool _holdingActivateKey = false;
+  bool _longPressFired = false;
+
+  void _cancelHold() {
+    _holdTimer?.cancel();
+    _holdTimer = null;
+    _holdingActivateKey = false;
+    _longPressFired = false;
+  }
+
+  @override
+  void dispose() {
+    _cancelHold();
+    super.dispose();
+  }
+
+  bool _isActivateKey(LogicalKeyboardKey key) =>
+      key == LogicalKeyboardKey.select ||
+      key == LogicalKeyboardKey.enter ||
+      key == LogicalKeyboardKey.gameButtonA;
+
+  bool _isMenuKey(LogicalKeyboardKey key) =>
+      key == LogicalKeyboardKey.contextMenu ||
+      key == LogicalKeyboardKey.f10 ||
+      key == LogicalKeyboardKey.keyM;
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    final key = event.logicalKey;
+    if (_isMenuKey(key)) {
+      if (event is KeyDownEvent && !widget.selectionMode) {
+        _cancelHold();
+        widget.onOpenQuickMenu();
+      }
+      return KeyEventResult.handled;
+    }
+    if (widget.selectionMode || !_isActivateKey(key)) {
+      return KeyEventResult.ignored;
+    }
+    if (event is KeyDownEvent) {
+      if (_holdingActivateKey) return KeyEventResult.handled;
+      _holdingActivateKey = true;
+      _longPressFired = false;
+      _holdTimer?.cancel();
+      _holdTimer = Timer(_holdDuration, () {
+        if (!mounted || !_holdingActivateKey) return;
+        _longPressFired = true;
+        widget.onOpenQuickMenu();
+      });
+      return KeyEventResult.handled;
+    }
+    if (event is KeyRepeatEvent) {
+      return KeyEventResult.handled;
+    }
+    if (event is KeyUpEvent) {
+      final wasHolding = _holdingActivateKey;
+      final fired = _longPressFired;
+      _cancelHold();
+      if (wasHolding && !fired) {
+        widget.onShortActivate();
+      }
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Focus(
+      skipTraversal: true,
+      canRequestFocus: false,
+      onFocusChange: (focused) {
+        if (!focused) _cancelHold();
+      },
+      onKeyEvent: _handleKeyEvent,
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onSecondaryTap: widget.selectionMode ? null : widget.onOpenQuickMenu,
+        child: widget.child,
+      ),
     );
   }
 }
