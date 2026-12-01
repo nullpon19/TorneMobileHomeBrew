@@ -3207,8 +3207,11 @@ class PlayerScreen extends ConsumerStatefulWidget {
   /// Called when live playback fails to start (e.g. 45s timeout) after the
   /// upstream stream has been suspended so the error view can display a
   /// concrete two-stage cause diagnosis (network/B-CAS/tuner/antenna BER).
-  final Future<LiveFailureDiagnosis?> Function(LiveChannel? channel)?
-      onDiagnoseLiveStartFailure;
+  final Future<LiveFailureDiagnosis?> Function(
+    LiveChannel? channel, {
+    void Function(String statusText)? onProgress,
+    bool Function()? isCancelled,
+  })? onDiagnoseLiveStartFailure;
 
   /// Builds the replacement [PlayerScreen] when switching to a recording channel.
   final Future<Widget> Function(LiveChannel target)?
@@ -3578,7 +3581,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   );
   LiveFailureDiagnosis? _liveDiagnosis;
   bool _diagnosingLiveFailure = false;
+  String? _liveDiagnosisProgress;
   int _liveDiagnosisSeq = 0;
+  Future<void>? _activeDiagnosisFuture;
   final FocusNode _nextPlayNowFocusNode = FocusNode(
     debugLabel: 'nextEpPlayNow',
   );
@@ -4958,6 +4963,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
+  Future<void> _cancelActiveLiveDiagnosis() async {
+    _liveDiagnosisSeq++;
+    final pending = _activeDiagnosisFuture;
+    if (pending != null) {
+      try {
+        await pending.timeout(const Duration(seconds: 3));
+      } catch (_) {}
+    }
+  }
+
   Future<void> _runLiveStartFailureDiagnosis({
     Future<void>? waitForUpstreamStop,
     bool refocusDiagnoseButton = false,
@@ -4967,40 +4982,64 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     final seq = ++_liveDiagnosisSeq;
-    setState(() => _diagnosingLiveFailure = true);
-    if (waitForUpstreamStop != null) {
-      try {
-        await waitForUpstreamStop;
-      } catch (_) {}
-    }
-    if (!mounted || _error == null || seq != _liveDiagnosisSeq) return;
-    LiveFailureDiagnosis? result;
-    try {
-      result = await diagnose(_activeLiveChannel);
-    } catch (e) {
-      _diag(DiagCategory.playback, 'player: live failure diagnosis failed: $e');
-    }
-    if (!mounted || _error == null || seq != _liveDiagnosisSeq) return;
     setState(() {
-      _diagnosingLiveFailure = false;
-      if (result != null) {
-        _liveDiagnosis = result;
-      }
+      _diagnosingLiveFailure = true;
+      _liveDiagnosisProgress = null;
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _error == null) return;
-      if (refocusDiagnoseButton && _errorDiagnoseFocusNode.canRequestFocus) {
-        _errorDiagnoseFocusNode.requestFocus();
-      } else if (!_errorRetryFocusNode.hasFocus &&
-          !_errorDiagnoseFocusNode.hasFocus &&
-          !_errorBackFocusNode.hasFocus) {
-        if (_errorRetryFocusNode.canRequestFocus) {
-          _errorRetryFocusNode.requestFocus();
-        } else if (_errorBackFocusNode.canRequestFocus) {
-          _errorBackFocusNode.requestFocus();
+    final runFuture = () async {
+      if (waitForUpstreamStop != null) {
+        try {
+          await waitForUpstreamStop;
+        } catch (_) {}
+      }
+      if (!mounted || _error == null || seq != _liveDiagnosisSeq) return;
+      LiveFailureDiagnosis? result;
+      try {
+        result = await diagnose(
+          _activeLiveChannel,
+          onProgress: (statusText) {
+            if (!mounted || _error == null || seq != _liveDiagnosisSeq) return;
+            setState(() => _liveDiagnosisProgress = statusText);
+          },
+          isCancelled: () => !mounted || _error == null || seq != _liveDiagnosisSeq,
+        );
+      } catch (e) {
+        _diag(
+          DiagCategory.playback,
+          'player: live failure diagnosis failed: $e',
+        );
+      }
+      if (!mounted || _error == null || seq != _liveDiagnosisSeq) return;
+      setState(() {
+        _diagnosingLiveFailure = false;
+        _liveDiagnosisProgress = null;
+        if (result != null) {
+          _liveDiagnosis = result;
         }
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _error == null) return;
+        if (refocusDiagnoseButton && _errorDiagnoseFocusNode.canRequestFocus) {
+          _errorDiagnoseFocusNode.requestFocus();
+        } else if (!_errorRetryFocusNode.hasFocus &&
+            !_errorDiagnoseFocusNode.hasFocus &&
+            !_errorBackFocusNode.hasFocus) {
+          if (_errorRetryFocusNode.canRequestFocus) {
+            _errorRetryFocusNode.requestFocus();
+          } else if (_errorBackFocusNode.canRequestFocus) {
+            _errorBackFocusNode.requestFocus();
+          }
+        }
+      });
+    }();
+    _activeDiagnosisFuture = runFuture;
+    try {
+      await runFuture;
+    } finally {
+      if (identical(_activeDiagnosisFuture, runFuture)) {
+        _activeDiagnosisFuture = null;
       }
-    });
+    }
   }
 
   void _setStartError(String error, {bool allowAfterConflict = false}) {
@@ -5018,6 +5057,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _error = error;
       _liveDiagnosis = null;
       _diagnosingLiveFailure = false;
+      _liveDiagnosisProgress = null;
     });
     if (widget.live &&
         widget.onDiagnoseLiveStartFailure != null &&
@@ -5046,7 +5086,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _sessionPermanentlyStopped) {
       return;
     }
-    _liveDiagnosisSeq++;
+    await _cancelActiveLiveDiagnosis();
+    if (!mounted ||
+        _conflictHandled ||
+        _switchingChannel ||
+        _sessionPermanentlyStopped) {
+      return;
+    }
     _watchdog?.cancel();
     _stopPreBufferPoller();
     _stopStartupTraceTimer();
@@ -5076,6 +5122,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _error = null;
       _liveDiagnosis = null;
       _diagnosingLiveFailure = false;
+      _liveDiagnosisProgress = null;
       _resuming = false;
       _playing = false;
       _playingNow = false;
@@ -7717,6 +7764,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (_exitingPlayback || !mounted) return;
     _exitingPlayback = true;
     _exitConfirmOpen = false;
+    await _cancelActiveLiveDiagnosis();
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel().catchError((_) {}));
     }
@@ -7789,6 +7837,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // stop — always run, whichever exit path got here.
     runTeardownSteps(
       [
+        (name: 'live diagnosis', run: () => _liveDiagnosisSeq++),
         (name: 'watchdog', run: () => _watchdog?.cancel()),
         (name: 'startup trace timer', run: () => _stopStartupTraceTimer()),
         (
@@ -10651,23 +10700,38 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                         ),
                         const SizedBox(height: 10),
                         if (_diagnosingLiveFailure)
-                          const Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: Colors.amberAccent,
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 560),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.amberAccent,
+                                  ),
                                 ),
-                              ),
-                              SizedBox(width: 10),
-                              Text(
-                                '原因・受信状態を診断しています…',
-                                style: TextStyle(color: Colors.white70),
-                              ),
-                            ],
+                                const SizedBox(width: 10),
+                                Flexible(
+                                  child: Text(
+                                    _liveDiagnosisProgress ??
+                                        '原因・受信状態を診断しています…',
+                                    key: const ValueKey(
+                                      'live_failure_diagnosis_progress',
+                                    ),
+                                    style: const TextStyle(
+                                      color: Colors.white70,
+                                      fontFeatures: [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                    textAlign: TextAlign.center,
+                                  ),
+                                ),
+                              ],
+                            ),
                           )
                         else if (_liveDiagnosis != null)
                           ConstrainedBox(
@@ -11715,7 +11779,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      '回線が不安定です',
+                      '受信・回線が不安定です',
                       style: TextStyle(
                         color: Colors.amberAccent,
                         fontSize: 14,
@@ -11727,7 +11791,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               ),
               const SizedBox(height: 6),
               const Text(
-                '裏録画による「録画タイムシフト」に切り替えると、途切れた区間を欠けずに補充できます。',
+                '回線の途切れが原因の場合、裏録画の「録画タイムシフト」に切り替えると欠けずに補充できます（※アンテナ受信不良時は録画側も途切れます）。',
                 style: TextStyle(color: Colors.white, fontSize: 13),
               ),
               const SizedBox(height: 4),
@@ -11897,9 +11961,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   Widget _buildReconnectPill({required bool belowCornerNotice}) {
     final aheadSec = math.max(_bufferedAheadSeconds, _bufferDeltaSeconds).floor();
-    final label = aheadSec >= 1
-        ? '回線再接続中…（バッファ残 ${_formatShortDurationSeconds(aheadSec)}）'
-        : '回線再接続中…';
+    final showRemainingBuffer = _playingNow && !_buffering && aheadSec >= 1;
+    final baseLabel = widget.live ? '映像を再接続中…' : '再接続中…';
+    final label = showRemainingBuffer
+        ? '$baseLabel（バッファ残 ${_formatShortDurationSeconds(aheadSec)}）'
+        : baseLabel;
     return Positioned(
       top: belowCornerNotice ? 52 : 16,
       right: 20,

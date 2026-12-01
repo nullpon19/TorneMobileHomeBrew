@@ -5,9 +5,11 @@
 /// B-CAS card errors, and tuner contention from broadcast reception problems.
 ///
 /// Stage 2 (only when nasne is reachable, B-CAS is OK, and the tuner is idle)
-/// measures real-time physical antenna level and BER via
-/// `/status/channelPhysicalInfoGetStart` -> `Get` -> `Stop` (guaranteed in
-/// `finally`), gracefully falling back to Stage 1 if unsupported or busy.
+/// measures real-time physical antenna level and BER across multiple samples
+/// via `/status/channelPhysicalInfoGetStart` -> `Get` (x N) -> `Stop`
+/// (guaranteed in `finally`), catching wind/weather fluctuations as well as
+/// persistently weak reception, and gracefully falling back to Stage 1 if
+/// unsupported or busy.
 library;
 
 import '../endpoints.dart';
@@ -26,6 +28,38 @@ enum LiveFailureCause {
   streamNoData,
 }
 
+/// Real-time progress snapshot emitted during multi-sample antenna probing.
+class AntennaProbeProgress {
+  const AntennaProbeProgress({
+    required this.sampleIndex,
+    required this.totalSamples,
+    required this.physicalChannelLabel,
+    required this.antennaLevel,
+    required this.maxAntennaLevel,
+    required this.minLevelSoFar,
+    required this.maxLevelSoFar,
+    this.ber,
+  });
+
+  final int sampleIndex;
+  final int totalSamples;
+  final String physicalChannelLabel;
+  final int antennaLevel;
+  final int maxAntennaLevel;
+  final int minLevelSoFar;
+  final int maxLevelSoFar;
+  final double? ber;
+
+  /// Human-readable single-line live status shown beside the spinner.
+  String get formattedStatus {
+    final rangeNote = sampleIndex >= 2 && minLevelSoFar != maxLevelSoFar
+        ? '（$minLevelSoFar〜$maxLevelSoFar）'
+        : '';
+    return '受信状態を計測しています… ($sampleIndex/$totalSamples) '
+        '$physicalChannelLabel・レベル $antennaLevel/$maxAntennaLevel$rangeNote';
+  }
+}
+
 /// Real-time tuner reception snapshot from `/status/channelPhysicalInfoGet`.
 class AntennaMeasurement {
   const AntennaMeasurement({
@@ -35,6 +69,11 @@ class AntennaMeasurement {
     required this.maxAntennaLevel,
     this.ber,
     this.strength,
+    this.minAntennaLevel,
+    this.maxMeasuredAntennaLevel,
+    this.maxBer,
+    this.sampleCount = 1,
+    this.levelSamples = const [],
   });
 
   /// WebAPI broadcastingType: 2 = terrestrial (DTTB), 3 = BS, 4 = CS.
@@ -43,37 +82,74 @@ class AntennaMeasurement {
   /// Human-readable physical channel label (e.g. `UHF 48`, `BS TP 15`).
   final String physicalChannelLabel;
 
-  /// Measured antenna level (`0..80` for terrestrial, `0..60` for BS/CS).
+  /// Latest measured antenna level (`0..80` for terrestrial, `0..60` for BS/CS).
   final int antennaLevel;
 
   /// Maximum scale (`80` for terrestrial, `60` for BS/CS).
   final int maxAntennaLevel;
 
-  /// Measured bit error rate (`0.0` is error-free; `>= 1e-3` indicates severe
-  /// corruption / demodulation breakdown).
+  /// Latest measured bit error rate (`0.0` is error-free; `>= 1e-3` indicates
+  /// severe corruption / demodulation breakdown).
   final double? ber;
 
   /// Optional raw signal strength reported by nasne.
   final int? strength;
 
-  /// Whether the signal level or bit error rate is poor enough to break live
-  /// demodulation/streaming.
+  /// Lowest level observed across multi-sample measurement (defaults to
+  /// [antennaLevel] for single-sample readings).
+  final int? minAntennaLevel;
+
+  /// Highest level observed across multi-sample measurement (defaults to
+  /// [antennaLevel] for single-sample readings).
+  final int? maxMeasuredAntennaLevel;
+
+  /// Worst (maximum) bit error rate observed across samples.
+  final double? maxBer;
+
+  /// Number of valid physical readings aggregated into this measurement.
+  final int sampleCount;
+
+  /// Sequence of antenna levels observed during probing.
+  final List<int> levelSamples;
+
+  int get minLevel => minAntennaLevel ?? antennaLevel;
+
+  int get maxLevel => maxMeasuredAntennaLevel ?? antennaLevel;
+
+  double? get worstBer => maxBer ?? ber;
+
+  int get levelSwing => maxLevel - minLevel;
+
+  /// True when multi-sample probing detected rapid wide signal swings
+  /// (e.g. strong wind shaking a roof antenna between 61 and 24).
+  bool get isUnstableFluctuation => sampleCount >= 2 && levelSwing >= 15;
+
+  /// Whether the signal level, swing, or bit error rate is poor enough to
+  /// break live demodulation/streaming.
   bool get isPoorSignal {
-    if (ber != null && ber! >= 1e-3) return true;
+    final peakBer = worstBer;
+    if (peakBer != null && peakBer >= 1e-3) return true;
+    if (isUnstableFluctuation) return true;
     if (broadcastingType == 2) {
-      return antennaLevel <= 38;
+      return minLevel <= 38;
     }
-    return antennaLevel <= 25;
+    return minLevel <= 25;
   }
 
   /// Compact user-facing summary of the measured reception metrics.
   String get formattedSummary {
-    final levelText = '受信レベル $antennaLevel/$maxAntennaLevel';
-    if (ber == null) {
+    final hasRange = sampleCount >= 2 && minLevel != maxLevel;
+    final swingTag = isUnstableFluctuation ? '（変動大）' : '';
+    final levelText = hasRange
+        ? '受信レベル $minLevel〜$maxLevel/$maxAntennaLevel$swingTag'
+        : '受信レベル $antennaLevel/$maxAntennaLevel';
+    final peakBer = worstBer;
+    if (peakBer == null) {
       return '$physicalChannelLabel・$levelText';
     }
-    final berPct = (ber! * 100.0).toStringAsFixed(2);
-    return '$physicalChannelLabel・$levelText・エラー率(BER) $berPct%';
+    final berPct = (peakBer * 100.0).toStringAsFixed(2);
+    final berLabel = hasRange ? '最大エラー率(BER)' : 'エラー率(BER)';
+    return '$physicalChannelLabel・$levelText・$berLabel $berPct%';
   }
 }
 
@@ -148,10 +224,19 @@ LiveFailureDiagnosis buildNetworkUnreachableDiagnosis({
 LiveFailureDiagnosis buildAntennaMeasurementDiagnosis(
   AntennaMeasurement measurement,
 ) {
+  final normalHint = measurement.broadcastingType == 2
+      ? '目安: レベル 45 以上・BER 0.01% 未満'
+      : '目安: レベル 35 以上・BER 0.01% 未満';
+  if (measurement.isUnstableFluctuation) {
+    return LiveFailureDiagnosis(
+      cause: LiveFailureCause.antennaSignalPoor,
+      headline: 'アンテナの受信状態が激しく変動しているため再生できませんでした',
+      guidance:
+          '強風や天候、アンテナ・ブースター・配線の影響で受信レベルが大きく上下しています（$normalHint）。他チャンネル（BS 等）で映るかもお試しください。',
+      measurement: measurement,
+    );
+  }
   if (measurement.isPoorSignal) {
-    final normalHint = measurement.broadcastingType == 2
-        ? '目安: レベル 45 以上・BER 0.01% 未満'
-        : '目安: レベル 35 以上・BER 0.01% 未満';
     return LiveFailureDiagnosis(
       cause: LiveFailureCause.antennaSignalPoor,
       headline: 'アンテナの受信状態が不安定なため再生できませんでした',
@@ -176,7 +261,9 @@ class LiveStartDiagnosticsService {
     required this.authed,
     this.delay = _defaultDelay,
     this.tunerReleaseDelay = const Duration(milliseconds: 400),
-    this.antennaSettleDelay = const Duration(milliseconds: 1300),
+    this.antennaSettleDelay = const Duration(milliseconds: 1000),
+    this.sampleCount = 6,
+    this.sampleInterval = const Duration(milliseconds: 1000),
   });
 
   final WebApiTransport plain;
@@ -184,14 +271,40 @@ class LiveStartDiagnosticsService {
   final Future<void> Function(Duration) delay;
   final Duration tunerReleaseDelay;
   final Duration antennaSettleDelay;
+  final int sampleCount;
+  final Duration sampleInterval;
 
   static Future<void> _defaultDelay(Duration d) => Future<void>.delayed(d);
+
+  Future<bool> _cancellableDelay(
+    Duration duration,
+    bool Function()? isCancelled,
+  ) async {
+    if (duration <= Duration.zero) {
+      return isCancelled?.call() != true;
+    }
+    if (isCancelled == null) {
+      await delay(duration);
+      return true;
+    }
+    const step = Duration(milliseconds: 100);
+    var remaining = duration;
+    while (remaining > Duration.zero) {
+      if (isCancelled()) return false;
+      final slice = remaining > step ? step : remaining;
+      await delay(slice);
+      remaining -= slice;
+    }
+    return !isCancelled();
+  }
 
   Future<LiveFailureDiagnosis> diagnose({
     required LiveChannel? channel,
     required bool tailscaleRelevant,
     required bool vpnActive,
     List<Channel>? knownChannels,
+    void Function(AntennaProbeProgress progress)? onAntennaProgress,
+    bool Function()? isCancelled,
   }) async {
     // Stage 1: Lightweight reachability + B-CAS + recording status check.
     Map<String, dynamic> boxStatus;
@@ -205,6 +318,14 @@ class LiveStartDiagnosticsService {
       return buildNetworkUnreachableDiagnosis(
         tailscaleRelevant: tailscaleRelevant,
         vpnActive: vpnActive,
+      );
+    }
+
+    if (isCancelled?.call() == true) {
+      return const LiveFailureDiagnosis(
+        cause: LiveFailureCause.streamNoData,
+        headline: '診断を中断しました',
+        guidance: '',
       );
     }
 
@@ -253,12 +374,16 @@ class LiveStartDiagnosticsService {
       );
     }
 
-    // Stage 2: Real-time antenna level & BER measurement (only when tuner is
-    // free and physical channel metadata is available).
-    if (channel != null && authed.tokenProvider != null) {
+    // Stage 2: Multi-sample real-time antenna level & BER measurement (only
+    // when tuner is free and physical channel metadata is available).
+    if (channel != null &&
+        authed.tokenProvider != null &&
+        isCancelled?.call() != true) {
       final measurement = await _measureAntennaSignal(
         channel: channel,
         knownChannels: knownChannels,
+        onProgress: onAntennaProgress,
+        isCancelled: isCancelled,
       );
       if (measurement != null) {
         return buildAntennaMeasurementDiagnosis(measurement);
@@ -277,6 +402,8 @@ class LiveStartDiagnosticsService {
   Future<AntennaMeasurement?> _measureAntennaSignal({
     required LiveChannel channel,
     List<Channel>? knownChannels,
+    void Function(AntennaProbeProgress progress)? onProgress,
+    bool Function()? isCancelled,
   }) async {
     final bType = liveDiagnosticsBroadcastingType(channel.bandId);
     if (bType == null) return null;
@@ -287,17 +414,25 @@ class LiveStartDiagnosticsService {
       knownChannels: knownChannels,
     );
     if (physicalValue == null || physicalValue.isEmpty) return null;
+    if (isCancelled?.call() == true) return null;
 
     final paramKey = bType == 2 ? 'freqChannelNo' : 'tp';
     final params = <String, String>{
       'broadcastingType': '$bType',
       paramKey: physicalValue,
     };
+    final maxScale = bType == 2 ? 80 : 60;
+    final label = bType == 2
+        ? (physicalValue.startsWith('C')
+              ? 'CATV ${physicalValue.substring(1)}'
+              : 'UHF $physicalValue')
+        : '${bType == 3 ? 'BS' : 'CS'} TP $physicalValue';
 
-    if (tunerReleaseDelay > Duration.zero) {
-      await delay(tunerReleaseDelay);
+    if (!await _cancellableDelay(tunerReleaseDelay, isCancelled)) {
+      return null;
     }
 
+    final totalSamples = sampleCount < 1 ? 1 : sampleCount;
     var started = false;
     try {
       await authed.postJson(
@@ -305,44 +440,92 @@ class LiveStartDiagnosticsService {
         form: params,
       );
       started = true;
-      if (antennaSettleDelay > Duration.zero) {
-        await delay(antennaSettleDelay);
+
+      final samples = <int>[];
+      int? minLevel;
+      int? maxLevel;
+      double? lastBer;
+      double? worstBer;
+      int? lastStrength;
+
+      for (var i = 0; i < totalSamples; i++) {
+        final waitDur = i == 0 ? antennaSettleDelay : sampleInterval;
+        if (!await _cancellableDelay(waitDur, isCancelled)) {
+          return null;
+        }
+        try {
+          final info = await plain.getJson(
+            WebApiEndpoints.channelPhysicalInfoGet,
+            params: params,
+            timeoutOverride: const Duration(seconds: 4),
+            maxAttempts: 1,
+          );
+          if (isCancelled?.call() == true) return null;
+          final level = optInt(info, 'antennaLevel');
+          if (level == null) continue;
+          final berRaw = info['BER'];
+          final ber = berRaw is num
+              ? berRaw.toDouble()
+              : (berRaw is String ? double.tryParse(berRaw) : null);
+          final strength = optInt(info, 'strength');
+
+          samples.add(level);
+          minLevel = minLevel == null || level < minLevel ? level : minLevel;
+          maxLevel = maxLevel == null || level > maxLevel ? level : maxLevel;
+          if (ber != null) {
+            lastBer = ber;
+            if (worstBer == null || ber > worstBer) {
+              worstBer = ber;
+            }
+          }
+          if (strength != null) {
+            lastStrength = strength;
+          }
+          onProgress?.call(
+            AntennaProbeProgress(
+              sampleIndex: i + 1,
+              totalSamples: totalSamples,
+              physicalChannelLabel: label,
+              antennaLevel: level,
+              maxAntennaLevel: maxScale,
+              minLevelSoFar: minLevel,
+              maxLevelSoFar: maxLevel,
+              ber: ber,
+            ),
+          );
+        } catch (_) {
+          // Single-sample failure is non-fatal if other samples succeed.
+        }
       }
-      final info = await plain.getJson(
-        WebApiEndpoints.channelPhysicalInfoGet,
-        params: params,
-        timeoutOverride: const Duration(seconds: 4),
-        maxAttempts: 1,
-      );
-      final level = optInt(info, 'antennaLevel');
-      if (level == null) return null;
-      final berRaw = info['BER'];
-      final ber = berRaw is num
-          ? berRaw.toDouble()
-          : (berRaw is String ? double.tryParse(berRaw) : null);
-      final strength = optInt(info, 'strength');
-      final label = bType == 2
-          ? (physicalValue.startsWith('C')
-                ? 'CATV ${physicalValue.substring(1)}'
-                : 'UHF $physicalValue')
-          : '${bType == 3 ? 'BS' : 'CS'} TP $physicalValue';
+
+      if (samples.isEmpty || isCancelled?.call() == true) {
+        return null;
+      }
+
       return AntennaMeasurement(
         broadcastingType: bType,
         physicalChannelLabel: label,
-        antennaLevel: level,
-        maxAntennaLevel: bType == 2 ? 80 : 60,
-        ber: ber,
-        strength: strength,
+        antennaLevel: samples.last,
+        maxAntennaLevel: maxScale,
+        ber: lastBer,
+        strength: lastStrength,
+        minAntennaLevel: minLevel,
+        maxMeasuredAntennaLevel: maxLevel,
+        maxBer: worstBer,
+        sampleCount: samples.length,
+        levelSamples: List.unmodifiable(samples),
       );
     } catch (_) {
       return null;
     } finally {
       if (started) {
         try {
-          await authed.postJson(
-            WebApiEndpoints.channelPhysicalInfoGetStop,
-            form: params,
-          );
+          await authed
+              .postJson(
+                WebApiEndpoints.channelPhysicalInfoGetStop,
+                form: params,
+              )
+              .timeout(const Duration(seconds: 3));
         } catch (_) {}
       }
     }

@@ -36,6 +36,7 @@ void main() {
   LiveStartDiagnosticsService buildService(
     MockClient client, {
     bool withAuth = true,
+    int sampleCount = 1,
   }) {
     return LiveStartDiagnosticsService(
       plain: WebApiTransport('192.0.2.10', client: client),
@@ -47,6 +48,8 @@ void main() {
       delay: noDelay,
       tunerReleaseDelay: Duration.zero,
       antennaSettleDelay: Duration.zero,
+      sampleCount: sampleCount,
+      sampleInterval: Duration.zero,
     );
   }
 
@@ -400,13 +403,174 @@ void main() {
       expect(res.cause, LiveFailureCause.streamNoData);
       expect(res.measurement, isNull);
     });
+
+    test('multi-sample probing catches 61<->24 wind swings and reports live progress', () async {
+      final readings = [
+        (level: 61, ber: 0.0),
+        (level: 28, ber: 0.0150),
+        (level: 60, ber: 0.0),
+        (level: 24, ber: 0.0221),
+        (level: 61, ber: 0.0),
+        (level: 30, ber: 0.0110),
+      ];
+      var sampleIdx = 0;
+      var stopCalls = 0;
+      final client = MockClient((req) async {
+        if (req.url.path == '/status/boxStatusListGet') {
+          return http.Response(
+            jsonEncode({
+              'errorcode': 0,
+              'BCASCardInsertStatus': {'status': 1},
+              'tvTimerInfoStatus': {'nowId': ''},
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/status/dtcpipClientListGet') {
+          return http.Response(jsonEncode({'errorcode': 0, 'number': 0}), 200);
+        }
+        if (req.url.path == '/status/channelListGet') {
+          return http.Response(
+            jsonEncode({
+              'errorcode': 0,
+              'channel': [
+                {
+                  'networkId': 0x7ed0,
+                  'transportStreamId': 0x7ed0,
+                  'serviceId': 0x4800,
+                  'serviceType': 1,
+                  'channelNumber': 11,
+                  'serviceName': 'CH1',
+                  'freqChannelNo': '35',
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/status/channelPhysicalInfoGetStart') {
+          return http.Response(jsonEncode({'errorcode': 0}), 200);
+        }
+        if (req.url.path == '/status/channelPhysicalInfoGet') {
+          final r = readings[sampleIdx++];
+          return http.Response(
+            jsonEncode({
+              'errorcode': 0,
+              'antennaLevel': r.level,
+              'BER': r.ber,
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/status/channelPhysicalInfoGetStop') {
+          stopCalls++;
+          return http.Response(jsonEncode({'errorcode': 0}), 200);
+        }
+        return http.Response('{"errorcode":100}', 200);
+      });
+      final progressStatuses = <String>[];
+      final service = buildService(client, sampleCount: 6);
+      final res = await service.diagnose(
+        channel: dttbChannel,
+        tailscaleRelevant: false,
+        vpnActive: false,
+        onAntennaProgress: (p) => progressStatuses.add(p.formattedStatus),
+      );
+      expect(stopCalls, 1);
+      expect(progressStatuses.length, 6);
+      expect(progressStatuses.first, contains('(1/6)'));
+      expect(progressStatuses[1], contains('（28〜61）'));
+      expect(res.cause, LiveFailureCause.antennaSignalPoor);
+      expect(res.headline, contains('激しく変動'));
+      expect(res.measurement!.isUnstableFluctuation, isTrue);
+      expect(res.measurement!.minLevel, 24);
+      expect(res.measurement!.maxLevel, 61);
+      expect(
+        res.measurement!.formattedSummary,
+        'UHF 35・受信レベル 24〜61/80（変動大）・最大エラー率(BER) 2.21%',
+      );
+    });
+
+    test('cancelling mid-probe stops early and still invokes Stop', () async {
+      var getCalls = 0;
+      var stopCalls = 0;
+      var cancelled = false;
+      final client = MockClient((req) async {
+        if (req.url.path == '/status/boxStatusListGet') {
+          return http.Response(
+            jsonEncode({
+              'errorcode': 0,
+              'BCASCardInsertStatus': {'status': 1},
+              'tvTimerInfoStatus': {'nowId': ''},
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/status/dtcpipClientListGet') {
+          return http.Response(jsonEncode({'errorcode': 0, 'number': 0}), 200);
+        }
+        if (req.url.path == '/status/channelListGet') {
+          return http.Response(
+            jsonEncode({
+              'errorcode': 0,
+              'channel': [
+                {
+                  'networkId': 0x7ed0,
+                  'transportStreamId': 0x7ed0,
+                  'serviceId': 0x4800,
+                  'serviceType': 1,
+                  'channelNumber': 11,
+                  'serviceName': 'CH1',
+                  'freqChannelNo': '35',
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/status/channelPhysicalInfoGetStart') {
+          return http.Response(jsonEncode({'errorcode': 0}), 200);
+        }
+        if (req.url.path == '/status/channelPhysicalInfoGet') {
+          getCalls++;
+          return http.Response(
+            jsonEncode({'errorcode': 0, 'antennaLevel': 61, 'BER': 0.0}),
+            200,
+          );
+        }
+        if (req.url.path == '/status/channelPhysicalInfoGetStop') {
+          stopCalls++;
+          return http.Response(jsonEncode({'errorcode': 0}), 200);
+        }
+        return http.Response('{"errorcode":100}', 200);
+      });
+      final service = buildService(client, sampleCount: 6);
+      await service.diagnose(
+        channel: dttbChannel,
+        tailscaleRelevant: false,
+        vpnActive: false,
+        onAntennaProgress: (p) {
+          if (p.sampleIndex >= 2) cancelled = true;
+        },
+        isCancelled: () => cancelled,
+      );
+      expect(getCalls, 2);
+      expect(stopCalls, 1);
+    });
   });
 
   group('PlayerScreen live diagnostics & TV chase suggestion contracts', () {
-    test('uses Icons.history instead of Icons.timelapse and wires TV focus & PopScope', () {
+    test('uses Icons.history, neutral reconnect pill, live progress, and TV focus', () {
       final src = File('lib/ui/player_screen.dart').readAsStringSync();
       expect(src, isNot(contains('Icons.timelapse')));
+      expect(src, isNot(contains('回線再接続中')));
+      expect(src, isNot(contains("'回線が不安定です'")));
       expect(src, contains('Icons.history'));
+      expect(src, contains("'映像を再接続中…'"));
+      expect(src, contains("'受信・回線が不安定です'"));
+      expect(src, contains('_playingNow && !_buffering && aheadSec >= 1'));
+      expect(src, contains('live_failure_diagnosis_progress'));
+      expect(src, contains('_cancelActiveLiveDiagnosis()'));
       expect(src, contains('_focusChaseSuggestionBannerIfVisible()'));
       expect(src, contains('_dismissChaseSuggestionBanner(fromBackKey: true)'));
       expect(src, contains('live_failure_diagnosis_box'));

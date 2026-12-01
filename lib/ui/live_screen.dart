@@ -2406,7 +2406,11 @@ Widget _buildLivePlayerScreen({
       channel,
       multiNasneRegs: multiNasneRegs,
     ),
-    onDiagnoseLiveStartFailure: (activeChannel) async {
+    onDiagnoseLiveStartFailure: (
+      activeChannel, {
+      void Function(String statusText)? onProgress,
+      bool Function()? isCancelled,
+    }) async {
       final helper = container.read(fireTvHelperProvider);
       var tailscaleRelevant = isTailscaleIpv4Address(reg.host);
       var vpnActive = false;
@@ -2431,6 +2435,10 @@ Widget _buildLivePlayerScreen({
         channel: activeChannel ?? channel,
         tailscaleRelevant: tailscaleRelevant,
         vpnActive: vpnActive,
+        onAntennaProgress: onProgress == null
+            ? null
+            : (p) => onProgress(p.formattedStatus),
+        isCancelled: isCancelled,
       );
     },
     onSwitchLiveChannel: (
