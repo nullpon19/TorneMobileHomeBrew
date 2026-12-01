@@ -47,6 +47,7 @@ export 'services/epg.dart';
 export 'services/discovery_scan.dart';
 export 'services/interfaces.dart';
 export 'services/live_catalog.dart';
+export 'services/live_diagnostics.dart';
 export 'services/metadata.dart';
 export 'services/paged_list.dart';
 export 'services/playback.dart';

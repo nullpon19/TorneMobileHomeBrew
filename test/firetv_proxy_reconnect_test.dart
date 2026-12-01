@@ -927,5 +927,94 @@ void main() {
         expect(bytes.every((b) => b == 0x22), isTrue);
       },
     );
+
+    test(
+      'suspendUpstream drops live upstream socket, rejects trailing GET with 503, and resumes cleanly after resetToLiveEdge',
+      () async {
+        final exchangeKey = hexToBytes(katPcpExchangeKey);
+        final payload = Uint8List.fromList(List.filled(4096, 0x47));
+        final packet = _buildTestPcpPacket(exchangeKey, payload);
+        var upstreamConnections = 0;
+        final firstConnected = Completer<void>();
+        final firstClosed = Completer<void>();
+
+        final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close());
+        server.listen((socket) async {
+          upstreamConnections++;
+          final connNo = upstreamConnections;
+          if (connNo == 1 && !firstConnected.isCompleted) {
+            firstConnected.complete();
+          }
+          socket.write(
+            'HTTP/1.1 200 OK\r\n'
+            'Content-Type: application/x-dtcp1\r\n\r\n',
+          );
+          if (connNo == 1) {
+            // Simulate poor-signal live stream: headers only, zero payload bytes.
+            await socket.flush();
+            try {
+              await socket.drain<void>();
+            } catch (_) {
+            } finally {
+              await socket.close();
+              if (!firstClosed.isCompleted) firstClosed.complete();
+            }
+          } else {
+            socket.add(packet);
+            await socket.flush();
+            await socket.close();
+          }
+        });
+
+        final diag = DiagLog(
+          (cat, msg) => printOnFailure('[$cat] $msg'),
+          (_) => true,
+        );
+        final fetcher = DtcpMediaFetcher(diag: diag);
+        addTearDown(fetcher.close);
+
+        final proxy = await DtcpProxy.start(
+          contentUrl: Uri.parse('http://127.0.0.1:${server.port}/live'),
+          keyForLabel: (_) async => exchangeKey,
+          fetcher: fetcher,
+          diag: diag,
+          isLive: true,
+          autoReconnect: true,
+        );
+        addTearDown(proxy.stop);
+
+        await firstConnected.future.timeout(const Duration(seconds: 2));
+
+        // Suspend upstream on start timeout: closes upstream socket and halts retries.
+        await proxy.suspendUpstream();
+        await firstClosed.future.timeout(const Duration(seconds: 2));
+        expect(upstreamConnections, 1);
+
+        // Trailing mpv GET while suspended must be rejected with 503 and NOT reconnect upstream.
+        final trailingClient = HttpClient();
+        addTearDown(() => trailingClient.close(force: true));
+        final trailingReq = await trailingClient.getUrl(proxy.uri);
+        final trailingResp = await trailingReq.close();
+        await trailingResp.drain<void>();
+        expect(trailingResp.statusCode, HttpStatus.serviceUnavailable);
+        expect(upstreamConnections, 1);
+
+        // Explicit retry calls resetToLiveEdge() and cleanly resumes streaming.
+        await proxy.resetToLiveEdge();
+        final retryClient = HttpClient();
+        addTearDown(() => retryClient.close(force: true));
+        final retryReq = await retryClient.getUrl(proxy.uri);
+        final retryResp = await retryReq.close();
+        expect(retryResp.statusCode, HttpStatus.ok);
+        final out = BytesBuilder(copy: false);
+        await for (final chunk in retryResp.timeout(const Duration(seconds: 3))) {
+          out.add(chunk);
+          if (out.length >= 188) break;
+        }
+        expect(out.length, greaterThanOrEqualTo(188));
+        expect(upstreamConnections, greaterThanOrEqualTo(2));
+      },
+    );
   });
 }

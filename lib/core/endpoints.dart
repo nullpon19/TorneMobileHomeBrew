@@ -60,6 +60,7 @@ abstract final class WebApiEndpoints {
   static const updateCheck = WebApiEndpoint('/status/updateCheck');
   static const isFinishSetup = WebApiEndpoint('/status/isFinishSetup');
   static const boxNameGet = WebApiEndpoint('/status/boxNameGet');
+  static const boxStatusListGet = WebApiEndpoint('/status/boxStatusListGet');
   static const currDateGet = WebApiEndpoint('/status/currDateGet');
   static const areaInfoGet = WebApiEndpoint('/status/areaInfoGet');
   static const channelListGet = WebApiEndpoint(
@@ -191,12 +192,29 @@ abstract final class WebApiEndpoints {
     requiredParams: ['bitrateInfo'],
     authRequired: true,
   );
+  static const channelPhysicalInfoGetStart = WebApiEndpoint(
+    '/status/channelPhysicalInfoGetStart',
+    method: 'POST',
+    requiredParams: ['broadcastingType'],
+    authRequired: true,
+  );
+  static const channelPhysicalInfoGet = WebApiEndpoint(
+    '/status/channelPhysicalInfoGet',
+    requiredParams: ['broadcastingType'],
+  );
+  static const channelPhysicalInfoGetStop = WebApiEndpoint(
+    '/status/channelPhysicalInfoGetStop',
+    method: 'POST',
+    requiredParams: ['broadcastingType'],
+    authRequired: true,
+  );
 
   static const List<WebApiEndpoint> all = [
     softwareVersionGet,
     updateCheck,
     isFinishSetup,
     boxNameGet,
+    boxStatusListGet,
     currDateGet,
     areaInfoGet,
     channelListGet,
@@ -227,6 +245,9 @@ abstract final class WebApiEndpoints {
     pinVerify,
     boxNameSet,
     mobileBitrateInfoSet,
+    channelPhysicalInfoGetStart,
+    channelPhysicalInfoGet,
+    channelPhysicalInfoGetStop,
   ];
 }
 

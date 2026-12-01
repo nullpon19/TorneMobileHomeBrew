@@ -22,6 +22,7 @@ class Channel {
     this.branchNumber = 0,
     this.serviceProviderName,
     this.freqChannelNo,
+    this.tp,
     this.remoteControlKeyId,
     this.contract = false,
   });
@@ -37,8 +38,11 @@ class Channel {
   final String serviceName;
   final String? serviceProviderName;
 
-  /// Physical channel number, a string in the measured response.
+  /// Physical channel number for terrestrial (e.g. `"48"`).
   final String? freqChannelNo;
+
+  /// Transponder number for BS / CS (e.g. `"15"`).
+  final String? tp;
   final int? remoteControlKeyId;
   final bool contract;
 
@@ -63,6 +67,7 @@ class Channel {
       serviceProviderName:
           normalizeBroadcastTextOrNull(optString(json, 'serviceProviderName')),
       freqChannelNo: optString(json, 'freqChannelNo'),
+      tp: optString(json, 'tp'),
       remoteControlKeyId: optInt(json, 'remoteControlKeyId'),
       contract: flag(json, 'contract'),
     );

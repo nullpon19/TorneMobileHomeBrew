@@ -225,6 +225,14 @@ abstract interface class LiveEdgeResettable {
   Future<void> resetToLiveEdge({bool forceReauthenticate = false});
 }
 
+/// Optional upstream-suspension hook exposed by a loopback [PlaybackSession]
+/// so the player can immediately close the upstream TCP stream and stop any
+/// background reconnect loop on a start timeout while keeping the loopback
+/// server alive for a user-triggered retry via [LiveEdgeResettable].
+abstract interface class UpstreamSuspendable {
+  Future<void> suspendUpstream();
+}
+
 /// Optional playback position sink for chase-recording sessions so background
 /// reconnects know the latest player timestamp when TS duration data is sparse.
 abstract interface class ChasePositionTrackable {
