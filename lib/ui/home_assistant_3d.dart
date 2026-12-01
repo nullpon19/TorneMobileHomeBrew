@@ -10,8 +10,20 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app/providers.dart';
 
-/// Playful motions performed by Nasuka while hovering on Home.
-enum NasukaAction { float, wink, flap, spin, swim }
+/// Playful motions performed by Nasuka while hovering on Home or loading.
+enum NasukaAction {
+  float,
+  wink,
+  flap,
+  spin,
+  swim,
+  hop,
+  peek,
+  barrelRoll,
+  nod,
+  bounceSpin,
+  snooze,
+}
 
 /// Immutable pose snapshot consumed by [Nasuka3dPainter].
 class Nasuka3dPose {
@@ -333,6 +345,83 @@ class Nasuka3dPainter extends CustomPainter {
             bodyPos.z,
           );
           bodyRoll += 0.16 * math.sin(act * math.pi * 2.0);
+        case NasukaAction.hop:
+          final bounce = math.sin(act * math.pi * 2.0).abs();
+          bodyPos = _Vec3(
+            bodyPos.x,
+            bodyPos.y + 0.24 * bounce,
+            bodyPos.z,
+          );
+          flapAngle = 0.65 * bounce;
+          bodyPitch -= 0.14 * bounce;
+          bodyRoll += 0.14 * math.sin(act * math.pi * 2.0);
+          mouthOpen = math.max(mouthOpen, 0.22 + 0.28 * bounce);
+        case NasukaAction.peek:
+          final look = math.sin(act * math.pi * 2.0);
+          bodyYaw += 0.42 * look;
+          bodyRoll += 0.20 * look;
+          bodyPos = _Vec3(
+            0.09 * look,
+            bodyPos.y + 0.04 * look.abs(),
+            bodyPos.z,
+          );
+          flapAngle = 0.22 * look.abs();
+        case NasukaAction.barrelRoll:
+          final rolled = Curves.easeInOutCubic.transform(act);
+          bodyRoll += rolled * math.pi * 2.0;
+          bodyPos = _Vec3(
+            bodyPos.x,
+            bodyPos.y + 0.16 * math.sin(act * math.pi),
+            bodyPos.z,
+          );
+          swimAmp = 0.10;
+          flapAngle = 0.42 * math.sin(act * math.pi * 2.0);
+        case NasukaAction.nod:
+          final nodWave = math.sin(act * math.pi * 4.0);
+          bodyPitch += 0.20 * nodWave;
+          bodyPos = _Vec3(
+            bodyPos.x,
+            bodyPos.y - 0.05 * nodWave,
+            bodyPos.z,
+          );
+          mouthOpen = math.max(mouthOpen, 0.25 + 0.25 * nodWave.abs());
+          flapAngle = 0.28 * nodWave.abs();
+        case NasukaAction.bounceSpin:
+          final spun = Curves.easeInOutCubic.transform(act);
+          final jump = math.sin(act * math.pi);
+          bodyYaw += spun * math.pi * 2.0;
+          bodyPos = _Vec3(
+            bodyPos.x,
+            bodyPos.y + 0.22 * jump,
+            bodyPos.z,
+          );
+          flapAngle = 0.55 * jump;
+          winking = act > 0.35 && act < 0.85;
+          mouthOpen = math.max(mouthOpen, 0.30 * jump);
+        case NasukaAction.snooze:
+          if (act < 0.76) {
+            final p = act / 0.76;
+            final sway = math.sin(p * math.pi * 3.0);
+            bodyPitch += 0.22 * math.sin(p * math.pi);
+            bodyRoll += 0.12 * sway;
+            bodyPos = _Vec3(
+              bodyPos.x,
+              bodyPos.y - 0.08 * math.sin(p * math.pi),
+              bodyPos.z,
+            );
+            winking = true;
+            mouthOpen = 0.06;
+          } else {
+            final wake = (act - 0.76) / 0.24;
+            final pop = math.sin(wake * math.pi);
+            bodyPos = _Vec3(
+              bodyPos.x,
+              bodyPos.y + 0.18 * pop,
+              bodyPos.z,
+            );
+            flapAngle = 0.72 * pop;
+            mouthOpen = 0.42 * pop;
+          }
       }
     }
 

@@ -5,7 +5,7 @@
 /// - Non-TV Office balloon auto-types & locks "お前を消す方法",
 ///   Options shows only "さようなら", Search/さようなら triggers exit -> hidden
 /// - Scroll near bottom lifts the character smoothly
-/// - Nasuka3dPainter & "ゲス" comment generator cover all states without error
+/// - Nasuka3dPainter & "ナス" comment generator cover all states without error
 library;
 
 import 'dart:ui' as ui;
@@ -22,6 +22,8 @@ import 'package:tmhb/core/core.dart';
 import 'package:tmhb/ui/app_shell.dart';
 import 'package:tmhb/ui/home_assistant_3d.dart';
 import 'package:tmhb/ui/home_assistant_overlay.dart';
+import 'package:tmhb/ui/nasuka_pip_frame.dart';
+import 'package:tmhb/ui/player_screen.dart';
 
 const RegisteredNasne _testReg = RegisteredNasne(
   host: '192.0.2.10',
@@ -461,7 +463,7 @@ void main() {
     });
   });
 
-  group('Bottom avoidance, 3D painter, and ゲス comments', () {
+  group('Bottom avoidance, 3D painter, and ナス comments', () {
     testWidgets('shifts upward when avoidBottomListenable switches to true', (
       tester,
     ) async {
@@ -577,7 +579,7 @@ void main() {
       }
     });
 
-    test('buildNasukaComment includes live/HDD/RecNg lines in ゲス tone', () {
+    test('buildNasukaComment includes live/HDD/RecNg lines in ナス tone', () {
       const hddEntry = HddEntry(
         id: 0,
         internal: true,
@@ -603,7 +605,8 @@ void main() {
         hdds: lowHdd,
         seed: 0,
       );
-      expect(lowComment, contains('ゲス'));
+      expect(lowComment, contains('ナス'));
+      expect(lowComment, isNot(contains('ゲス')));
       expect(lowComment, contains('ピンチ'));
 
       final ngComment = buildNasukaComment(
@@ -620,7 +623,172 @@ void main() {
         seed: 0,
       );
       expect(ngComment, contains('録画失敗が 1 件'));
-      expect(ngComment, contains('ゲス'));
+      expect(ngComment, contains('ナス'));
+      expect(ngComment, isNot(contains('ゲス')));
+
+      final samples = <String>{
+        for (var i = 0; i < 60; i++)
+          buildNasukaComment(now: DateTime(2026, 11, 27, 19), seed: i),
+      };
+      expect(samples.length, greaterThanOrEqualTo(30));
+      for (final s in samples) {
+        expect(s, contains('ナス'));
+        expect(s, isNot(contains('ゲス')));
+      }
+    });
+
+    test('buildNasukaLoadingComment produces ナス lines for buffering & chase', () {
+      final chaseSamples = <String>{
+        for (var i = 0; i < 30; i++)
+          buildNasukaLoadingComment(
+            isBuffering: true,
+            isChasePlayback: true,
+            seed: i,
+          ),
+      };
+      expect(chaseSamples.length, greaterThanOrEqualTo(15));
+      expect(chaseSamples.any((s) => s.contains('録画タイムシフト')), isTrue);
+      for (final s in chaseSamples) {
+        expect(s, contains('ナス'));
+        expect(s, isNot(contains('ゲス')));
+      }
+    });
+
+    testWidgets('NasukaLoadingCompanion reveals after delay and disposes cleanly', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: NasukaLoadingCompanion(
+                isBuffering: true,
+                isChasePlayback: true,
+                delay: Duration(seconds: 2),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.textContaining('ナス'), findsNothing);
+
+      await tester.pump(const Duration(milliseconds: 1900));
+      expect(find.textContaining('ナス'), findsNothing);
+
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.textContaining('ナス'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    test('resolveSeekProgressBarColor uses chase badge color in chase mode', () {
+      expect(
+        resolveSeekProgressBarColor(isChasePlayback: true),
+        chasePlaybackAccentColor,
+      );
+      expect(
+        resolveSeekProgressBarColor(isChasePlayback: false),
+        Colors.lightBlueAccent,
+      );
+    });
+
+    test('Nasuka3dPainter paints all 11 actions without error', () {
+      for (final action in NasukaAction.values) {
+        for (final p in const [0.0, 0.35, 0.65, 0.92]) {
+          final recorder = ui.PictureRecorder();
+          final canvas = Canvas(recorder);
+          Nasuka3dPainter(
+            pose: Nasuka3dPose(
+              stage: HomeAssistantStage.idle,
+              stageProgress: 1.0,
+              idleTime: 2.0,
+              action: action,
+              actionProgress: p,
+              speaking: true,
+            ),
+          ).paint(canvas, const Size(128, 112));
+          recorder.endRecording().dispose();
+        }
+      }
+    });
+
+    test('buildNasukaComment generates cute schedule & recorded-title quips', () {
+      final now = DateTime(2026, 12, 1, 18, 0);
+      final schedules = [
+        RecordSchedule(
+          id: 's1',
+          start: now.add(const Duration(minutes: 45)),
+          durationSeconds: 1800,
+          conditionId: '1',
+          channel: const ScheduleChannel(
+            broadcastingType: 2,
+            channelType: 0,
+            serviceId: 1024,
+          ),
+          desiredQualityMode: 0,
+          desiredMatchingId: '0',
+          reservationCreatorId: 'user',
+          priorityFlag: 0,
+          recordDestinationId: '0',
+          title: '[新]わくわくアニメ特番',
+        ),
+      ];
+      final titles = [
+        RecordedTitle(
+          id: 't1',
+          title: 'グルメ旅スペシャル',
+          newFlag: true,
+          protectFlag: true,
+          resumePointSeconds: 300,
+        ),
+      ];
+      final lines = <String>{
+        for (var i = 0; i < 80; i++)
+          buildNasukaComment(
+            now: now,
+            schedules: schedules,
+            titles: titles,
+            seed: i,
+          ),
+      };
+      expect(lines.any((l) => l.contains('わくわくアニメ特番')), isTrue);
+      expect(lines.any((l) => l.contains('グルメ旅スペシャル')), isTrue);
+      expect(lines.any((l) => l.contains('録画予約が 1 件')), isTrue);
+      expect(lines.any((l) => l.contains('未視聴が 1 本')), isTrue);
+      for (final l in lines) {
+        expect(l, contains('ナス'));
+        expect(l, isNot(contains('ゲス')));
+      }
+    });
+
+    testWidgets('NasukaPipFrame selects both variants and renders cleanly', (
+      tester,
+    ) async {
+      final variants = <String>{
+        for (var i = 0; i < 30; i++)
+          '${NasukaPipFrameVariant.fromSeed(i).backgroundAsset}|'
+              '${NasukaPipFrameVariant.fromSeed(i).trioAsset}|'
+              '${NasukaPipFrameVariant.fromSeed(i).startWithWink}',
+      };
+      expect(variants.length, greaterThanOrEqualTo(4));
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 320,
+              height: 180,
+              child: NasukaPipFrame(
+                seed: 42,
+                videoChild: ColoredBox(color: Colors.black),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byType(NasukaPipFrame), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
     });
   });
 }

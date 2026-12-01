@@ -34,6 +34,8 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/pip/
   fonts:
     - family: LINESeedJP
       fonts:
@@ -54,19 +56,16 @@ flutter:
           weight: 700
 
 # App icon generation (dart run flutter_launcher_icons).
-# Source art: assets/icon/app_icon_source.webp; the 1024 PNG is the
-# same art with its white corners filled in the background indigo
-# (#211753) so the icon is full-bleed with no alpha.
 flutter_launcher_icons:
   android: true
   ios: true
   macos:
     generate: true
-    image_path: "assets/icon/app_icon_1024.png"
+    image_path: "assets/icon/app_icon_macos_1024.png"
   image_path: "assets/icon/app_icon_1024.png"
   remove_alpha_ios: true
-  adaptive_icon_background: "#211753"
-  adaptive_icon_foreground: "assets/icon/app_icon_1024.png"
+  adaptive_icon_background: "#6E3FB3"
+  adaptive_icon_foreground: "assets/icon/app_icon_adaptive_fg_1024.png"
 
 # Vendored media_kit native-library packages (third_party/) replace the
 # hosted ones so the app can ship custom libmpv binaries with ARIB

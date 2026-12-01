@@ -195,12 +195,14 @@ import 'epg_genre.dart';
 import 'epg_title_badges.dart';
 import 'error_messages.dart';
 import 'format.dart';
+import 'home_assistant_overlay.dart';
 import 'jikkyo_momentum_graph.dart';
 import 'jikkyo_overlay.dart';
 import 'live_channel_switch_policy.dart';
 import 'live_chase_policy.dart';
 import 'live_recording_policy.dart';
 import 'multi_nasne_policy.dart';
+import 'nasuka_pip_frame.dart';
 import 'player_multiplatform_controls.dart';
 import 'widgets.dart';
 import 'player_cache_policy.dart';
@@ -213,6 +215,13 @@ import 'player_teardown_policy.dart';
 import 'player_track_policy.dart';
 import 'subtitle_overlay.dart';
 import 'subtitle_style_policy.dart';
+
+/// Accent color shared by the `録画タイムシフト` OSD badge and its seek bar.
+const Color chasePlaybackAccentColor = Color(0xFF00796B);
+
+/// Returns the seek bar / progress accent color for recorded vs chase playback.
+Color resolveSeekProgressBarColor({required bool isChasePlayback}) =>
+    isChasePlayback ? chasePlaybackAccentColor : Colors.lightBlueAccent;
 
 /// Returns the overlay spinner caption while waiting for initial video frames
 /// or recovering from mid-stream buffering, or `null` once ready/paused.
@@ -10870,8 +10879,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   Widget _buildPipLayout(UiControlMode uiMode) {
-    final stack = Stack(
-      key: const ValueKey('player_pip_surface'),
+    final nasukaEnabled = ref.watch(homeAssistantProvider).enabled;
+    final videoSurface = Stack(
       fit: StackFit.expand,
       children: [
         Video(
@@ -10914,6 +10923,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             bottomSafePadding: 8.0,
             minFontSize: 9.0,
           ),
+      ],
+    );
+
+    final stack = Stack(
+      key: const ValueKey('player_pip_surface'),
+      fit: StackFit.expand,
+      children: [
+        if (nasukaEnabled)
+          NasukaPipFrame(
+            key: const ValueKey('nasuka_pip_frame'),
+            videoChild: videoSurface,
+          )
+        else
+          videoSurface,
         if (uiMode.isDesktop && _desktopPipHover) ...[
           Positioned(
             top: 8,
@@ -11619,51 +11642,71 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       fallbackLabel: fallbackLabel,
       isTopUp: _osdBufferToppingUp,
     );
+    final nasukaEnabled = ref.watch(homeAssistantProvider).enabled;
+    final progressColor = resolveSeekProgressBarColor(
+      isChasePlayback: widget.isChasePlayback,
+    );
+    final compactLoading = MediaQuery.sizeOf(context).shortestSide < 520;
     return IgnorePointer(
       child: Center(
-        child: DecoratedBox(
-          decoration: const BoxDecoration(
-            color: Colors.black87,
-            borderRadius: BorderRadius.all(Radius.circular(12)),
-          ),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (nasukaEnabled)
+              NasukaLoadingCompanion(
+                key: const ValueKey('nasuka_loading_companion'),
+                isBuffering: spec.showProgressBar || _buffering,
+                isChasePlayback: widget.isChasePlayback,
+                compact: compactLoading,
+              ),
+            DecoratedBox(
+              decoration: const BoxDecoration(
+                color: Colors.black87,
+                borderRadius: BorderRadius.all(Radius.circular(12)),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 14,
+                ),
+                child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: Colors.white,
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Text(
+                          spec.caption,
+                          style: const TextStyle(color: Colors.white),
+                        ),
+                      ],
+                    ),
+                    if (spec.showProgressBar) ...[
+                      const SizedBox(height: 10),
+                      SizedBox(
+                        width: 220,
+                        child: LinearProgressIndicator(
+                          value: spec.progress,
+                          backgroundColor: Colors.white24,
+                          color: progressColor,
+                          minHeight: 5,
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 12),
-                    Text(
-                      spec.caption,
-                      style: const TextStyle(color: Colors.white),
-                    ),
+                    ],
                   ],
                 ),
-                if (spec.showProgressBar) ...[
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    width: 220,
-                    child: LinearProgressIndicator(
-                      value: spec.progress,
-                      backgroundColor: Colors.white24,
-                      color: Colors.lightBlueAccent,
-                      minHeight: 5,
-                    ),
-                  ),
-                ],
-              ],
+              ),
             ),
-          ),
+          ],
         ),
       ),
     );
@@ -11766,10 +11809,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     double? bufferFraction,
     List<double> tickFractions = const [],
     bool interactive = false,
+    Color barColor = Colors.lightBlueAccent,
     ValueChanged<double>? onScrubUpdate,
     ValueChanged<double>? onScrubEnd,
   }) {
-    const barColor = Colors.lightBlueAccent;
     final clampedPos = posFraction.clamp(0.0, 1.0);
     final clampedBuf = bufferFraction?.clamp(clampedPos, 1.0);
     final trackHeight = interactive ? 26.0 : 18.0;
@@ -11921,6 +11964,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               bufferFraction: bufferFraction,
               tickFractions: ticks,
               interactive: interactive && dur > Duration.zero,
+              barColor: resolveSeekProgressBarColor(
+                isChasePlayback: widget.isChasePlayback,
+              ),
               onScrubUpdate: _onRecordedScrubUpdate,
               onScrubEnd: _onRecordedScrubEnd,
             ),
@@ -12293,7 +12339,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (widget.isChasePlayback)
         buildPlayerOsdStatusBadge(
           label: '録画タイムシフト',
-          color: const Color(0xFF00796B),
+          color: chasePlaybackAccentColor,
           icon: Icons.timelapse,
         ),
       if (widget.live && _sameChannelRecording)
@@ -12612,7 +12658,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _osdButton(
           key: const ValueKey('player_pip_button'),
           icon: Icons.picture_in_picture_alt,
-          label: 'ピクチャ イン ピクチャ',
+          label: 'PinP',
           compact: compact,
           onPressed: () => unawaited(_togglePip()),
         ),
@@ -12755,7 +12801,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                     const SizedBox(width: 6),
                     buildPlayerOsdStatusBadge(
                       label: '録画タイムシフト',
-                      color: const Color(0xFF00796B),
+                      color: chasePlaybackAccentColor,
                       icon: Icons.timelapse,
                     ),
                   ],
