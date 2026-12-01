@@ -8,10 +8,13 @@
 #include <mmsystem.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -20,6 +23,7 @@ class DesktopChannelsState {
  public:
   explicit DesktopChannelsState(HWND hwnd) : hwnd_(hwnd) {}
   ~DesktopChannelsState() {
+    StopAntennaTone();
     ::PlaySoundW(nullptr, nullptr, 0);
     if (keep_awake_) {
       ::SetThreadExecutionState(ES_CONTINUOUS);
@@ -146,7 +150,116 @@ class DesktopChannelsState {
     return ok != FALSE;
   }
 
+  bool SetAntennaTone(double frequency_hz) {
+    if (!std::isfinite(frequency_hz) || frequency_hz <= 0.0) {
+      StopAntennaTone();
+      return true;
+    }
+    const double clamped =
+        frequency_hz < 120.0 ? 120.0 : (frequency_hz > 3000.0 ? 3000.0 : frequency_hz);
+    tone_target_hz_.store(clamped, std::memory_order_relaxed);
+    if (tone_running_.load(std::memory_order_acquire)) {
+      return true;
+    }
+    if (tone_thread_.joinable()) {
+      tone_thread_.join();
+    }
+    tone_running_.store(true, std::memory_order_release);
+    tone_thread_ = std::thread([this, clamped]() { RunAntennaToneLoop(clamped); });
+    return true;
+  }
+
+  void StopAntennaTone() {
+    tone_running_.store(false, std::memory_order_release);
+    if (tone_thread_.joinable()) {
+      tone_thread_.join();
+    }
+  }
+
  private:
+  void RunAntennaToneLoop(double initial_hz) {
+    constexpr int kSampleRate = 44100;
+    constexpr int kChunkSamples = 1323; // 30 ms
+    constexpr int kNumBuffers = 3;
+    constexpr double kTwoPi = 6.28318530717958647692;
+    constexpr double kMaxAmp = 0.20 * 32767.0;
+    constexpr double kEnvStep = 1.0 / (kSampleRate * 0.020);
+    constexpr double kGlideAlpha = 0.00055;
+
+    WAVEFORMATEX wfx = {};
+    wfx.wFormatTag = WAVE_FORMAT_PCM;
+    wfx.nChannels = 1;
+    wfx.nSamplesPerSec = kSampleRate;
+    wfx.wBitsPerSample = 16;
+    wfx.nBlockAlign = 2;
+    wfx.nAvgBytesPerSec = kSampleRate * 2;
+
+    HWAVEOUT hwo = nullptr;
+    if (::waveOutOpen(&hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) !=
+        MMSYSERR_NOERROR) {
+      tone_running_.store(false, std::memory_order_release);
+      return;
+    }
+
+    std::vector<int16_t> pcm[kNumBuffers];
+    WAVEHDR headers[kNumBuffers] = {};
+    for (int b = 0; b < kNumBuffers; ++b) {
+      pcm[b].assign(kChunkSamples, 0);
+      headers[b].lpData = reinterpret_cast<LPSTR>(pcm[b].data());
+      headers[b].dwBufferLength = static_cast<DWORD>(kChunkSamples * sizeof(int16_t));
+      ::waveOutPrepareHeader(hwo, &headers[b], sizeof(WAVEHDR));
+      headers[b].dwFlags |= WHDR_DONE;
+    }
+
+    double current_freq = initial_hz;
+    double phase = 0.0;
+    double env = 0.0;
+    int next_buf = 0;
+
+    while (true) {
+      const bool keep_playing = tone_running_.load(std::memory_order_acquire);
+      WAVEHDR& hdr = headers[next_buf];
+      while (!(hdr.dwFlags & WHDR_DONE)) {
+        if (!tone_running_.load(std::memory_order_acquire) && env <= 0.0) {
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      const double target_freq = tone_target_hz_.load(std::memory_order_relaxed);
+      bool any_audible = false;
+      auto& out = pcm[next_buf];
+      for (int i = 0; i < kChunkSamples; ++i) {
+        current_freq += (target_freq - current_freq) * kGlideAlpha;
+        if (keep_playing) {
+          env = env + kEnvStep;
+          if (env > 1.0) env = 1.0;
+        } else {
+          env = env - kEnvStep;
+          if (env < 0.0) env = 0.0;
+        }
+        if (env > 0.0) any_audible = true;
+        phase += kTwoPi * current_freq / kSampleRate;
+        if (phase >= kTwoPi) phase -= kTwoPi;
+        const double v = std::sin(phase) * env * kMaxAmp;
+        const int sample = static_cast<int>(v);
+        out[i] = static_cast<int16_t>(
+            sample < -32768 ? -32768 : (sample > 32767 ? 32767 : sample));
+      }
+      if (!keep_playing && !any_audible) {
+        break;
+      }
+      hdr.dwFlags &= ~WHDR_DONE;
+      ::waveOutWrite(hwo, &hdr, sizeof(WAVEHDR));
+      next_buf = (next_buf + 1) % kNumBuffers;
+    }
+
+    ::waveOutReset(hwo);
+    for (int b = 0; b < kNumBuffers; ++b) {
+      ::waveOutUnprepareHeader(hwo, &headers[b], sizeof(WAVEHDR));
+    }
+    ::waveOutClose(hwo);
+  }
+
   HWND hwnd_;
   bool is_fullscreen_ = false;
   bool keep_awake_ = false;
@@ -156,6 +269,9 @@ class DesktopChannelsState {
   DWORD prev_pip_style_ = WS_OVERLAPPEDWINDOW;
   std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> pip_event_sink_;
   std::vector<uint8_t> wav_buffer_;
+  std::atomic<bool> tone_running_{false};
+  std::atomic<double> tone_target_hz_{440.0};
+  std::thread tone_thread_;
 };
 
 std::unique_ptr<DesktopChannelsState> g_state;
@@ -270,6 +386,23 @@ void DesktopChannelsRegister(flutter::PluginRegistrar* registrar,
             }
           }
           result->Success(flutter::EncodableValue(false));
+        } else if (call.method_name() == "setAntennaTone") {
+          double freq = 0.0;
+          if (const auto* map =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto it = map->find(flutter::EncodableValue("frequencyHz"));
+            if (it != map->end()) {
+              if (const auto* dv = std::get_if<double>(&it->second)) {
+                freq = *dv;
+              } else if (const auto* iv = std::get_if<int32_t>(&it->second)) {
+                freq = static_cast<double>(*iv);
+              }
+            }
+          }
+          result->Success(flutter::EncodableValue(g_state->SetAntennaTone(freq)));
+        } else if (call.method_name() == "stopAntennaTone") {
+          g_state->StopAntennaTone();
+          result->Success(flutter::EncodableValue(true));
         } else {
           result->NotImplemented();
         }

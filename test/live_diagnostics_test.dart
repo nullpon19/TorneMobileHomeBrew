@@ -1,10 +1,18 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:tmhb/app/arib_sound.dart';
+import 'package:tmhb/app/providers.dart';
+import 'package:tmhb/app/state.dart';
 import 'package:tmhb/core/core.dart';
+import 'package:tmhb/ui/antenna_monitor_screen.dart';
+import 'package:tmhb/ui/antenna_signal_graph.dart';
 
 void main() {
   final dttbChannel = LiveChannel(
@@ -559,8 +567,427 @@ void main() {
     });
   });
 
+  group('groupPhysicalAntennaChannels', () {
+    test('deduplicates subchannels, drops 1seg when TV exists, and sorts numerically', () {
+      const channels = [
+        Channel(
+          broadcastingType: 2,
+          networkId: 1,
+          transportStreamId: 1,
+          serviceId: 101,
+          serviceType: 1,
+          channelNumber: 11,
+          serviceName: '放送局B 1',
+          freqChannelNo: '48',
+        ),
+        Channel(
+          broadcastingType: 2,
+          networkId: 2,
+          transportStreamId: 2,
+          serviceId: 201,
+          serviceType: 1,
+          channelNumber: 41,
+          serviceName: '放送局A 1',
+          freqChannelNo: '35',
+        ),
+        Channel(
+          broadcastingType: 2,
+          networkId: 2,
+          transportStreamId: 2,
+          serviceId: 202,
+          serviceType: 1,
+          channelNumber: 42,
+          serviceName: '放送局A 2',
+          freqChannelNo: '35',
+        ),
+        Channel(
+          broadcastingType: 2,
+          networkId: 2,
+          transportStreamId: 2,
+          serviceId: 299,
+          serviceType: 192,
+          channelNumber: 491,
+          serviceName: 'ワンセグ',
+          freqChannelNo: '35',
+        ),
+      ];
+      final grouped = groupPhysicalAntennaChannels(channels);
+      expect(grouped.length, 2);
+      expect(grouped.first.physicalValue, '35');
+      expect(grouped.first.physicalLabel, 'UHF 35');
+      expect(grouped.first.serviceNames, ['放送局A 1', '放送局A 2']);
+      expect(grouped.first.displayTitle, 'UHF 35  放送局A 1 ほか1局');
+      expect(grouped[1].physicalValue, '48');
+    });
+  });
+
+  group('AntennaSignalMonitor', () {
+    test('streams continuous samples, detects fluctuation, and guarantees Stop on dispose', () async {
+      final readings = [61, 26, 60, 22];
+      var idx = 0;
+      var stopCalls = 0;
+      final client = MockClient((req) async {
+        if (req.url.path == '/status/boxStatusListGet') {
+          return http.Response(
+            jsonEncode({
+              'errorcode': 0,
+              'BCASCardInsertStatus': {'status': 1},
+              'tvTimerInfoStatus': {'nowId': ''},
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/status/dtcpipClientListGet') {
+          return http.Response(jsonEncode({'errorcode': 0, 'number': 0}), 200);
+        }
+        if (req.url.path == '/status/channelPhysicalInfoGetStart') {
+          return http.Response(jsonEncode({'errorcode': 0}), 200);
+        }
+        if (req.url.path == '/status/channelPhysicalInfoGet') {
+          final level = readings[idx < readings.length ? idx++ : readings.length - 1];
+          return http.Response(
+            jsonEncode({
+              'errorcode': 0,
+              'antennaLevel': level,
+              'BER': level < 30 ? 0.021 : 0.0,
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/status/channelPhysicalInfoGetStop') {
+          stopCalls++;
+          return http.Response(jsonEncode({'errorcode': 0}), 200);
+        }
+        return http.Response('{"errorcode":100}', 200);
+      });
+
+      final gotFour = Completer<AntennaMonitorState>();
+      final monitor = AntennaSignalMonitor(
+        plain: WebApiTransport('192.0.2.10', client: client),
+        authed: WebApiTransport(
+          '192.0.2.10',
+          client: client,
+          tokenProvider: tokenProvider,
+        ),
+        isReceptionCheckOnly: true,
+        delay: (_) async => Future<void>.delayed(const Duration(milliseconds: 1)),
+        tunerReleaseDelay: Duration.zero,
+        settleDelay: Duration.zero,
+        pollInterval: const Duration(milliseconds: 5),
+        onStateChanged: (s) {
+          if (s.samples.length >= 4 && !gotFour.isCompleted) {
+            gotFour.complete(s);
+          }
+        },
+      );
+
+      await monitor.startForPhysicalTarget(
+        broadcastingType: 2,
+        physicalValue: '35',
+      );
+      final snap = await gotFour.future.timeout(const Duration(seconds: 3));
+      expect(snap.phase, AntennaMonitorPhase.monitoring);
+      expect(snap.sessionMinLevel, 22);
+      expect(snap.sessionMaxLevel, 61);
+      expect(snap.latestMeasurement!.isUnstableFluctuation, isTrue);
+      expect(snap.diagnosis!.headline, contains('激しく変動'));
+
+      await monitor.dispose();
+      expect(stopCalls, 1);
+    });
+
+    test('blocks without calling Start when recording is active', () async {
+      var startCalled = false;
+      final client = MockClient((req) async {
+        if (req.url.path == '/status/boxStatusListGet') {
+          return http.Response(
+            jsonEncode({
+              'errorcode': 0,
+              'BCASCardInsertStatus': {'status': 1},
+              'tvTimerInfoStatus': {'nowId': 'rec-active'},
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/status/channelPhysicalInfoGetStart') {
+          startCalled = true;
+        }
+        return http.Response('{"errorcode":0}', 200);
+      });
+      final monitor = AntennaSignalMonitor(
+        plain: WebApiTransport('192.0.2.10', client: client),
+        authed: WebApiTransport(
+          '192.0.2.10',
+          client: client,
+          tokenProvider: tokenProvider,
+        ),
+        delay: noDelay,
+        tunerReleaseDelay: Duration.zero,
+        settleDelay: Duration.zero,
+      );
+      await monitor.startForPhysicalTarget(
+        broadcastingType: 2,
+        physicalValue: '35',
+      );
+      expect(startCalled, isFalse);
+      expect(monitor.state.phase, AntennaMonitorPhase.blocked);
+      expect(monitor.state.diagnosis!.cause, LiveFailureCause.tunerBusy);
+      await monitor.dispose();
+    });
+
+    test('auto-stops and calls Stop when autoStopDuration elapses', () async {
+      var stopCalls = 0;
+      var fakeNow = DateTime(2026, 12, 1, 18, 0, 0);
+      final client = MockClient((req) async {
+        if (req.url.path == '/status/boxStatusListGet') {
+          return http.Response(
+            jsonEncode({
+              'errorcode': 0,
+              'BCASCardInsertStatus': {'status': 1},
+              'tvTimerInfoStatus': {'nowId': ''},
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/status/dtcpipClientListGet') {
+          return http.Response(jsonEncode({'errorcode': 0, 'number': 0}), 200);
+        }
+        if (req.url.path == '/status/channelPhysicalInfoGetStart') {
+          return http.Response(jsonEncode({'errorcode': 0}), 200);
+        }
+        if (req.url.path == '/status/channelPhysicalInfoGet') {
+          fakeNow = fakeNow.add(const Duration(minutes: 6));
+          return http.Response(
+            jsonEncode({'errorcode': 0, 'antennaLevel': 58, 'BER': 0.0}),
+            200,
+          );
+        }
+        if (req.url.path == '/status/channelPhysicalInfoGetStop') {
+          stopCalls++;
+          return http.Response(jsonEncode({'errorcode': 0}), 200);
+        }
+        return http.Response('{"errorcode":0}', 200);
+      });
+      final stopped = Completer<AntennaMonitorState>();
+      final monitor = AntennaSignalMonitor(
+        plain: WebApiTransport('192.0.2.10', client: client),
+        authed: WebApiTransport(
+          '192.0.2.10',
+          client: client,
+          tokenProvider: tokenProvider,
+        ),
+        delay: (_) async => Future<void>.delayed(const Duration(milliseconds: 1)),
+        now: () => fakeNow,
+        tunerReleaseDelay: Duration.zero,
+        settleDelay: Duration.zero,
+        pollInterval: const Duration(milliseconds: 5),
+        autoStopDuration: const Duration(minutes: 5),
+        onStateChanged: (s) {
+          if (s.phase == AntennaMonitorPhase.stopped && !stopped.isCompleted) {
+            stopped.complete(s);
+          }
+        },
+      );
+      await monitor.startForPhysicalTarget(
+        broadcastingType: 2,
+        physicalValue: '35',
+      );
+      final finalState = await stopped.future.timeout(const Duration(seconds: 3));
+      expect(finalState.stopReason, contains('自動停止'));
+      expect(stopCalls, 1);
+      await monitor.dispose();
+    });
+  });
+
+  group('AntennaSignalPanel & AntennaMonitorScreen widgets', () {
+    testWidgets('AntennaSignalPanel renders live chart, bar meter, and stats', (
+      tester,
+    ) async {
+      final now = DateTime(2026, 12, 1, 18, 0, 0);
+      final state = AntennaMonitorState(
+        phase: AntennaMonitorPhase.monitoring,
+        broadcastingType: 2,
+        physicalChannelLabel: 'UHF 35',
+        maxAntennaLevel: 80,
+        samples: [
+          AntennaSignalSample(at: now, antennaLevel: 61, maxAntennaLevel: 80, ber: 0.0),
+          AntennaSignalSample(
+            at: now.add(const Duration(seconds: 1)),
+            antennaLevel: 24,
+            maxAntennaLevel: 80,
+            ber: 0.022,
+          ),
+        ],
+        sessionMinLevel: 24,
+        sessionMaxLevel: 61,
+        sessionWorstBer: 0.022,
+        totalSampleCount: 2,
+        diagnosis: buildAntennaMeasurementDiagnosis(
+          const AntennaMeasurement(
+            broadcastingType: 2,
+            physicalChannelLabel: 'UHF 35',
+            antennaLevel: 24,
+            maxAntennaLevel: 80,
+            ber: 0.022,
+            minAntennaLevel: 24,
+            maxMeasuredAntennaLevel: 61,
+            maxBer: 0.022,
+            sampleCount: 2,
+          ),
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AntennaSignalPanel(state: state, forceDark: true),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byKey(const ValueKey('antenna_signal_panel')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('antenna_signal_scrolling_chart')),
+        findsOneWidget,
+      );
+      expect(find.text('24'), findsWidgets);
+      expect(find.textContaining('変動大'), findsOneWidget);
+      expect(find.textContaining('視聴できません'), findsOneWidget);
+    });
+
+    testWidgets('AntennaMonitorScreen loads channels and cleanly stops on exit', (
+      tester,
+    ) async {
+      var stopCalls = 0;
+      final client = MockClient((req) async {
+        if (req.url.path == '/status/channelListGet') {
+          return http.Response(
+            jsonEncode({
+              'errorcode': 0,
+              'channel': [
+                {
+                  'networkId': 0x7ed0,
+                  'transportStreamId': 0x7ed0,
+                  'serviceId': 0x4800,
+                  'serviceType': 1,
+                  'channelNumber': 41,
+                  'serviceName': 'CH1',
+                  'freqChannelNo': '35',
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/status/boxStatusListGet') {
+          return http.Response(
+            jsonEncode({
+              'errorcode': 0,
+              'BCASCardInsertStatus': {'status': 1},
+              'tvTimerInfoStatus': {'nowId': ''},
+            }),
+            200,
+          );
+        }
+        if (req.url.path == '/status/dtcpipClientListGet') {
+          return http.Response(jsonEncode({'errorcode': 0, 'number': 0}), 200);
+        }
+        if (req.url.path == '/status/channelPhysicalInfoGetStart') {
+          return http.Response(jsonEncode({'errorcode': 0}), 200);
+        }
+        if (req.url.path == '/status/channelPhysicalInfoGet') {
+          return http.Response(
+            jsonEncode({'errorcode': 0, 'antennaLevel': 61, 'BER': 0.0}),
+            200,
+          );
+        }
+        if (req.url.path == '/status/channelPhysicalInfoGetStop') {
+          stopCalls++;
+          return http.Response(jsonEncode({'errorcode': 0}), 200);
+        }
+        return http.Response('{"errorcode":0}', 200);
+      });
+      const reg = RegisteredNasne(
+        host: '192.0.2.10',
+        udn: 'uuid:test',
+        friendlyName: 'TestNasne',
+        macAddr: '00:11:22:33:44:55',
+      );
+      final store = InMemoryKeyValueStore();
+      final fakeSound = _FakeAntennaTonePlayer();
+      tester.view.physicalSize = const Size(960, 540);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            keyValueStoreProvider.overrideWithValue(store),
+            httpClientProvider.overrideWithValue(client),
+            aribSoundPlayerProvider.overrideWithValue(fakeSound),
+            registrationsProvider.overrideWith(
+              () => _FixedRegistrationsNotifier(const [reg]),
+            ),
+          ],
+          child: const MaterialApp(
+            home: AntennaMonitorScreen(initialHost: '192.0.2.10'),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(find.text('アンテナ受信レベル確認'), findsOneWidget);
+      expect(find.textContaining('UHF 35'), findsWidgets);
+
+      // Beep starts OFF by default (no unsolicited audio).
+      expect(find.text('ビープ音 OFF'), findsOneWidget);
+      expect(fakeSound.playedFreqs, isEmpty);
+
+      // Toggling ON starts pitch-mapped continuous tone.
+      await tester.tap(find.byKey(const ValueKey('antenna_beep_toggle_button')));
+      await tester.pump();
+      expect(find.text('ビープ音 ON'), findsOneWidget);
+      expect(fakeSound.playedFreqs, isNotEmpty);
+      expect(
+        fakeSound.playedFreqs.last,
+        closeTo(antennaToneFrequencyHz(level: 61, maxLevel: 80), 0.1),
+      );
+
+      // Verify entire diagnosis box and footer note still fit inside 960x540
+      // Fire TV viewport with zero vertical clipping.
+      final diagRect = tester.getRect(
+        find.byKey(const ValueKey('live_failure_diagnosis_box')),
+      );
+      final footerRect = tester.getRect(
+        find.byKey(const ValueKey('antenna_monitor_footer_note')),
+      );
+      expect(diagRect.bottom, lessThanOrEqualTo(540.0));
+      expect(footerRect.bottom, lessThanOrEqualTo(540.0));
+
+      // Unmount screen and ensure both stopAntennaTone & channelPhysicalInfoGetStop fired.
+      final stopsBeforeExit = fakeSound.stopCount;
+      await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(stopCalls, greaterThanOrEqualTo(1));
+      expect(fakeSound.stopCount, greaterThan(stopsBeforeExit));
+    });
+
+    test('antennaToneFrequencyHz maps level monotonically from 260 Hz to 1320 Hz', () {
+      expect(antennaToneFrequencyHz(level: 0, maxLevel: 80), closeTo(260.0, 0.1));
+      expect(antennaToneFrequencyHz(level: 80, maxLevel: 80), closeTo(1320.0, 0.1));
+      expect(antennaToneFrequencyHz(level: -10, maxLevel: 80), closeTo(260.0, 0.1));
+      expect(antennaToneFrequencyHz(level: 99, maxLevel: 80), closeTo(1320.0, 0.1));
+      expect(
+        antennaToneFrequencyHz(level: 60, maxLevel: 80),
+        greaterThan(antennaToneFrequencyHz(level: 30, maxLevel: 80)),
+      );
+    });
+  });
+
   group('PlayerScreen live diagnostics & TV chase suggestion contracts', () {
-    test('uses Icons.history, neutral reconnect pill, live progress, and TV focus', () {
+    test('uses Icons.history, neutral reconnect pill, live graph, freeze fix, and Live wording', () {
       final src = File('lib/ui/player_screen.dart').readAsStringSync();
       expect(src, isNot(contains('Icons.timelapse')));
       expect(src, isNot(contains('回線再接続中')));
@@ -568,15 +995,48 @@ void main() {
       expect(src, contains('Icons.history'));
       expect(src, contains("'映像を再接続中…'"));
       expect(src, contains("'受信・回線が不安定です'"));
+      expect(src, contains("'視聴を開始できませんでした。'"));
+      expect(src, contains("'視聴を続けられませんでした。'"));
+      expect(src, contains("'視聴が中断されました'"));
+      expect(src, contains('AntennaSignalPanel('));
+      expect(src, contains('live_silent_freeze'));
+      expect(src, contains('interrupt_check_reception_button'));
+      expect(src, contains('WidgetsBindingObserver'));
+      expect(src, contains('didChangeAppLifecycleState'));
       expect(src, contains('_playingNow && !_buffering && aheadSec >= 1'));
-      expect(src, contains('live_failure_diagnosis_progress'));
       expect(src, contains('_cancelActiveLiveDiagnosis()'));
       expect(src, contains('_focusChaseSuggestionBannerIfVisible()'));
       expect(src, contains('_dismissChaseSuggestionBanner(fromBackKey: true)'));
-      expect(src, contains('live_failure_diagnosis_box'));
       expect(src, contains('error_recheck_reception_button'));
       expect(src, contains('suspendable.suspendUpstream()'));
       expect(src, contains('左右キーで選択・決定 / 戻るで閉じる'));
     });
   });
+}
+
+class _FixedRegistrationsNotifier extends RegistrationsNotifier {
+  _FixedRegistrationsNotifier(this._items);
+  final List<RegisteredNasne> _items;
+
+  @override
+  Future<List<RegisteredNasne>> build() async => _items;
+}
+
+class _FakeAntennaTonePlayer extends AribSoundPlayer {
+  _FakeAntennaTonePlayer()
+      : super(isAndroidOverride: false, isNativeWavSupportedOverride: false);
+
+  final List<double> playedFreqs = [];
+  int stopCount = 0;
+
+  @override
+  Future<bool> setAntennaTone(double frequencyHz) async {
+    playedFreqs.add(frequencyHz);
+    return true;
+  }
+
+  @override
+  Future<void> stopAntennaTone() async {
+    stopCount++;
+  }
 }

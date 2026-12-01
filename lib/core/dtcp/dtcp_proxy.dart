@@ -1068,11 +1068,11 @@ class DtcpProxy {
                 final piece = (_isLive || useTimeSeekStream)
                     ? _liveTsAligner.process(effectiveRaw)
                     : effectiveRaw;
+                if (piece.isEmpty) continue;
                 consecutiveErrors = 0;
                 _consecutiveReconnectErrors = 0;
                 _lastUpstreamError = null;
                 _isReconnectingUpstream = false;
-                if (piece.isEmpty) continue;
                 startedNewSegment = true;
                 segmentPlainBytes += piece.length;
                 consecutiveCleanChaseEofs = 0;

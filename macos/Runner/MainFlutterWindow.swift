@@ -131,6 +131,14 @@ final class WakelockHub {
 final class AribSoundHub {
   static let shared = AribSoundHub()
   private var player: AVAudioPlayer?
+  private var toneEngine: AVAudioEngine?
+  private var toneNode: AVAudioSourceNode?
+  private let toneLock = NSLock()
+  private var toneActive = false
+  private var toneTargetHz: Double = 440.0
+  private var toneCurrentHz: Double = 440.0
+  private var tonePhase: Double = 0.0
+  private var toneEnvelope: Double = 0.0
 
   func register(messenger: FlutterBinaryMessenger) {
     let channel = FlutterMethodChannel(
@@ -153,10 +161,103 @@ final class AribSoundHub {
         } catch {
           result(false)
         }
+      case "setAntennaTone":
+        let args = call.arguments as? [String: Any] ?? [:]
+        let freq = (args["frequencyHz"] as? NSNumber)?.doubleValue ?? 0.0
+        result(self?.setAntennaTone(frequencyHz: freq) ?? false)
+      case "stopAntennaTone":
+        self?.stopAntennaTone()
+        result(true)
       default:
         result(FlutterMethodNotImplemented)
       }
     }
+  }
+
+  private func setAntennaTone(frequencyHz: Double) -> Bool {
+    guard frequencyHz.isFinite && frequencyHz > 0 else {
+      stopAntennaTone()
+      return true
+    }
+    let clamped = min(max(frequencyHz, 120.0), 3000.0)
+    toneLock.lock()
+    let wasActive = toneActive
+    toneTargetHz = clamped
+    if !wasActive {
+      toneCurrentHz = clamped
+      toneActive = true
+    }
+    toneLock.unlock()
+    if toneEngine?.isRunning == true {
+      return true
+    }
+    do {
+      let engine = AVAudioEngine()
+      let sampleRate = engine.outputNode.outputFormat(forBus: 0).sampleRate
+      let sr = sampleRate > 0 ? sampleRate : 44100.0
+      guard let format = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 1) else {
+        return false
+      }
+      let twoPi = 2.0 * Double.pi
+      let envStep = 1.0 / (sr * 0.020)
+      let glideAlpha = 0.00055
+      let source = AVAudioSourceNode(format: format) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
+        guard let self = self else { return noErr }
+        let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+        self.toneLock.lock()
+        let active = self.toneActive
+        let target = self.toneTargetHz
+        var current = self.toneCurrentHz
+        var phase = self.tonePhase
+        var env = self.toneEnvelope
+        self.toneLock.unlock()
+
+        for frame in 0..<Int(frameCount) {
+          current += (target - current) * glideAlpha
+          if active {
+            env = min(1.0, env + envStep)
+          } else {
+            env = max(0.0, env - envStep)
+          }
+          phase += twoPi * current / sr
+          if phase >= twoPi { phase -= twoPi }
+          let sample = Float(sin(phase) * env * 0.20)
+          for buf in abl {
+            guard let ptr = buf.mData?.assumingMemoryBound(to: Float.self) else { continue }
+            ptr[frame] = sample
+          }
+        }
+
+        self.toneLock.lock()
+        self.toneCurrentHz = current
+        self.tonePhase = phase
+        self.toneEnvelope = env
+        self.toneLock.unlock()
+        return noErr
+      }
+      engine.attach(source)
+      engine.connect(source, to: engine.mainMixerNode, format: format)
+      try engine.start()
+      toneEngine = engine
+      toneNode = source
+      return true
+    } catch {
+      stopAntennaTone()
+      return false
+    }
+  }
+
+  private func stopAntennaTone() {
+    toneLock.lock()
+    toneActive = false
+    toneEnvelope = 0.0
+    toneLock.unlock()
+    toneEngine?.stop()
+    if let node = toneNode {
+      toneEngine?.detach(node)
+    }
+    toneNode = nil
+    toneEngine = nil
   }
 }
 
