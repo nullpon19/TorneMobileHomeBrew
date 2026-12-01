@@ -60,9 +60,12 @@ class MainActivity : FlutterActivity() {
     private var pipEventSink: EventChannel.EventSink? = null
     private var autoPipEnabled = false
     private var inPipMode = false
+    @Volatile
+    private var fireTvBannerSynced = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        syncFireTvLauncherBannerAsync()
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MULTICAST_LOCK_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -526,9 +529,63 @@ class MainActivity : FlutterActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == MANAGE_STORAGE_REQUEST_CODE) {
+            val granted = hasStoragePermission()
+            if (granted) {
+                syncFireTvLauncherBannerAsync()
+            }
             val pending = pendingStoragePermissionResult
             pendingStoragePermissionResult = null
-            pending?.success(hasStoragePermission())
+            pending?.success(granted)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        syncFireTvLauncherBannerAsync()
+    }
+
+    // Fire OS 8 (API 29+) saves sideloaded launcher tiles as a 16:9 PNG at
+    // /sdcard/Documents/<packageName> on first install and never regenerates
+    // that file on overwrite updates (PACKAGE_REPLACED). When the file already
+    // exists and storage access is granted, keep it synced with our bundled
+    // 16:9 TV banner so both fresh installs and updates render the full banner.
+    @Suppress("DEPRECATION")
+    private fun syncFireTvLauncherBannerAsync() {
+        if (fireTvBannerSynced) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (!hasStoragePermission()) return
+        akeExecutor.execute {
+            try {
+                val docsDir = Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOCUMENTS,
+                )
+                val targetFile = File(docsDir, packageName)
+                if (!targetFile.exists() || !targetFile.isFile) {
+                    return@execute
+                }
+                val desiredBytes = resources.openRawResource(R.raw.firetv_banner).use {
+                    it.readBytes()
+                }
+                if (desiredBytes.isEmpty()) return@execute
+                val alreadySynced = targetFile.length() == desiredBytes.size.toLong() &&
+                    try {
+                        targetFile.readBytes().contentEquals(desiredBytes)
+                    } catch (_: Exception) {
+                        false
+                    }
+                if (!alreadySynced) {
+                    FileOutputStream(targetFile, false).use { out ->
+                        out.write(desiredBytes)
+                        out.flush()
+                        try {
+                            out.fd.sync()
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                fireTvBannerSynced = true
+            } catch (_: Exception) {
+            }
         }
     }
 
