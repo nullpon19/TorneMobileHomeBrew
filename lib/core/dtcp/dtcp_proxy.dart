@@ -581,6 +581,7 @@ class DtcpProxy {
   int _legacyGeneration = 0;
   int _pumpGeneration = 0;
   bool _legacyPumpActive = false;
+  bool _upstreamSuspended = false;
   int _cipherBytes = 0;
   int _plaintextBytes = 0;
   int _servedBytes = 0;
@@ -1399,6 +1400,7 @@ class DtcpProxy {
     }
     _queue = _PlaintextQueue();
     _liveTsAligner.reset();
+    _upstreamSuspended = false;
     _isReconnectingUpstream = false;
     _aribCaptionTap.resetAll();
     _firstServedAt = null;
@@ -1406,6 +1408,32 @@ class DtcpProxy {
     _downstreamGone = false;
     _legacyPumpActive = true;
     _pumpFuture = _pump();
+  }
+
+  /// Immediately drops the active upstream connection and halts background
+  /// reconnect retries without permanently stopping the loopback server,
+  /// freeing the nasne tuner until [resetToLiveEdge] resumes streaming.
+  Future<void> suspendUpstream() async {
+    if (_stopRequested) return;
+    _diag(
+      DiagCategory.playback,
+      'proxy: suspending upstream stream and reconnect loop',
+    );
+    ++_legacyGeneration;
+    ++_pumpGeneration;
+    _upstreamSuspended = _isLive || _isChaseRecording;
+    _queue.close();
+    final oldIter = _iterator;
+    _iterator = null;
+    _fetcher.resetClient();
+    _isReconnectingUpstream = false;
+    _legacyPumpActive = false;
+    if (oldIter != null) {
+      await oldIter.cancel().timeout(
+        const Duration(seconds: 2),
+        onTimeout: () {},
+      );
+    }
   }
 
   /// Repositions a chunked time-seekable recorded stream to [target] using
@@ -1450,6 +1478,7 @@ class DtcpProxy {
     _lastUpstreamError = null;
     _queue = _PlaintextQueue();
     _liveTsAligner.reset();
+    _upstreamSuspended = false;
     _isReconnectingUpstream = false;
     _aribCaptionTap.resetAll();
     _firstServedAt = null;
@@ -1499,6 +1528,15 @@ class DtcpProxy {
       response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
       response.headers.set('Accept-Ranges', 'none');
       await response.close();
+      return;
+    }
+    if (_upstreamSuspended) {
+      _diag(
+        DiagCategory.playback,
+        'proxy: rejecting trailing request while upstream is suspended',
+      );
+      request.response.statusCode = HttpStatus.serviceUnavailable;
+      await request.response.close();
       return;
     }
     _requestCount++;

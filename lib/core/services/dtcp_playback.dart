@@ -382,6 +382,7 @@ class _DtcpPlaybackSession
         StreamTransferMetrics,
         StreamDiagnosticMetrics,
         LiveEdgeResettable,
+        UpstreamSuspendable,
         AribCaptionLayoutSource {
   _DtcpPlaybackSession(this._proxy, this._keySource, this._fetcher);
 
@@ -434,6 +435,9 @@ class _DtcpPlaybackSession
   @override
   Future<void> resetToLiveEdge({bool forceReauthenticate = false}) =>
       _proxy.resetToLiveEdge(forceReauthenticate: forceReauthenticate);
+
+  @override
+  Future<void> suspendUpstream() => _proxy.suspendUpstream();
 
   @override
   Future<void> stop() async {

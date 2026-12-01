@@ -195,12 +195,14 @@ import 'epg_genre.dart';
 import 'epg_title_badges.dart';
 import 'error_messages.dart';
 import 'format.dart';
+import 'home_assistant_overlay.dart';
 import 'jikkyo_momentum_graph.dart';
 import 'jikkyo_overlay.dart';
 import 'live_channel_switch_policy.dart';
 import 'live_chase_policy.dart';
 import 'live_recording_policy.dart';
 import 'multi_nasne_policy.dart';
+import 'nasuka_pip_frame.dart';
 import 'player_multiplatform_controls.dart';
 import 'widgets.dart';
 import 'player_cache_policy.dart';
@@ -213,6 +215,13 @@ import 'player_teardown_policy.dart';
 import 'player_track_policy.dart';
 import 'subtitle_overlay.dart';
 import 'subtitle_style_policy.dart';
+
+/// Accent color shared by the `録画タイムシフト` OSD badge and its seek bar.
+const Color chasePlaybackAccentColor = Color(0xFF00796B);
+
+/// Returns the seek bar / progress accent color for recorded vs chase playback.
+Color resolveSeekProgressBarColor({required bool isChasePlayback}) =>
+    isChasePlayback ? chasePlaybackAccentColor : Colors.lightBlueAccent;
 
 /// Returns the overlay spinner caption while waiting for initial video frames
 /// or recovering from mid-stream buffering, or `null` once ready/paused.
@@ -2993,6 +3002,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.loadLiveChannelMetadata,
     this.onSwitchLiveChannel,
     this.onCheckRecordingConflict,
+    this.onDiagnoseLiveStartFailure,
     this.onBuildRecordingChannelPlayer,
     this.onBuildFailoverPlayer,
     this.onStartCurrentProgramRecording,
@@ -3193,6 +3203,15 @@ class PlayerScreen extends ConsumerStatefulWidget {
   /// Called when live playback stalls/reconnects repeatedly to detect whether a
   /// scheduled recording on another channel claimed the single tuner.
   final Future<LiveRecordingConflict?> Function()? onCheckRecordingConflict;
+
+  /// Called when live playback fails to start (e.g. 45s timeout) after the
+  /// upstream stream has been suspended so the error view can display a
+  /// concrete two-stage cause diagnosis (network/B-CAS/tuner/antenna BER).
+  final Future<LiveFailureDiagnosis?> Function(
+    LiveChannel? channel, {
+    void Function(String statusText)? onProgress,
+    bool Function()? isCancelled,
+  })? onDiagnoseLiveStartFailure;
 
   /// Builds the replacement [PlayerScreen] when switching to a recording channel.
   final Future<Widget> Function(LiveChannel target)?
@@ -3557,6 +3576,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   final FocusNode _errorBackFocusNode = FocusNode(
     debugLabel: 'playerErrorBack',
   );
+  final FocusNode _errorDiagnoseFocusNode = FocusNode(
+    debugLabel: 'playerErrorDiagnose',
+  );
+  LiveFailureDiagnosis? _liveDiagnosis;
+  bool _diagnosingLiveFailure = false;
+  String? _liveDiagnosisProgress;
+  int _liveDiagnosisSeq = 0;
+  Future<void>? _activeDiagnosisFuture;
   final FocusNode _nextPlayNowFocusNode = FocusNode(
     debugLabel: 'nextEpPlayNow',
   );
@@ -3650,8 +3677,51 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       });
       if (mounted && !_showChaseSuggestionBanner) {
         setState(() => _showChaseSuggestionBanner = true);
+        _focusChaseSuggestionBannerIfVisible();
       }
     }
+  }
+
+  void _focusChaseSuggestionBannerIfVisible() {
+    if (!mounted || !_uiMode.isTv) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !_uiMode.isTv ||
+          !_showChaseSuggestionBanner ||
+          _osdOpen ||
+          _detailOpen ||
+          _interrupted ||
+          _error != null ||
+          _switchingChannel ||
+          _conflictHandled) {
+        return;
+      }
+      if (_chaseSuggestSwitchFocusNode.canRequestFocus) {
+        _chaseSuggestSwitchFocusNode.requestFocus();
+      }
+    });
+  }
+
+  void _dismissChaseSuggestionBanner({bool fromBackKey = false}) {
+    if (fromBackKey) {
+      _suppressBackPopUntil = DateTime.now().add(
+        const Duration(milliseconds: 450),
+      );
+    }
+    _liveInstabilityDetector.dismiss();
+    if (mounted) {
+      setState(() => _showChaseSuggestionBanner = false);
+    }
+    if (_rootFocusNode.canRequestFocus) {
+      _rootFocusNode.requestFocus();
+    }
+  }
+
+  void _triggerChaseSuggestionSwitch() {
+    if (mounted) {
+      setState(() => _showChaseSuggestionBanner = false);
+    }
+    unawaited(_executeChaseModeToggle(true));
   }
 
   bool get _isPreBuffering {
@@ -4877,14 +4947,124 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     });
   }
 
+  Future<void> _suspendUpstreamOnStartError() async {
+    try {
+      await _player.stop().catchError((_) {});
+    } catch (_) {}
+    if (widget.session case final UpstreamSuspendable suspendable) {
+      try {
+        await suspendable.suspendUpstream();
+      } catch (e) {
+        _diag(
+          DiagCategory.playback,
+          'player: suspendUpstream on start error failed: $e',
+        );
+      }
+    }
+  }
+
+  Future<void> _cancelActiveLiveDiagnosis() async {
+    _liveDiagnosisSeq++;
+    final pending = _activeDiagnosisFuture;
+    if (pending != null) {
+      try {
+        await pending.timeout(const Duration(seconds: 3));
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _runLiveStartFailureDiagnosis({
+    Future<void>? waitForUpstreamStop,
+    bool refocusDiagnoseButton = false,
+  }) async {
+    final diagnose = widget.onDiagnoseLiveStartFailure;
+    if (!widget.live || diagnose == null || !mounted || _conflictHandled) {
+      return;
+    }
+    final seq = ++_liveDiagnosisSeq;
+    setState(() {
+      _diagnosingLiveFailure = true;
+      _liveDiagnosisProgress = null;
+    });
+    final runFuture = () async {
+      if (waitForUpstreamStop != null) {
+        try {
+          await waitForUpstreamStop;
+        } catch (_) {}
+      }
+      if (!mounted || _error == null || seq != _liveDiagnosisSeq) return;
+      LiveFailureDiagnosis? result;
+      try {
+        result = await diagnose(
+          _activeLiveChannel,
+          onProgress: (statusText) {
+            if (!mounted || _error == null || seq != _liveDiagnosisSeq) return;
+            setState(() => _liveDiagnosisProgress = statusText);
+          },
+          isCancelled: () => !mounted || _error == null || seq != _liveDiagnosisSeq,
+        );
+      } catch (e) {
+        _diag(
+          DiagCategory.playback,
+          'player: live failure diagnosis failed: $e',
+        );
+      }
+      if (!mounted || _error == null || seq != _liveDiagnosisSeq) return;
+      setState(() {
+        _diagnosingLiveFailure = false;
+        _liveDiagnosisProgress = null;
+        if (result != null) {
+          _liveDiagnosis = result;
+        }
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _error == null) return;
+        if (refocusDiagnoseButton && _errorDiagnoseFocusNode.canRequestFocus) {
+          _errorDiagnoseFocusNode.requestFocus();
+        } else if (!_errorRetryFocusNode.hasFocus &&
+            !_errorDiagnoseFocusNode.hasFocus &&
+            !_errorBackFocusNode.hasFocus) {
+          if (_errorRetryFocusNode.canRequestFocus) {
+            _errorRetryFocusNode.requestFocus();
+          } else if (_errorBackFocusNode.canRequestFocus) {
+            _errorBackFocusNode.requestFocus();
+          }
+        }
+      });
+    }();
+    _activeDiagnosisFuture = runFuture;
+    try {
+      await runFuture;
+    } finally {
+      if (identical(_activeDiagnosisFuture, runFuture)) {
+        _activeDiagnosisFuture = null;
+      }
+    }
+  }
+
   void _setStartError(String error, {bool allowAfterConflict = false}) {
     _resuming = false;
+    _watchdog?.cancel();
     _stopPreBufferPoller();
     _stopStartupTraceTimer();
+    _stopLiveConflictPoller();
     _logPlaybackTrace('start error: $error');
     if (!mounted) return;
     if (!allowAfterConflict && (_conflictHandled || _switchingChannel)) return;
-    setState(() => _error = error);
+    final stopFuture = _suspendUpstreamOnStartError();
+    unawaited(stopFuture);
+    setState(() {
+      _error = error;
+      _liveDiagnosis = null;
+      _diagnosingLiveFailure = false;
+      _liveDiagnosisProgress = null;
+    });
+    if (widget.live &&
+        widget.onDiagnoseLiveStartFailure != null &&
+        !_conflictHandled &&
+        !_switchingChannel) {
+      unawaited(_runLiveStartFailureDiagnosis(waitForUpstreamStop: stopFuture));
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted ||
           _error == null ||
@@ -4906,6 +5086,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _sessionPermanentlyStopped) {
       return;
     }
+    await _cancelActiveLiveDiagnosis();
+    if (!mounted ||
+        _conflictHandled ||
+        _switchingChannel ||
+        _sessionPermanentlyStopped) {
+      return;
+    }
     _watchdog?.cancel();
     _stopPreBufferPoller();
     _stopStartupTraceTimer();
@@ -4913,7 +5100,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       await _player.stop().catchError((_) {});
     } catch (_) {}
     await _deleteUsedDiskCacheDir();
-    if (widget.live) {
+    if (widget.live || widget.isChasePlayback) {
       if (widget.session case final LiveEdgeResettable resettable) {
         try {
           await resettable.resetToLiveEdge(forceReauthenticate: true);
@@ -4933,6 +5120,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
     setState(() {
       _error = null;
+      _liveDiagnosis = null;
+      _diagnosingLiveFailure = false;
+      _liveDiagnosisProgress = null;
       _resuming = false;
       _playing = false;
       _playingNow = false;
@@ -7574,6 +7764,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (_exitingPlayback || !mounted) return;
     _exitingPlayback = true;
     _exitConfirmOpen = false;
+    await _cancelActiveLiveDiagnosis();
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel().catchError((_) {}));
     }
@@ -7646,6 +7837,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     // stop — always run, whichever exit path got here.
     runTeardownSteps(
       [
+        (name: 'live diagnosis', run: () => _liveDiagnosisSeq++),
         (name: 'watchdog', run: () => _watchdog?.cancel()),
         (name: 'startup trace timer', run: () => _stopStartupTraceTimer()),
         (
@@ -7734,6 +7926,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             _closeBannerFocusNode.dispose();
             _errorRetryFocusNode.dispose();
             _errorBackFocusNode.dispose();
+            _errorDiagnoseFocusNode.dispose();
             _nextPlayNowFocusNode.dispose();
             _nextCancelFocusNode.dispose();
             _chaseSuggestSwitchFocusNode.dispose();
@@ -8558,7 +8751,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     });
     _osdFadeController.reverse();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _rootFocusNode.canRequestFocus) {
+      if (!mounted) return;
+      if (_uiMode.isTv &&
+          _showChaseSuggestionBanner &&
+          !_osdOpen &&
+          !_detailOpen &&
+          !_interrupted &&
+          _error == null &&
+          !_switchingChannel &&
+          !_conflictHandled &&
+          _chaseSuggestSwitchFocusNode.canRequestFocus) {
+        _chaseSuggestSwitchFocusNode.requestFocus();
+      } else if (_rootFocusNode.canRequestFocus) {
         _rootFocusNode.requestFocus();
       }
     });
@@ -10140,41 +10344,69 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _showChaseSuggestionBanner &&
         !_osdOpen &&
         !_detailOpen &&
-        !_seekHudVisible &&
-        !_interrupted;
+        !_interrupted &&
+        _error == null &&
+        !_switchingChannel &&
+        !_conflictHandled;
     final chaseBannerFocused =
         _chaseSuggestSwitchFocusNode.hasFocus ||
         _chaseSuggestDismissFocusNode.hasFocus;
     if (chaseBannerFocused) {
-      if (key == LogicalKeyboardKey.escape ||
-          key == LogicalKeyboardKey.goBack) {
-        _liveInstabilityDetector.dismiss();
-        setState(() => _showChaseSuggestionBanner = false);
-        _rootFocusNode.requestFocus();
+      if (!isRepeat &&
+          (key == LogicalKeyboardKey.escape ||
+              key == LogicalKeyboardKey.goBack)) {
+        _dismissChaseSuggestionBanner(fromBackKey: true);
         return KeyEventResult.handled;
       }
       if (key == LogicalKeyboardKey.arrowUp) {
-        _rootFocusNode.requestFocus();
+        if (_rootFocusNode.canRequestFocus) {
+          _rootFocusNode.requestFocus();
+        }
         return KeyEventResult.handled;
       }
-      if (key == LogicalKeyboardKey.arrowLeft ||
-          key == LogicalKeyboardKey.arrowRight) {
-        return KeyEventResult.ignored;
+      if (key == LogicalKeyboardKey.arrowDown) {
+        return KeyEventResult.handled;
       }
+      if (key == LogicalKeyboardKey.arrowLeft) {
+        if (_chaseSuggestDismissFocusNode.canRequestFocus) {
+          _chaseSuggestDismissFocusNode.requestFocus();
+        }
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowRight) {
+        if (_chaseSuggestSwitchFocusNode.canRequestFocus) {
+          _chaseSuggestSwitchFocusNode.requestFocus();
+        }
+        return KeyEventResult.handled;
+      }
+      if (!isRepeat &&
+          (key == LogicalKeyboardKey.select ||
+              key == LogicalKeyboardKey.enter ||
+              key == LogicalKeyboardKey.numpadEnter ||
+              key == LogicalKeyboardKey.space ||
+              key == LogicalKeyboardKey.gameButtonA)) {
+        if (_chaseSuggestDismissFocusNode.hasFocus) {
+          _dismissChaseSuggestionBanner();
+        } else {
+          _triggerChaseSuggestionSwitch();
+        }
+        return KeyEventResult.handled;
+      }
+      if (isRepeat) return KeyEventResult.handled;
     }
     if (chaseBannerActive &&
         !isRepeat &&
         (key == LogicalKeyboardKey.escape || key == LogicalKeyboardKey.goBack)) {
-      _liveInstabilityDetector.dismiss();
-      setState(() => _showChaseSuggestionBanner = false);
-      _rootFocusNode.requestFocus();
+      _dismissChaseSuggestionBanner(fromBackKey: true);
       return KeyEventResult.handled;
     }
     if (chaseBannerActive &&
         !isRepeat &&
         key == LogicalKeyboardKey.arrowDown &&
         !chaseBannerFocused) {
-      _chaseSuggestSwitchFocusNode.requestFocus();
+      if (_chaseSuggestSwitchFocusNode.canRequestFocus) {
+        _chaseSuggestSwitchFocusNode.requestFocus();
+      }
       return KeyEventResult.handled;
     }
     if (!isRepeat &&
@@ -10384,6 +10616,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           unawaited(_setDesktopFullscreen(false));
           return;
         }
+        if (_showChaseSuggestionBanner &&
+            !_detailOpen &&
+            !_osdOpen &&
+            _channelPreviewDirection == null &&
+            _error == null &&
+            !_interrupted &&
+            !_switchingChannel &&
+            !_conflictHandled) {
+          final suppress = _suppressBackPopUntil;
+          if (suppress != null && DateTime.now().isBefore(suppress)) {
+            return;
+          }
+          _dismissChaseSuggestionBanner(fromBackKey: true);
+          return;
+        }
         switch (resolvePlayerBackOutcome(
           detailOpen: _detailOpen,
           osdOpen: _osdOpen,
@@ -10451,13 +10698,120 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                               ?.copyWith(color: Colors.white),
                           textAlign: TextAlign.center,
                         ),
-                        const SizedBox(height: 8),
-                        const Text(
-                          'nasne との接続やネットワークの状態を確認して、'
-                          'もう一度お試しください。',
-                          style: TextStyle(color: Colors.white70),
-                          textAlign: TextAlign.center,
-                        ),
+                        const SizedBox(height: 10),
+                        if (_diagnosingLiveFailure)
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 560),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.amberAccent,
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Flexible(
+                                  child: Text(
+                                    _liveDiagnosisProgress ??
+                                        '原因・受信状態を診断しています…',
+                                    key: const ValueKey(
+                                      'live_failure_diagnosis_progress',
+                                    ),
+                                    style: const TextStyle(
+                                      color: Colors.white70,
+                                      fontFeatures: [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                    textAlign: TextAlign.center,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        else if (_liveDiagnosis != null)
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 560),
+                            child: Container(
+                              key: const ValueKey('live_failure_diagnosis_box'),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 12,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.white.withValues(alpha: 0.08),
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: _liveDiagnosis!.cause ==
+                                          LiveFailureCause.antennaSignalPoor
+                                      ? Colors.amberAccent.withValues(
+                                          alpha: 0.75,
+                                        )
+                                      : Colors.white24,
+                                ),
+                              ),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    _liveDiagnosis!.headline,
+                                    style: const TextStyle(
+                                      color: Colors.amberAccent,
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                    textAlign: TextAlign.center,
+                                  ),
+                                  if (_liveDiagnosis!.measurement != null) ...[
+                                    const SizedBox(height: 8),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 4,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: Colors.black54,
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: Text(
+                                        _liveDiagnosis!
+                                            .measurement!
+                                            .formattedSummary,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 12,
+                                          fontFeatures: [
+                                            FontFeature.tabularFigures(),
+                                          ],
+                                        ),
+                                        textAlign: TextAlign.center,
+                                      ),
+                                    ),
+                                  ],
+                                  const SizedBox(height: 8),
+                                  Text(
+                                    _liveDiagnosis!.guidance,
+                                    style: const TextStyle(
+                                      color: Colors.white70,
+                                      fontSize: 13,
+                                    ),
+                                    textAlign: TextAlign.center,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          )
+                        else
+                          const Text(
+                            'nasne との接続やネットワークの状態を確認して、'
+                            'もう一度お試しください。',
+                            style: TextStyle(color: Colors.white70),
+                            textAlign: TextAlign.center,
+                          ),
                         const SizedBox(height: 16),
                         Wrap(
                           spacing: 12,
@@ -10471,6 +10825,24 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                                 onPressed: _retryFromStartError,
                                 icon: const Icon(Icons.refresh),
                                 label: const Text('再試行'),
+                              ),
+                            if (widget.live &&
+                                widget.onDiagnoseLiveStartFailure != null &&
+                                !_conflictHandled)
+                              OutlinedButton.icon(
+                                key: const ValueKey(
+                                  'error_recheck_reception_button',
+                                ),
+                                focusNode: _errorDiagnoseFocusNode,
+                                onPressed: _diagnosingLiveFailure
+                                    ? null
+                                    : () => unawaited(
+                                        _runLiveStartFailureDiagnosis(
+                                          refocusDiagnoseButton: true,
+                                        ),
+                                      ),
+                                icon: const Icon(Icons.settings_input_antenna),
+                                label: const Text('受信状態を再確認'),
                               ),
                             OutlinedButton.icon(
                               focusNode: _errorBackFocusNode,
@@ -10870,8 +11242,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   Widget _buildPipLayout(UiControlMode uiMode) {
-    final stack = Stack(
-      key: const ValueKey('player_pip_surface'),
+    final nasukaEnabled = ref.watch(homeAssistantProvider).enabled;
+    final videoSurface = Stack(
       fit: StackFit.expand,
       children: [
         Video(
@@ -10914,6 +11286,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             bottomSafePadding: 8.0,
             minFontSize: 9.0,
           ),
+      ],
+    );
+
+    final stack = Stack(
+      key: const ValueKey('player_pip_surface'),
+      fit: StackFit.expand,
+      children: [
+        if (nasukaEnabled)
+          NasukaPipFrame(
+            key: const ValueKey('nasuka_pip_frame'),
+            videoChild: videoSurface,
+          )
+        else
+          videoSurface,
         if (uiMode.isDesktop && _desktopPipHover) ...[
           Positioned(
             top: 8,
@@ -11362,7 +11748,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   Widget _buildChaseSuggestionCard() {
     final hint = _uiMode.isTv
-        ? '下キーで操作 / 戻るで閉じる'
+        ? '左右キーで選択・決定 / 戻るで閉じる'
         : '操作を選択するか閉じてください';
     return Positioned(
       left: 24,
@@ -11389,11 +11775,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             children: [
               const Row(
                 children: [
-                  Icon(Icons.timelapse, color: Colors.amberAccent, size: 18),
+                  Icon(Icons.history, color: Colors.amberAccent, size: 18),
                   SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      '回線が不安定です',
+                      '受信・回線が不安定です',
                       style: TextStyle(
                         color: Colors.amberAccent,
                         fontSize: 14,
@@ -11405,7 +11791,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               ),
               const SizedBox(height: 6),
               const Text(
-                '裏録画による「録画タイムシフト」に切り替えると、途切れた区間を欠けずに補充できます。',
+                '回線の途切れが原因の場合、裏録画の「録画タイムシフト」に切り替えると欠けずに補充できます（※アンテナ受信不良時は録画側も途切れます）。',
                 style: TextStyle(color: Colors.white, fontSize: 13),
               ),
               const SizedBox(height: 4),
@@ -11418,28 +11804,49 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
                   OutlinedButton(
+                    key: const ValueKey('chase_suggest_dismiss_button'),
                     focusNode: _chaseSuggestDismissFocusNode,
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: Colors.white,
-                      side: const BorderSide(color: Colors.white54),
+                    style: ButtonStyle(
+                      foregroundColor: const WidgetStatePropertyAll(
+                        Colors.white,
+                      ),
+                      backgroundColor: WidgetStateProperty.resolveWith((states) {
+                        if (states.contains(WidgetState.focused)) {
+                          return Colors.white.withValues(alpha: 0.22);
+                        }
+                        return Colors.transparent;
+                      }),
+                      side: WidgetStateProperty.resolveWith((states) {
+                        if (states.contains(WidgetState.focused)) {
+                          return const BorderSide(
+                            color: Colors.amberAccent,
+                            width: 2.5,
+                          );
+                        }
+                        return const BorderSide(color: Colors.white54);
+                      }),
                     ),
-                    onPressed: () {
-                      _liveInstabilityDetector.dismiss();
-                      setState(() => _showChaseSuggestionBanner = false);
-                      if (_rootFocusNode.canRequestFocus) {
-                        _rootFocusNode.requestFocus();
-                      }
-                    },
+                    onPressed: _dismissChaseSuggestionBanner,
                     child: const Text('このまま続ける'),
                   ),
                   const SizedBox(width: 8),
                   FilledButton.icon(
+                    key: const ValueKey('chase_suggest_switch_button'),
                     focusNode: _chaseSuggestSwitchFocusNode,
-                    onPressed: () {
-                      setState(() => _showChaseSuggestionBanner = false);
-                      unawaited(_executeChaseModeToggle(true));
-                    },
-                    icon: const Icon(Icons.timelapse, size: 18),
+                    autofocus: _uiMode.isTv,
+                    style: ButtonStyle(
+                      side: WidgetStateProperty.resolveWith((states) {
+                        if (states.contains(WidgetState.focused)) {
+                          return const BorderSide(
+                            color: Colors.white,
+                            width: 2.5,
+                          );
+                        }
+                        return BorderSide.none;
+                      }),
+                    ),
+                    onPressed: _triggerChaseSuggestionSwitch,
+                    icon: const Icon(Icons.history, size: 18),
                     label: const Text('切り替える'),
                   ),
                 ],
@@ -11554,9 +11961,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   Widget _buildReconnectPill({required bool belowCornerNotice}) {
     final aheadSec = math.max(_bufferedAheadSeconds, _bufferDeltaSeconds).floor();
-    final label = aheadSec >= 1
-        ? '回線再接続中…（バッファ残 ${_formatShortDurationSeconds(aheadSec)}）'
-        : '回線再接続中…';
+    final showRemainingBuffer = _playingNow && !_buffering && aheadSec >= 1;
+    final baseLabel = widget.live ? '映像を再接続中…' : '再接続中…';
+    final label = showRemainingBuffer
+        ? '$baseLabel（バッファ残 ${_formatShortDurationSeconds(aheadSec)}）'
+        : baseLabel;
     return Positioned(
       top: belowCornerNotice ? 52 : 16,
       right: 20,
@@ -11619,51 +12028,71 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       fallbackLabel: fallbackLabel,
       isTopUp: _osdBufferToppingUp,
     );
+    final nasukaEnabled = ref.watch(homeAssistantProvider).enabled;
+    final progressColor = resolveSeekProgressBarColor(
+      isChasePlayback: widget.isChasePlayback,
+    );
+    final compactLoading = MediaQuery.sizeOf(context).shortestSide < 520;
     return IgnorePointer(
       child: Center(
-        child: DecoratedBox(
-          decoration: const BoxDecoration(
-            color: Colors.black87,
-            borderRadius: BorderRadius.all(Radius.circular(12)),
-          ),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (nasukaEnabled)
+              NasukaLoadingCompanion(
+                key: const ValueKey('nasuka_loading_companion'),
+                isBuffering: spec.showProgressBar || _buffering,
+                isChasePlayback: widget.isChasePlayback,
+                compact: compactLoading,
+              ),
+            DecoratedBox(
+              decoration: const BoxDecoration(
+                color: Colors.black87,
+                borderRadius: BorderRadius.all(Radius.circular(12)),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 14,
+                ),
+                child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: Colors.white,
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Text(
+                          spec.caption,
+                          style: const TextStyle(color: Colors.white),
+                        ),
+                      ],
+                    ),
+                    if (spec.showProgressBar) ...[
+                      const SizedBox(height: 10),
+                      SizedBox(
+                        width: 220,
+                        child: LinearProgressIndicator(
+                          value: spec.progress,
+                          backgroundColor: Colors.white24,
+                          color: progressColor,
+                          minHeight: 5,
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 12),
-                    Text(
-                      spec.caption,
-                      style: const TextStyle(color: Colors.white),
-                    ),
+                    ],
                   ],
                 ),
-                if (spec.showProgressBar) ...[
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    width: 220,
-                    child: LinearProgressIndicator(
-                      value: spec.progress,
-                      backgroundColor: Colors.white24,
-                      color: Colors.lightBlueAccent,
-                      minHeight: 5,
-                    ),
-                  ),
-                ],
-              ],
+              ),
             ),
-          ),
+          ],
         ),
       ),
     );
@@ -11766,10 +12195,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     double? bufferFraction,
     List<double> tickFractions = const [],
     bool interactive = false,
+    Color barColor = Colors.lightBlueAccent,
     ValueChanged<double>? onScrubUpdate,
     ValueChanged<double>? onScrubEnd,
   }) {
-    const barColor = Colors.lightBlueAccent;
     final clampedPos = posFraction.clamp(0.0, 1.0);
     final clampedBuf = bufferFraction?.clamp(clampedPos, 1.0);
     final trackHeight = interactive ? 26.0 : 18.0;
@@ -11921,6 +12350,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               bufferFraction: bufferFraction,
               tickFractions: ticks,
               interactive: interactive && dur > Duration.zero,
+              barColor: resolveSeekProgressBarColor(
+                isChasePlayback: widget.isChasePlayback,
+              ),
               onScrubUpdate: _onRecordedScrubUpdate,
               onScrubEnd: _onRecordedScrubEnd,
             ),
@@ -12293,8 +12725,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (widget.isChasePlayback)
         buildPlayerOsdStatusBadge(
           label: '録画タイムシフト',
-          color: const Color(0xFF00796B),
-          icon: Icons.timelapse,
+          color: chasePlaybackAccentColor,
+          icon: Icons.history,
         ),
       if (widget.live && _sameChannelRecording)
         buildPlayerOsdStatusBadge(
@@ -12566,7 +12998,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (widget.onToggleChaseMode != null)
         _osdButton(
           icon: widget.isChasePlayback
-              ? Icons.timelapse
+              ? Icons.history
               : Icons.history_toggle_off,
           label: widget.isChasePlayback ? '録画タイムシフト ON' : '録画タイムシフト OFF',
           compact: compact,
@@ -12612,7 +13044,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _osdButton(
           key: const ValueKey('player_pip_button'),
           icon: Icons.picture_in_picture_alt,
-          label: 'ピクチャ イン ピクチャ',
+          label: 'PinP',
           compact: compact,
           onPressed: () => unawaited(_togglePip()),
         ),
@@ -12755,8 +13187,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                     const SizedBox(width: 6),
                     buildPlayerOsdStatusBadge(
                       label: '録画タイムシフト',
-                      color: const Color(0xFF00796B),
-                      icon: Icons.timelapse,
+                      color: chasePlaybackAccentColor,
+                      icon: Icons.history,
                     ),
                   ],
                   if (widget.live && _sameChannelRecording) ...[
@@ -13266,7 +13698,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                       ),
                       onPressed: () =>
                           unawaited(_executeChaseModeToggle(true)),
-                      icon: const Icon(Icons.timelapse, size: 18),
+                      icon: const Icon(Icons.history, size: 18),
                       label: const Text('録画タイムシフトで開く'),
                     ),
                   OutlinedButton.icon(

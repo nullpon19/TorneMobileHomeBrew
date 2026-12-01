@@ -1685,4 +1685,99 @@ void main() {
     expect(qualityDesc, contains('設定変更後に新しく録画する番組から反映'));
     expect(speedDesc, contains('設定変更後に新しく録画する番組から反映'));
   });
+
+  test('canBatchDeleteRecordedTitle excludes protected and recording items', () {
+    expect(
+      canBatchDeleteRecordedTitle(const RecordedTitle(id: '1', title: '通常番組')),
+      isTrue,
+    );
+    expect(
+      canBatchDeleteRecordedTitle(
+        const RecordedTitle(id: '2', title: '保護番組', protectFlag: true),
+      ),
+      isFalse,
+    );
+    expect(
+      canBatchDeleteRecordedTitle(
+        const RecordedTitle(id: '3', title: '録画中番組', recordingFlag: true),
+      ),
+      isFalse,
+    );
+  });
+
+  testWidgets(
+    'recorded titles long-press opens quick menu and multi-select batch deletes only eligible titles',
+    (tester) async {
+      usePhoneSize(tester);
+      final fixture = Fixture(
+        titles: [
+          RecordedTitle(
+            id: '101',
+            title: '消せる番組A',
+            scheduledStart: DateTime.parse('2026-12-01T10:00:00+09:00'),
+            scheduledDurationSeconds: 1800,
+            channelName: 'テスト放送',
+          ),
+          RecordedTitle(
+            id: '102',
+            title: '消せる番組B',
+            scheduledStart: DateTime.parse('2026-12-01T11:00:00+09:00'),
+            scheduledDurationSeconds: 1800,
+            channelName: 'テスト放送',
+          ),
+          RecordedTitle(
+            id: '103',
+            title: '保護番組C',
+            scheduledStart: DateTime.parse('2026-12-01T12:00:00+09:00'),
+            scheduledDurationSeconds: 1800,
+            channelName: 'テスト放送',
+            protectFlag: true,
+          ),
+          RecordedTitle(
+            id: '104',
+            title: '録画中番組D',
+            scheduledStart: DateTime.parse('2026-12-01T13:00:00+09:00'),
+            scheduledDurationSeconds: 1800,
+            channelName: 'テスト放送',
+            recordingFlag: true,
+          ),
+        ],
+      );
+      await tester.pumpWidget(fixture.app());
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('録画済み'));
+      await tester.pumpAndSettle();
+
+      // Long-press opens the quick menu instead of jumping straight to delete.
+      await tester.longPress(find.text('消せる番組A'));
+      await tester.pumpAndSettle();
+      expect(find.text('この番組を削除'), findsOneWidget);
+      expect(find.text('複数選択して一括削除…'), findsOneWidget);
+      expect(find.text('保護する'), findsOneWidget);
+
+      // Entering multi-select from quick menu pre-selects 消せる番組A (1 selected).
+      await tester.tap(find.text('複数選択して一括削除…'));
+      await tester.pumpAndSettle();
+      expect(find.text('1 件選択中'), findsOneWidget);
+
+      // Select all visible eligible titles (only A and B; C is protected, D is recording).
+      await tester.tap(find.byKey(const ValueKey('titles_batch_toggle_all_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('2 件選択中'), findsOneWidget);
+
+      // Execute batch delete -> confirmation dialog -> deletes A & B, preserves C & D.
+      await tester.tap(find.byKey(const ValueKey('titles_batch_delete_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('2 件の録画を削除'), findsOneWidget);
+      await tester.tap(find.text('2 件を削除'));
+      await tester.pumpAndSettle();
+
+      expect(fixture.titlesService.deletedIds, unorderedEquals(['101', '102']));
+      expect(find.text('消せる番組A'), findsNothing);
+      expect(find.text('消せる番組B'), findsNothing);
+      expect(find.text('保護番組C'), findsOneWidget);
+      expect(find.text('録画中番組D'), findsOneWidget);
+    },
+  );
 }
