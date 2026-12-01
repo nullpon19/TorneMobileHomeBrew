@@ -6,7 +6,7 @@
 
 ## 対応機器・動作環境（世代別）
 
-> **実機で動作確認できているのは Fire TV Stick 4K Max（第2世代 / Fire OS 8）および Fire TV Stick 4K Max（第1世代 / Fire OS 7・ユーザー報告）**です。その他の端末は OS / API 要件およびハードウェア仕様に基づく対応見込みとなります。
+> **実機で動作確認できているのは Fire TV Stick 4K Max（第2世代 / Fire OS 8）、Fire TV Stick 4K Max（第1世代 / Fire OS 7・ユーザー報告）、および Fire TV Stick（第3世代 / Fire OS 7）**です。その他の端末は OS / API 要件およびハードウェア仕様に基づく対応見込みとなります。
 
 | モデル（世代） | 発売年 | OS（ベース Android / API） | RAM | ストレージ | 対応状況・目安 |
 | :--- | :---: | :--- | :---: | :---: | :--- |
@@ -14,7 +14,7 @@
 | **Fire TV Stick 4K（第2世代）** | 2023 | Fire OS 8（Android 11 / API 30） | 2 GB | 8 GB | **◎ 対応見込み**（空き容量注意） |
 | **Fire TV Cube（第3世代 / 第2世代）** | 2022 / 2019 | Fire OS 7（Android 9 / API 28） | 2 GB | 16 GB | **◎ 対応見込み**（未検証） |
 | **Fire TV Stick 4K Max（第1世代）** | 2021 | Fire OS 7（Android 9 / API 28） | 2 GB | 8 GB | **○ 実機動作確認済み**（ユーザー報告・DR 再生は設定「映像デコード方式 → MPEG-2 のみSW」推奨） |
-| **Fire TV Stick（第3世代 / HD Fire OS版 / Lite）** | 2020〜2024 | Fire OS 7（Android 9 / API 28） | 1 GB | 8 GB | **△ 制限あり**（未検証・RAM 1GB のためモバイル画質推奨） |
+| **Fire TV Stick（第3世代 / HD Fire OS版 / Lite）** | 2020〜2024 | Fire OS 7（Android 9 / API 28） | 1 GB | 8 GB | **○ 第3世代 実機動作確認済み**（HD/Lite は未検証・RAM 1GB のためモバイル画質推奨） |
 | **Fire TV Stick 4K（第1世代） / Cube（第1世代） / Fire TV（第3世代）** | 2017〜2018 | Fire OS 6（Android 7.1 / API 25） | 1.5〜2 GB | 8〜16 GB | **△ 対応見込み**（未検証・旧 SoC のため負荷に注意） |
 | **Fire TV Stick（第2世代以前） / Fire TV（第1・2世代）** | 〜2016 | Fire OS 5（Android 5.1 / API 22） | 1〜2 GB | 8 GB | **✕ 非対応**（Android 7.0 / API 24 未満） |
 | **Fire TV Stick 4K Select / 4K 第3世代 / HD (2026 Vega版)** | 2025〜2026 | Vega OS（独自 Linux OS） | 1 GB〜 | — | **✕ 非対応**（Android 非互換のため APK 導入不可） |
@@ -24,6 +24,15 @@
 ---
 
 ## 今回追加・改善した機能
+
+### v1.5.0-mod.11 での新機能・改善点
+1. **アプリアイコンおよび Fire TV ホーム画面バナーの刷新（4 OS 全対応）**
+   - Android / Fire TV（Adaptive Icon・Fire TV 横長バナー含む）、iOS / iPadOS、macOS、Windows のアプリアイコンを新デザインへ一新しました。
+2. **録画タイムシフト中のシークバー色統一＆OSD 表記整理**
+   - 録画タイムシフト再生時のシークバー（進捗バー・ツマミ枠・読み込みプログレスバー）の色を、「録画タイムシフト」バッジと同色（ティール `#00796B`）へ統一し、通常録画再生との区別を一目で分かりやすくしました。
+   - 再生 OSD の「ピクチャ イン ピクチャ」ボタン表記をコンパクトな **`PinP`** へ短縮しました。
+3. **Fire TV Stick（第 3 世代 / Fire OS 7）での実機動作確認＆UI 演出ブラッシュアップ**
+   - Fire TV Stick 第 3 世代（Fire OS 7 / RAM 1 GB）での実機動作を確認し、その他細かい UI・表示まわりの調整を行いました。
 
 ### v1.5.0-mod.10 での新機能・改善点
 1. **録画タイムシフトの大幅安定化・番組跨ぎ自動追従・終了時 3 択対応**
