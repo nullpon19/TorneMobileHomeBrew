@@ -62,7 +62,7 @@ android {
         // You can force using the value of versionCode by specifying the `-P force-version-code-ignoring-abi=true`
         // flag during build.
         versionCode = flutter.versionCode
-        versionName = "${flutter.versionName}-mod.13"
+        versionName = "${flutter.versionName}-mod.14"
     }
 
     buildTypes {
