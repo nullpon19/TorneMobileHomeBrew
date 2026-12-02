@@ -1399,24 +1399,11 @@ class LiveSwitchingChannelOverlay extends StatelessWidget {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   if (hasLogo) ...[
-                    Container(
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(3),
-                      ),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 3,
-                        vertical: 1.5,
-                      ),
-                      child: SizedBox(
-                        width: 28,
-                        height: 18,
-                        child: Image.memory(
-                          meta.channelLogoBytes!,
-                          fit: BoxFit.contain,
-                          gaplessPlayback: true,
-                        ),
-                      ),
+                    ChannelLogoPlate(
+                      bytes: meta.channelLogoBytes!,
+                      width: 32,
+                      height: 18,
+                      darkSurface: true,
                     ),
                     const SizedBox(width: 8),
                   ],

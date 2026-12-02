@@ -2331,6 +2331,7 @@ void main() {
           meta: LiveSwitchingChannelMeta(
             channelName: 'ＡＫＴ秋田テレビ１',
             channelNumber: '081',
+            channelLogoBytes: Uint8List.fromList([1, 2, 3, 4]),
             programTitle: 'Live News あきた[字]',
             timeRangeWithDuration: formatLiveSwitchingTimeRange(
               start: start,
@@ -2350,6 +2351,7 @@ void main() {
           find.byKey(const ValueKey('live_switching_channel_overlay')),
           findsOneWidget,
         );
+        expect(find.byType(ChannelLogoPlate), findsOneWidget);
         expect(find.text('081'), findsOneWidget);
         expect(find.text('ＡＫＴ秋田テレビ１'), findsOneWidget);
         expect(find.text('Live News あきた'), findsOneWidget);
