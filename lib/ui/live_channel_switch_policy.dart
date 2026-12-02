@@ -127,6 +127,65 @@ ResolvedLiveSwitchProgram resolveLiveSwitchEntryProgram({
   );
 }
 
+/// Resolves the next broadcast programme following the active event at [now]
+/// from [guideEvents], returning `null` when EPG lacks upcoming items.
+ResolvedLiveSwitchProgram? resolveLiveNextProgram({
+  required List<EpgEvent> guideEvents,
+  required DateTime now,
+  DateTime? currentProgramEnd,
+}) {
+  final sorted = sortEpgEventsByStart(guideEvents);
+  if (sorted.isEmpty) return null;
+  final currentEv = findActiveEpgEvent(sorted, now);
+  EpgEvent? fallbackAfterCurrent;
+  for (final ev in sorted) {
+    final trimmedTitle = (ev.title ?? '').trim();
+    if (trimmedTitle.isEmpty) continue;
+    if (currentEv != null) {
+      if (identical(ev, currentEv) || ev.start == currentEv.start) continue;
+      if (!ev.start.isBefore(currentEv.end)) {
+        return ResolvedLiveSwitchProgram(
+          programTitle: trimmedTitle,
+          broadcastTimeRange:
+              '${formatTimeJst(ev.start)}–${formatTimeJst(ev.end)}',
+          isStale: false,
+          progressFraction: 0.0,
+        );
+      }
+      if (fallbackAfterCurrent == null && ev.start.isAfter(currentEv.start)) {
+        fallbackAfterCurrent = ev;
+      }
+    } else if (currentProgramEnd != null) {
+      if (!ev.start.isBefore(currentProgramEnd)) {
+        return ResolvedLiveSwitchProgram(
+          programTitle: trimmedTitle,
+          broadcastTimeRange:
+              '${formatTimeJst(ev.start)}–${formatTimeJst(ev.end)}',
+          isStale: false,
+          progressFraction: 0.0,
+        );
+      }
+    } else if (ev.start.isAfter(now)) {
+      return ResolvedLiveSwitchProgram(
+        programTitle: trimmedTitle,
+        broadcastTimeRange:
+            '${formatTimeJst(ev.start)}–${formatTimeJst(ev.end)}',
+        isStale: false,
+        progressFraction: 0.0,
+      );
+    }
+  }
+  final fallback = fallbackAfterCurrent;
+  if (fallback == null) return null;
+  return ResolvedLiveSwitchProgram(
+    programTitle: fallback.title!.trim(),
+    broadcastTimeRange:
+        '${formatTimeJst(fallback.start)}–${formatTimeJst(fallback.end)}',
+    isStale: false,
+    progressFraction: 0.0,
+  );
+}
+
 /// Computes the wrapped adjacent channel index inside a band of [count]
 /// channels, returning `-1` when switching is unavailable.
 int adjacentLiveChannelIndex({

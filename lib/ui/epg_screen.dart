@@ -240,6 +240,94 @@ double resolveEpgChannelWidth(double viewportWidth) {
   return _defaultChannelWidth;
 }
 
+/// Minimum allowed zoom scale factor for pinch-to-zoom on [EpgScreen].
+const double epgMinZoomScale = 0.65;
+
+/// Maximum allowed zoom scale factor for pinch-to-zoom on [EpgScreen].
+const double epgMaxZoomScale = 1.65;
+
+/// Computed layout & typography metrics derived from an EPG zoom scale factor.
+class EpgZoomMetrics {
+  const EpgZoomMetrics({
+    required this.zoomScale,
+    required this.pxPerMinute,
+    required this.channelWidth,
+    required this.timeFontSize,
+    required this.titleFontSize,
+    required this.headerFontSize,
+    required this.titleLineHeightPx,
+    required this.timeRowHeightPx,
+    required this.badgeScale,
+    required this.compactHeader,
+  });
+
+  final double zoomScale;
+  final double pxPerMinute;
+  final double channelWidth;
+  final double timeFontSize;
+  final double titleFontSize;
+  final double headerFontSize;
+  final double titleLineHeightPx;
+  final double timeRowHeightPx;
+  final double badgeScale;
+  final bool compactHeader;
+}
+
+/// Computes EPG grid dimensions and typography sizes tuned for [zoomScale]
+/// inside a viewport of [viewportWidth]. At `1.0` it matches the unzoomed
+/// defaults identically.
+EpgZoomMetrics computeEpgZoomMetrics({
+  required double viewportWidth,
+  required double zoomScale,
+}) {
+  final clamped = zoomScale.clamp(epgMinZoomScale, epgMaxZoomScale).toDouble();
+  final baseWidth = resolveEpgChannelWidth(viewportWidth);
+  final channelWidth = (clamped - 1.0).abs() < 0.0001
+      ? baseWidth
+      : (baseWidth * clamped).clamp(96.0, 340.0).toDouble();
+  final pxPerMinute = _pxPerMinute * clamped;
+  final timeFontSize = (11.0 * clamped.clamp(0.80, 1.35))
+      .clamp(9.0, 15.0)
+      .toDouble();
+  final titleFontSize = (12.0 * clamped.clamp(0.78, 1.38))
+      .clamp(9.5, 16.5)
+      .toDouble();
+  final headerFontSize = (12.0 * clamped.clamp(0.80, 1.30))
+      .clamp(9.5, 15.0)
+      .toDouble();
+  final titleLineHeightPx = titleFontSize * 1.42;
+  final timeRowHeightPx = timeFontSize * 1.45;
+  final badgeScale = clamped.clamp(0.80, 1.25).toDouble();
+  return EpgZoomMetrics(
+    zoomScale: clamped,
+    pxPerMinute: pxPerMinute,
+    channelWidth: channelWidth,
+    timeFontSize: timeFontSize,
+    titleFontSize: titleFontSize,
+    headerFontSize: headerFontSize,
+    titleLineHeightPx: titleLineHeightPx,
+    timeRowHeightPx: timeRowHeightPx,
+    badgeScale: badgeScale,
+    compactHeader: channelWidth < 126.0,
+  );
+}
+
+/// Computes the new scroll offset that keeps the grid point under [focalCoord]
+/// anchored when scaling from [oldScale] to [newScale].
+double computeZoomAnchoredOffset({
+  required double currentOffset,
+  required double focalCoord,
+  required double oldScale,
+  required double newScale,
+  required double maxScrollExtent,
+}) {
+  if (oldScale <= 0 || newScale <= 0 || maxScrollExtent <= 0) return 0.0;
+  final contentCoord = math.max(0.0, currentOffset) + math.max(0.0, focalCoord);
+  final scaledCoord = contentCoord * (newScale / oldScale);
+  final target = scaledCoord - math.max(0.0, focalCoord);
+  return target.clamp(0.0, maxScrollExtent).toDouble();
+}
+
 /// Resolves the horizontal snap target for [pixels] given [channelWidth] and
 /// bounds `[minScrollExtent, maxScrollExtent]`, treating [maxScrollExtent]
 /// as a valid snap stop so right-edge remainders never bounce back left.
@@ -391,6 +479,8 @@ class _GuideGridScroll extends StatefulWidget {
     required this.gridController,
     required this.bodyController,
     required this.channelWidth,
+    required this.zoomScale,
+    required this.onZoomUpdate,
     required this.child,
   });
 
@@ -403,6 +493,13 @@ class _GuideGridScroll extends StatefulWidget {
   /// Resolved width of a single channel column.
   final double channelWidth;
 
+  /// Current zoom scale factor applied to the EPG grid.
+  final double zoomScale;
+
+  /// Called as the user pinches (touch 2-finger or trackpad) with the new
+  /// zoom scale and local focal coordinate relative to this viewport.
+  final void Function(double newZoom, Offset localFocalPoint) onZoomUpdate;
+
   final Widget child;
 
   @override
@@ -412,8 +509,8 @@ class _GuideGridScroll extends StatefulWidget {
 class _GuideGridScrollState extends State<_GuideGridScroll> {
   Drag? _horizontalDrag;
   Drag? _verticalDrag;
-  ScrollHoldController? _horizontalHold;
-  ScrollHoldController? _verticalHold;
+  bool _pinching = false;
+  double _pinchStartZoom = 1.0;
 
   ScrollPosition? get _horizontalPosition =>
       widget.gridController.hasClients ? widget.gridController.position : null;
@@ -423,67 +520,91 @@ class _GuideGridScrollState extends State<_GuideGridScroll> {
 
   @override
   void dispose() {
-    _horizontalHold?.cancel();
     _horizontalDrag?.cancel();
-    _verticalHold?.cancel();
     _verticalDrag?.cancel();
     super.dispose();
   }
-
-  void _disposeHorizontalHold() => _horizontalHold = null;
-
-  void _disposeVerticalHold() => _verticalHold = null;
 
   void _disposeHorizontalDrag() => _horizontalDrag = null;
 
   void _disposeVerticalDrag() => _verticalDrag = null;
 
-  // The handlers below mirror ScrollableState's touch handlers,
-  // once per axis: hold on down, drag on start, and the drag
-  // hand-off disposes the hold on its own.
-  void _handleDragDown(DragDownDetails details) {
-    _horizontalHold = _horizontalPosition?.hold(_disposeHorizontalHold);
-    _verticalHold = _verticalPosition?.hold(_disposeVerticalHold);
-  }
-
-  void _handleDragStart(DragStartDetails details) {
+  void _startDrags(Offset globalPosition, Offset localPosition) {
+    final details = DragStartDetails(
+      globalPosition: globalPosition,
+      localPosition: localPosition,
+    );
     final horizontal = _horizontalPosition;
-    if (horizontal != null) {
+    if (horizontal != null && _horizontalDrag == null) {
       _horizontalDrag = horizontal.drag(details, _disposeHorizontalDrag);
     }
-    if (_horizontalHold != null) _disposeHorizontalHold();
     final vertical = _verticalPosition;
-    if (vertical != null) {
+    if (vertical != null && _verticalDrag == null) {
       _verticalDrag = vertical.drag(details, _disposeVerticalDrag);
     }
-    if (_verticalHold != null) _disposeVerticalHold();
   }
 
-  void _handleDragUpdate(DragUpdateDetails details) {
-    // ScrollDragController reads primaryDelta, so each axis
-    // gets the pan delta projected onto it, as the framework's
-    // two-dimensional scrollable does.
+  void _cancelDrags() {
+    _horizontalDrag?.cancel();
+    _horizontalDrag = null;
+    _verticalDrag?.cancel();
+    _verticalDrag = null;
+  }
+
+  void _handleScaleStart(ScaleStartDetails details) {
+    if (details.pointerCount >= 2) {
+      _pinching = true;
+      _pinchStartZoom = widget.zoomScale;
+      _cancelDrags();
+      return;
+    }
+    _pinching = false;
+    _startDrags(details.focalPoint, details.localFocalPoint);
+  }
+
+  void _handleScaleUpdate(ScaleUpdateDetails details) {
+    if (details.pointerCount >= 2 || (_pinching && details.scale != 1.0)) {
+      if (!_pinching) {
+        _pinching = true;
+        _pinchStartZoom = widget.zoomScale;
+        _cancelDrags();
+      }
+      final nextZoom = (_pinchStartZoom * details.scale)
+          .clamp(epgMinZoomScale, epgMaxZoomScale)
+          .toDouble();
+      widget.onZoomUpdate(nextZoom, details.localFocalPoint);
+      return;
+    }
+    if (_pinching) return;
+    if (_horizontalDrag == null && _verticalDrag == null) {
+      _startDrags(details.focalPoint, details.localFocalPoint);
+    }
+    final d = details.focalPointDelta;
     _horizontalDrag?.update(
       DragUpdateDetails(
         sourceTimeStamp: details.sourceTimeStamp,
-        delta: Offset(details.delta.dx, 0.0),
-        primaryDelta: details.delta.dx,
-        globalPosition: details.globalPosition,
-        localPosition: details.localPosition,
+        delta: Offset(d.dx, 0.0),
+        primaryDelta: d.dx,
+        globalPosition: details.focalPoint,
+        localPosition: details.localFocalPoint,
       ),
     );
     _verticalDrag?.update(
       DragUpdateDetails(
         sourceTimeStamp: details.sourceTimeStamp,
-        delta: Offset(0.0, details.delta.dy),
-        primaryDelta: details.delta.dy,
-        globalPosition: details.globalPosition,
-        localPosition: details.localPosition,
+        delta: Offset(0.0, d.dy),
+        primaryDelta: d.dy,
+        globalPosition: details.focalPoint,
+        localPosition: details.localFocalPoint,
       ),
     );
   }
 
-  void _handleDragEnd(DragEndDetails details) {
+  void _handleScaleEnd(ScaleEndDetails details) {
+    if (_pinching) {
+      _pinching = false;
+      return;
+    }
     final velocity = details.velocity.pixelsPerSecond;
     _horizontalDrag?.end(
       DragEndDetails(
@@ -499,52 +620,51 @@ class _GuideGridScrollState extends State<_GuideGridScroll> {
     );
   }
 
-  void _handleDragCancel() {
-    _horizontalHold?.cancel();
-    _horizontalDrag?.cancel();
-    _verticalHold?.cancel();
-    _verticalDrag?.cancel();
-  }
-
   @override
   Widget build(BuildContext context) {
-    return RawGestureDetector(
-      gestures: <Type, GestureRecognizerFactory>{
-        PanGestureRecognizer:
-            GestureRecognizerFactoryWithHandlers<PanGestureRecognizer>(
-              () => PanGestureRecognizer(
-                supportedDevices: const <PointerDeviceKind>{
-                  PointerDeviceKind.touch,
-                  PointerDeviceKind.mouse,
-                  PointerDeviceKind.stylus,
-                  PointerDeviceKind.invertedStylus,
-                  PointerDeviceKind.trackpad,
-                  PointerDeviceKind.unknown,
+    return Listener(
+      onPointerSignal: (event) {
+        if (event is PointerScaleEvent && event.scale != 1.0) {
+          final nextZoom = (widget.zoomScale * event.scale)
+              .clamp(epgMinZoomScale, epgMaxZoomScale)
+              .toDouble();
+          widget.onZoomUpdate(nextZoom, event.localPosition);
+        }
+      },
+      child: RawGestureDetector(
+        gestures: <Type, GestureRecognizerFactory>{
+          ScaleGestureRecognizer:
+              GestureRecognizerFactoryWithHandlers<ScaleGestureRecognizer>(
+                () => ScaleGestureRecognizer(
+                  supportedDevices: const <PointerDeviceKind>{
+                    PointerDeviceKind.touch,
+                    PointerDeviceKind.mouse,
+                    PointerDeviceKind.stylus,
+                    PointerDeviceKind.invertedStylus,
+                    PointerDeviceKind.trackpad,
+                    PointerDeviceKind.unknown,
+                  },
+                ),
+                (ScaleGestureRecognizer instance) {
+                  instance
+                    ..onStart = _handleScaleStart
+                    ..onUpdate = _handleScaleUpdate
+                    ..onEnd = _handleScaleEnd
+                    ..dragStartBehavior = DragStartBehavior.start
+                    ..gestureSettings = MediaQuery.maybeGestureSettingsOf(
+                      context,
+                    );
                 },
               ),
-              (PanGestureRecognizer instance) {
-                instance
-                  ..onDown = _handleDragDown
-                  ..onStart = _handleDragStart
-                  ..onUpdate = _handleDragUpdate
-                  ..onEnd = _handleDragEnd
-                  ..onCancel = _handleDragCancel
-                  ..dragStartBehavior = DragStartBehavior.start
-                  ..velocityTrackerBuilder = ScrollConfiguration.of(context)
-                      .velocityTrackerBuilder(context)
-                  ..gestureSettings = MediaQuery.maybeGestureSettingsOf(
-                    context,
-                  );
-              },
-            ),
-      },
-      child: ScrollConfiguration(
-        behavior: const _EpgGridScrollBehavior(),
-        child: SingleChildScrollView(
-          controller: widget.gridController,
-          scrollDirection: Axis.horizontal,
-          physics: _ChannelSnapPhysics(channelWidth: widget.channelWidth),
-          child: widget.child,
+        },
+        child: ScrollConfiguration(
+          behavior: const _EpgGridScrollBehavior(),
+          child: SingleChildScrollView(
+            controller: widget.gridController,
+            scrollDirection: Axis.horizontal,
+            physics: _ChannelSnapPhysics(channelWidth: widget.channelWidth),
+            child: widget.child,
+          ),
         ),
       ),
     );
@@ -584,6 +704,9 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
   String? _pendingFocusTileKey;
   LiveWatchedChannelTarget? _pendingReturnTarget;
   double _lastChannelWidth = 180.0;
+  double _zoomScale = 1.0;
+  bool _showZoomBadge = false;
+  Timer? _zoomBadgeTimer;
 
   @override
   void initState() {
@@ -593,6 +716,96 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
     _link(_bodyController, _rulerController);
     _tabBackHandlers = ref.read(tabBackHandlersProvider);
     _tabBackHandlers[AppTabs.epg] = _handleBackFromGrid;
+  }
+
+  void _handleZoomUpdate(double newZoom, Offset localFocalPoint) {
+    final clamped = newZoom.clamp(epgMinZoomScale, epgMaxZoomScale).toDouble();
+    final oldZoom = _zoomScale;
+    if ((clamped - oldZoom).abs() < 0.002) return;
+    final oldGridOffset =
+        _gridController.hasClients ? _gridController.offset : 0.0;
+    final oldBodyOffset =
+        _bodyController.hasClients ? _bodyController.offset : 0.0;
+    final focalX = localFocalPoint.dx;
+    final focalY = math.max(0.0, localFocalPoint.dy - _headerHeight);
+    _zoomBadgeTimer?.cancel();
+    setState(() {
+      _zoomScale = clamped;
+      _showZoomBadge = true;
+    });
+    _zoomBadgeTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _showZoomBadge = false);
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_gridController.hasClients) {
+        final pos = _gridController.position;
+        final targetX = computeZoomAnchoredOffset(
+          currentOffset: oldGridOffset,
+          focalCoord: focalX,
+          oldScale: oldZoom,
+          newScale: clamped,
+          maxScrollExtent: pos.maxScrollExtent,
+        );
+        if ((pos.pixels - targetX).abs() > 0.5) {
+          _gridController.jumpTo(targetX);
+        }
+      }
+      if (_bodyController.hasClients) {
+        final pos = _bodyController.position;
+        final targetY = computeZoomAnchoredOffset(
+          currentOffset: oldBodyOffset,
+          focalCoord: focalY,
+          oldScale: oldZoom,
+          newScale: clamped,
+          maxScrollExtent: pos.maxScrollExtent,
+        );
+        if ((pos.pixels - targetY).abs() > 0.5) {
+          _bodyController.jumpTo(targetY);
+        }
+      }
+    });
+  }
+
+  void _resetZoom() {
+    _zoomBadgeTimer?.cancel();
+    if ((_zoomScale - 1.0).abs() < 0.002 && !_showZoomBadge) return;
+    final oldZoom = _zoomScale;
+    final oldGridOffset =
+        _gridController.hasClients ? _gridController.offset : 0.0;
+    final oldBodyOffset =
+        _bodyController.hasClients ? _bodyController.offset : 0.0;
+    setState(() {
+      _zoomScale = 1.0;
+      _showZoomBadge = false;
+    });
+    if ((oldZoom - 1.0).abs() >= 0.002) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (_gridController.hasClients) {
+          final pos = _gridController.position;
+          final targetX = computeZoomAnchoredOffset(
+            currentOffset: oldGridOffset,
+            focalCoord: pos.viewportDimension / 2,
+            oldScale: oldZoom,
+            newScale: 1.0,
+            maxScrollExtent: pos.maxScrollExtent,
+          );
+          _gridController.jumpTo(targetX);
+        }
+        if (_bodyController.hasClients) {
+          final pos = _bodyController.position;
+          final targetY = computeZoomAnchoredOffset(
+            currentOffset: oldBodyOffset,
+            focalCoord: pos.viewportDimension / 2,
+            oldScale: oldZoom,
+            newScale: 1.0,
+            maxScrollExtent: pos.maxScrollExtent,
+          );
+          _bodyController.jumpTo(targetY);
+        }
+      });
+    }
   }
 
   void _link(ScrollController from, ScrollController to) {
@@ -619,6 +832,7 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
     if (_tabBackHandlers[AppTabs.epg] == _handleBackFromGrid) {
       _tabBackHandlers.remove(AppTabs.epg);
     }
+    _zoomBadgeTimer?.cancel();
     _topBarFocusNode.dispose();
     _daySelectorFocusNode.dispose();
     _gridFocusNode.dispose();
@@ -772,7 +986,10 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
             0,
             match.event.start.difference(dayStart).inMinutes,
           );
-          final targetY = math.max(0.0, (startMin - 60) * _pxPerMinute);
+          final targetY = math.max(
+            0.0,
+            (startMin - 60) * _pxPerMinute * _zoomScale,
+          );
           _bodyController.jumpTo(
             targetY.clamp(
               _bodyController.position.minScrollExtent,
@@ -1244,6 +1461,10 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
                 scrolledToNow: _scrolledToNow,
                 onScrolledToNow: () => _scrolledToNow = true,
                 onChannelWidthChanged: (w) => _lastChannelWidth = w,
+                zoomScale: _zoomScale,
+                showZoomBadge: _showZoomBadge,
+                onZoomUpdate: _handleZoomUpdate,
+                onResetZoom: _resetZoom,
                 pendingFocusTileKey: _pendingFocusTileKey,
                 onPendingFocusClaimed: () {
                   if (mounted && _pendingFocusTileKey != null) {
@@ -1285,6 +1506,10 @@ class _GuideView extends StatelessWidget {
     required this.scrolledToNow,
     required this.onScrolledToNow,
     this.onChannelWidthChanged,
+    this.zoomScale = 1.0,
+    this.showZoomBadge = false,
+    required this.onZoomUpdate,
+    required this.onResetZoom,
     this.pendingFocusTileKey,
     this.onPendingFocusClaimed,
   });
@@ -1319,6 +1544,10 @@ class _GuideView extends StatelessWidget {
   final bool scrolledToNow;
   final VoidCallback onScrolledToNow;
   final ValueChanged<double>? onChannelWidthChanged;
+  final double zoomScale;
+  final bool showZoomBadge;
+  final void Function(double newZoom, Offset localFocalPoint) onZoomUpdate;
+  final VoidCallback onResetZoom;
   final String? pendingFocusTileKey;
   final VoidCallback? onPendingFocusClaimed;
 
@@ -1428,7 +1657,10 @@ class _GuideView extends StatelessWidget {
           // raw target exceeds the maximum extent, and an out-of-range
           // rest position leaves the grid in a corrected state that
           // does not accept drags cleanly (plan 23).
-          final target = math.max(0, minutes * _pxPerMinute).toDouble();
+          final target = math.max(
+            0,
+            minutes * _pxPerMinute * zoomScale,
+          ).toDouble();
           bodyController.jumpTo(
             math.min(target, bodyController.position.maxScrollExtent),
           );
@@ -1436,6 +1668,12 @@ class _GuideView extends StatelessWidget {
         onScrolledToNow();
       });
     }
+
+    final rulerPxPerMinute = _pxPerMinute * zoomScale;
+    final rulerFontSize = (11.0 * zoomScale.clamp(0.80, 1.35))
+        .clamp(9.0, 15.0)
+        .toDouble();
+    final isZoomed = (zoomScale - 1.0).abs() >= 0.01;
 
     return Column(
       children: [
@@ -1450,75 +1688,129 @@ class _GuideView extends StatelessWidget {
         ),
         const Divider(height: 1),
         Expanded(
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+          child: Stack(
             children: [
-              SizedBox(
-                width: _rulerWidth,
-                child: Column(
-                  children: [
-                    const SizedBox(height: _headerHeight),
-                    Expanded(
-                      child: _TimeRuler(
-                        controller: rulerController,
-                        reservedSpans: reservedSpans,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const VerticalDivider(width: 1),
-              Expanded(
-                child: Focus(
-                  focusNode: gridFocusNode,
-                  canRequestFocus: false,
-                  skipTraversal: true,
-                  onKeyEvent: _handleGridKeyEvent,
-                  child: LayoutBuilder(
-                    builder: (context, constraints) {
-                      final channelWidth = resolveEpgChannelWidth(
-                        constraints.maxWidth,
-                      );
-                      onChannelWidthChanged?.call(channelWidth);
-                      return _GuideGridScroll(
-                        gridController: gridController,
-                        bodyController: bodyController,
-                        channelWidth: channelWidth,
-                        child: SizedBox(
-                          width: channelWidth * guide.services.length,
-                          child: Column(
-                            children: [
-                              _ChannelHeader(
-                                services: guide.services,
-                                logos: logos,
-                                channelWidth: channelWidth,
-                              ),
-                              Expanded(
-                                key: gridViewportKey,
-                                child: _DayGrid(
-                                  reg: reg,
-                                  services: guide.services,
-                                  ownedSchedules: ownedSchedules,
-                                  isMultiNasne: isMultiNasne,
-                                  reservedStyle: reservedStyle,
-                                  hiddenGenres: hiddenGenres,
-                                  onWatchEvent: onWatchEvent,
-                                  dayStart: dayStart,
-                                  dayEnd: dayEnd,
-                                  controller: bodyController,
-                                  channelWidth: channelWidth,
-                                  pendingFocusTileKey: pendingFocusTileKey,
-                                  onPendingFocusClaimed: onPendingFocusClaimed,
-                                ),
-                              ),
-                            ],
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: _rulerWidth,
+                    child: Column(
+                      children: [
+                        const SizedBox(height: _headerHeight),
+                        Expanded(
+                          child: _TimeRuler(
+                            controller: rulerController,
+                            reservedSpans: reservedSpans,
+                            pxPerMinute: rulerPxPerMinute,
+                            fontSize: rulerFontSize,
                           ),
                         ),
-                      );
-                    },
+                      ],
+                    ),
+                  ),
+                  const VerticalDivider(width: 1),
+                  Expanded(
+                    child: Focus(
+                      focusNode: gridFocusNode,
+                      canRequestFocus: false,
+                      skipTraversal: true,
+                      onKeyEvent: _handleGridKeyEvent,
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          final metrics = computeEpgZoomMetrics(
+                            viewportWidth: constraints.maxWidth,
+                            zoomScale: zoomScale,
+                          );
+                          final channelWidth = metrics.channelWidth;
+                          onChannelWidthChanged?.call(channelWidth);
+                          return _GuideGridScroll(
+                            gridController: gridController,
+                            bodyController: bodyController,
+                            channelWidth: channelWidth,
+                            zoomScale: zoomScale,
+                            onZoomUpdate: onZoomUpdate,
+                            child: SizedBox(
+                              width: channelWidth * guide.services.length,
+                              child: Column(
+                                children: [
+                                  _ChannelHeader(
+                                    services: guide.services,
+                                    logos: logos,
+                                    channelWidth: channelWidth,
+                                    metrics: metrics,
+                                  ),
+                                  Expanded(
+                                    key: gridViewportKey,
+                                    child: _DayGrid(
+                                      reg: reg,
+                                      services: guide.services,
+                                      ownedSchedules: ownedSchedules,
+                                      isMultiNasne: isMultiNasne,
+                                      reservedStyle: reservedStyle,
+                                      hiddenGenres: hiddenGenres,
+                                      onWatchEvent: onWatchEvent,
+                                      dayStart: dayStart,
+                                      dayEnd: dayEnd,
+                                      controller: bodyController,
+                                      channelWidth: channelWidth,
+                                      metrics: metrics,
+                                      pendingFocusTileKey: pendingFocusTileKey,
+                                      onPendingFocusClaimed:
+                                          onPendingFocusClaimed,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (showZoomBadge || isZoomed)
+                Positioned(
+                  top: _headerHeight + 8,
+                  right: 12,
+                  child: Material(
+                    color: Colors.black.withValues(alpha: 0.72),
+                    borderRadius: BorderRadius.circular(16),
+                    child: InkWell(
+                      key: const ValueKey('epg_zoom_badge'),
+                      borderRadius: BorderRadius.circular(16),
+                      onTap: onResetZoom,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.zoom_in,
+                              color: Colors.white,
+                              size: 14,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              isZoomed
+                                  ? '${(zoomScale * 100).round()}% · リセット'
+                                  : '100%',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                   ),
                 ),
-              ),
             ],
           ),
         ),
@@ -1645,15 +1937,20 @@ class _ChannelHeader extends StatelessWidget {
     required this.services,
     required this.logos,
     required this.channelWidth,
+    required this.metrics,
   });
 
   final List<EpgServiceGuide> services;
   final Map<int, List<int>> logos;
   final double channelWidth;
+  final EpgZoomMetrics metrics;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final compact = metrics.compactHeader;
+    final logoW = compact ? 28.0 : 38.0;
+    final logoH = compact ? 16.0 : 22.0;
     return SizedBox(
       height: _headerHeight,
       child: Row(
@@ -1672,32 +1969,35 @@ class _ChannelHeader extends StatelessWidget {
               return SizedBox(
                 width: channelWidth,
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
+                  padding: EdgeInsets.symmetric(
+                    horizontal: compact ? 3 : 6,
                     vertical: 3,
                   ),
                   child: Column(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
                       if (logoBytes != null || numberLabel != null) ...[
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            if (logoBytes != null)
-                              ChannelLogoPlate(
-                                bytes: logoBytes,
-                                width: 38,
-                                height: 22,
-                              ),
-                            if (logoBytes != null && numberLabel != null)
-                              const SizedBox(width: 6),
-                            if (numberLabel != null)
-                              ChannelNumberBadge(
-                                label: numberLabel,
-                                compact: true,
-                              ),
-                          ],
+                        FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              if (logoBytes != null)
+                                ChannelLogoPlate(
+                                  bytes: logoBytes,
+                                  width: logoW,
+                                  height: logoH,
+                                ),
+                              if (logoBytes != null && numberLabel != null)
+                                SizedBox(width: compact ? 3 : 6),
+                              if (numberLabel != null)
+                                ChannelNumberBadge(
+                                  label: numberLabel,
+                                  compact: true,
+                                ),
+                            ],
+                          ),
                         ),
                         const SizedBox(height: 2),
                       ],
@@ -1705,7 +2005,9 @@ class _ChannelHeader extends StatelessWidget {
                         service.channel.serviceName,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontSize: metrics.headerFontSize,
+                        ),
                         textAlign: TextAlign.center,
                       ),
                     ],
@@ -1723,10 +2025,14 @@ class _TimeRuler extends StatelessWidget {
   const _TimeRuler({
     required this.controller,
     this.reservedSpans = const [],
+    this.pxPerMinute = _pxPerMinute,
+    this.fontSize = 12.0,
   });
 
   final ScrollController controller;
   final List<({double startMin, double endMin})> reservedSpans;
+  final double pxPerMinute;
+  final double fontSize;
 
   @override
   Widget build(BuildContext context) {
@@ -1737,17 +2043,17 @@ class _TimeRuler extends StatelessWidget {
       controller: controller,
       physics: const NeverScrollableScrollPhysics(),
       child: SizedBox(
-        height: 24 * 60 * _pxPerMinute,
+        height: 24 * 60 * pxPerMinute,
         child: Stack(
           children: [
             for (final span in reservedSpans)
               Positioned(
-                top: span.startMin * _pxPerMinute,
+                top: span.startMin * pxPerMinute,
                 right: 0,
                 width: 4,
                 height: math.max(
                   4.0,
-                  (span.endMin - span.startMin) * _pxPerMinute,
+                  (span.endMin - span.startMin) * pxPerMinute,
                 ),
                 child: DecoratedBox(
                   decoration: BoxDecoration(
@@ -1758,13 +2064,13 @@ class _TimeRuler extends StatelessWidget {
               ),
             for (var hour = 0; hour < 24; hour++)
               Positioned(
-                top: hour * 60 * _pxPerMinute + 2,
+                top: hour * 60 * pxPerMinute + 2,
                 left: 0,
                 right: 5,
                 child: Text(
                   '$hour',
                   textAlign: TextAlign.center,
-                  style: theme.textTheme.bodySmall,
+                  style: theme.textTheme.bodySmall?.copyWith(fontSize: fontSize),
                 ),
               ),
           ],
@@ -1787,6 +2093,7 @@ class _DayGrid extends StatelessWidget {
     required this.dayEnd,
     required this.controller,
     required this.channelWidth,
+    required this.metrics,
     this.pendingFocusTileKey,
     this.onPendingFocusClaimed,
   });
@@ -1802,12 +2109,14 @@ class _DayGrid extends StatelessWidget {
   final DateTime dayEnd;
   final ScrollController controller;
   final double channelWidth;
+  final EpgZoomMetrics metrics;
   final String? pendingFocusTileKey;
   final VoidCallback? onPendingFocusClaimed;
 
   @override
   Widget build(BuildContext context) {
-    final dayHeight = 24 * 60 * _pxPerMinute;
+    final pxPerMinute = metrics.pxPerMinute;
+    final dayHeight = 24 * 60 * pxPerMinute;
     return SingleChildScrollView(
       controller: controller,
       child: SizedBox(
@@ -1817,7 +2126,7 @@ class _DayGrid extends StatelessWidget {
             // Hour gridlines.
             for (var hour = 0; hour <= 24; hour++)
               Positioned(
-                top: hour * 60 * _pxPerMinute,
+                top: hour * 60 * pxPerMinute,
                 left: 0,
                 right: 0,
                 child: const Divider(height: 1),
@@ -1846,6 +2155,7 @@ class _DayGrid extends StatelessWidget {
                               channelName: services[i].channel.serviceName,
                               reg: reg,
                               dayStart: dayStart,
+                              metrics: metrics,
                               suppressed: epgGenreSuppressed(
                                 event.genreLevel1,
                                 hiddenGenres,
@@ -1874,6 +2184,7 @@ class _DayGrid extends StatelessWidget {
                   dayStart: dayStart,
                   dayEnd: dayEnd,
                   dayHeight: dayHeight,
+                  pxPerMinute: pxPerMinute,
                 ),
               ),
             ),
@@ -1892,6 +2203,7 @@ class _EventTile extends StatefulWidget {
     required this.channelName,
     required this.reg,
     required this.dayStart,
+    required this.metrics,
     required this.suppressed,
     required this.reservedStyle,
     this.matchedOwnedSchedule,
@@ -1906,6 +2218,7 @@ class _EventTile extends StatefulWidget {
   final String channelName;
   final RegisteredNasne reg;
   final DateTime dayStart;
+  final EpgZoomMetrics metrics;
 
   /// The event's genre is one the viewer marked as not
   /// watched (plan 95): the tile paints as a blank of plain
@@ -1980,8 +2293,9 @@ class _EventTileState extends State<_EventTile> {
       24 * 60,
       event.end.difference(widget.dayStart).inMinutes,
     );
-    final top = startMin * _pxPerMinute;
-    final height = math.max(10, (endMin - startMin) * _pxPerMinute - 1);
+    final m = widget.metrics;
+    final top = startMin * m.pxPerMinute;
+    final height = math.max(10.0, (endMin - startMin) * m.pxPerMinute - 1);
     final title = event.title;
     final parsedTitle = title != null ? parseBroadcastTitleBadges(title) : null;
     final timeText = formatTimeJst(event.start);
@@ -1997,22 +2311,26 @@ class _EventTileState extends State<_EventTile> {
         ? Colors.white
         : reservedBorderColor;
     final timeStyle = theme.textTheme.labelSmall?.copyWith(
+      fontSize: m.timeFontSize,
       color: useReservedFill ? Colors.white : theme.colorScheme.primary,
       fontWeight: FontWeight.bold,
     );
     final titleStyle = theme.textTheme.bodySmall?.copyWith(
+      fontSize: m.titleFontSize,
       color: useReservedFill ? Colors.white : null,
     );
-    // Title lines that fit under the time line: the time line is
-    // about 16px at the labelSmall size and a title line about
-    // 17px, with 2px of vertical padding at each edge.
-    final maxTitleLines = ((height - 4 - 16) / 17).floor();
+    final maxTitleLines =
+        ((height - 4 - m.timeRowHeightPx) / m.titleLineHeightPx).floor();
+    final compactFontSize = math.max(8.5, m.titleFontSize * 0.85);
     final hideContent = widget.suppressed && !useReservedFill;
     final Widget content = hideContent
         ? const SizedBox.expand()
         : maxTitleLines >= 1
         ? Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+            padding: EdgeInsets.symmetric(
+              horizontal: m.compactHeader ? 3 : 4,
+              vertical: 2,
+            ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -2021,7 +2339,7 @@ class _EventTileState extends State<_EventTile> {
                     if (isReserved) ...[
                       Icon(
                         Icons.fiber_manual_record,
-                        size: 10,
+                        size: 10 * m.badgeScale,
                         color: reservedDotColor,
                       ),
                       const SizedBox(width: 2),
@@ -2037,7 +2355,7 @@ class _EventTileState extends State<_EventTile> {
                       const SizedBox(width: 4),
                       Expanded(
                         child: SizedBox(
-                          height: 14,
+                          height: 14 * m.badgeScale,
                           child: ClipRect(
                             child: Wrap(
                               spacing: 2,
@@ -2049,6 +2367,7 @@ class _EventTileState extends State<_EventTile> {
                                     label: tag,
                                     inverted: useReservedFill,
                                     isDark: isDark,
+                                    badgeScale: m.badgeScale,
                                   ),
                               ],
                             ),
@@ -2064,8 +2383,9 @@ class _EventTileState extends State<_EventTile> {
                     child: EpgFormattedTitleText(
                       parsed: parsedTitle,
                       style: titleStyle,
-                      maxLines: maxTitleLines.clamp(1, 4),
+                      maxLines: maxTitleLines.clamp(1, 5),
                       inverted: useReservedFill,
+                      badgeScale: m.badgeScale,
                     ),
                   ),
               ],
@@ -2074,21 +2394,24 @@ class _EventTileState extends State<_EventTile> {
         : Padding(
             // Compact form for tiles too short for two lines:
             // time and title share one small line.
-            padding: const EdgeInsets.symmetric(horizontal: 4),
+            padding: EdgeInsets.symmetric(horizontal: m.compactHeader ? 3 : 4),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
                 if (isReserved) ...[
                   Icon(
                     Icons.fiber_manual_record,
-                    size: 9,
+                    size: 9 * m.badgeScale,
                     color: reservedDotColor,
                   ),
                   const SizedBox(width: 2),
                 ],
                 Text(
                   timeText,
-                  style: timeStyle?.copyWith(fontSize: 10, height: 1.1),
+                  style: timeStyle?.copyWith(
+                    fontSize: compactFontSize,
+                    height: 1.1,
+                  ),
                 ),
                 if (parsedTitle != null) ...[
                   const SizedBox(width: 4),
@@ -2096,12 +2419,13 @@ class _EventTileState extends State<_EventTile> {
                     child: EpgFormattedTitleText(
                       parsed: parsedTitle,
                       style: titleStyle?.copyWith(
-                        fontSize: 10,
+                        fontSize: compactFontSize,
                         height: 1.1,
                       ),
                       maxLines: 1,
                       inverted: useReservedFill,
                       compact: true,
+                      badgeScale: m.badgeScale,
                     ),
                   ),
                 ],

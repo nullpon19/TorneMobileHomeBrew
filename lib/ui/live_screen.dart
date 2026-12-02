@@ -34,6 +34,7 @@ import 'error_messages.dart';
 import 'format.dart';
 import 'live_channel_switch_policy.dart';
 import 'live_chase_policy.dart';
+import 'live_mini_epg_strip.dart';
 import 'live_recording_policy.dart';
 import 'multi_nasne_policy.dart';
 import 'playback_launcher.dart';
@@ -2127,6 +2128,218 @@ List<EpgEvent> _serviceEventsFromGuide(EpgGuide? guide, LiveChannel channel) {
   return const [];
 }
 
+int _miniEpgBandOrder(String bandId) =>
+    switch (broadcastingTypeForLiveBandId(bandId)) {
+      terrestrialBroadcastingType => 0,
+      bsBroadcastingType => 1,
+      csBroadcastingType => 2,
+      _ => 3,
+    };
+
+LiveMiniEpgSnapshot _assembleAllBandsMiniEpgSnapshot({
+  required ProviderContainer container,
+  required RegisteredNasne reg,
+  required List<LiveChannelSwitchEntry> allEntries,
+  required EpgGuide? terrestrialGuide,
+  required EpgGuide? bsGuide,
+  required bool loadingOtherBands,
+}) {
+  final sortedEntries = List<LiveChannelSwitchEntry>.of(allEntries)
+    ..sort(
+      (a, b) => _miniEpgBandOrder(a.channel.bandId).compareTo(
+        _miniEpgBandOrder(b.channel.bandId),
+      ),
+    );
+  final allChannels = [for (final e in sortedEntries) e.channel];
+  final guideEvents = <String, List<EpgEvent>>{
+    ..._bandGuideEventsMap(terrestrialGuide, allChannels),
+    ..._bandGuideEventsMap(bsGuide, allChannels),
+  };
+  final cachedChannels = <Channel>[
+    ...container.read(channelsProvider(reg)).value ??
+        [
+          for (final s in terrestrialGuide?.services ?? const <EpgServiceGuide>[])
+            s.channel,
+        ],
+    ...container.read(bsChannelsProvider(reg)).value ??
+        [
+          for (final s in bsGuide?.services ?? const <EpgServiceGuide>[])
+            s.channel,
+        ],
+    ...container.read(csChannelsProvider(reg)).value ?? const <Channel>[],
+  ];
+  final numbers = <String, String>{};
+  final logos = <String, Uint8List>{};
+  final terLogos =
+      container.read(channelLogosProvider(reg)).value ?? const <int, List<int>>{};
+  final bsLogos =
+      container.read(bsChannelLogosProvider(reg)).value ??
+      const <int, List<int>>{};
+  final csLogos =
+      container.read(csChannelLogosProvider(reg)).value ??
+      const <int, List<int>>{};
+  for (final ch in allChannels) {
+    final key = liveServiceKey(ch);
+    final numLabel = resolveLiveChannelNumberLabel(ch, cachedChannels);
+    if (numLabel != null) numbers[key] = numLabel;
+    final bandType = broadcastingTypeForLiveBandId(ch.bandId);
+    final bandLogos = switch (bandType) {
+      terrestrialBroadcastingType => terLogos,
+      bsBroadcastingType => bsLogos,
+      csBroadcastingType => csLogos,
+      _ => null,
+    };
+    final logo = bandLogos != null
+        ? resolveLiveChannelLogoBytes(ch, bandLogos)
+        : (resolveLiveChannelLogoBytes(ch, terLogos) ??
+              resolveLiveChannelLogoBytes(ch, bsLogos) ??
+              resolveLiveChannelLogoBytes(ch, csLogos));
+    if (logo != null) logos[key] = logo;
+  }
+  return LiveMiniEpgSnapshot(
+    entries: sortedEntries,
+    guideEventsByServiceKey: guideEvents,
+    channelNumbers: numbers,
+    channelLogos: logos,
+    loadingOtherBands: loadingOtherBands,
+  );
+}
+
+List<LiveChannelSwitchEntry> _cachedAllBandEntries(
+  ProviderContainer container,
+  RegisteredNasne reg,
+  List<RegisteredNasne> multiNasneRegs,
+  List<LiveChannelSwitchEntry> currentBandFallback,
+) {
+  final showSubchannels = container.read(showSubchannelsProvider);
+  if (multiNasneRegs.length <= 1) {
+    final raw = container.read(liveChannelsProvider(reg)).value;
+    if (raw == null) return currentBandFallback;
+    final filtered = liveBandsWithSubchannelSetting(raw, showSubchannels);
+    return [
+      for (final band in filtered)
+        for (final ch in band.channels)
+          LiveChannelSwitchEntry(
+            channel: ch,
+            primaryReg: reg,
+            candidates: [OwnedLiveChannel(reg: reg, channel: ch)],
+          ),
+    ];
+  }
+  final loadedSources = <({RegisteredNasne reg, List<LiveBand> bands})>[];
+  for (final r in multiNasneRegs) {
+    final raw = container.read(liveChannelsProvider(r)).value;
+    if (raw != null) {
+      loadedSources.add((
+        reg: r,
+        bands: liveBandsWithSubchannelSetting(raw, showSubchannels),
+      ));
+    }
+  }
+  if (loadedSources.isEmpty) return currentBandFallback;
+  final mergedBands = mergeLiveBands(loadedSources, preferredReg: reg);
+  return [
+    for (final band in mergedBands)
+      for (final m in band.channels)
+        LiveChannelSwitchEntry(
+          channel: m.primary,
+          primaryReg: m.primaryReg,
+          candidates: m.candidates,
+        ),
+  ];
+}
+
+Future<LiveMiniEpgSnapshot> _loadAllBandsMiniEpgSnapshot({
+  required ProviderContainer container,
+  required RegisteredNasne reg,
+  required List<RegisteredNasne> multiNasneRegs,
+  required List<LiveChannelSwitchEntry> currentBandFallback,
+}) async {
+  final showSubchannels = container.read(showSubchannelsProvider);
+  Future<T?> safeRead<T>(Future<T> future) async {
+    try {
+      return await future.timeout(const Duration(seconds: 8));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  final regsToFetch = multiNasneRegs.length <= 1 ? [reg] : multiNasneRegs;
+  final results = await Future.wait([
+    Future.wait([
+      for (final r in regsToFetch)
+        safeRead(container.read(liveChannelsProvider(r).future)).then(
+          (raw) => (reg: r, bands: raw),
+        ),
+    ]),
+    safeRead(container.read(epgGuideProvider(reg).future)),
+    safeRead(container.read(bsEpgGuideProvider(reg).future)),
+    safeRead(container.read(channelsProvider(reg).future)),
+    safeRead(container.read(bsChannelsProvider(reg).future)),
+    safeRead(container.read(csChannelsProvider(reg).future)),
+    safeRead(container.read(channelLogosProvider(reg).future)),
+    safeRead(container.read(bsChannelLogosProvider(reg).future)),
+    safeRead(container.read(csChannelLogosProvider(reg).future)),
+  ]);
+
+  final rawBandResults =
+      results[0] as List<({RegisteredNasne reg, List<LiveBand>? bands})>;
+  final terGuide = results[1] as EpgGuide?;
+  final bsGuide = results[2] as EpgGuide?;
+
+  final List<LiveChannelSwitchEntry> allEntries;
+  if (multiNasneRegs.length <= 1) {
+    final raw = rawBandResults.isNotEmpty ? rawBandResults.first.bands : null;
+    if (raw != null) {
+      final filtered = liveBandsWithSubchannelSetting(raw, showSubchannels);
+      allEntries = [
+        for (final band in filtered)
+          for (final ch in band.channels)
+            LiveChannelSwitchEntry(
+              channel: ch,
+              primaryReg: reg,
+              candidates: [OwnedLiveChannel(reg: reg, channel: ch)],
+            ),
+      ];
+    } else {
+      allEntries = currentBandFallback;
+    }
+  } else {
+    final loadedSources = <({RegisteredNasne reg, List<LiveBand> bands})>[
+      for (final r in rawBandResults)
+        if (r.bands != null)
+          (
+            reg: r.reg,
+            bands: liveBandsWithSubchannelSetting(r.bands!, showSubchannels),
+          ),
+    ];
+    if (loadedSources.isNotEmpty) {
+      final merged = mergeLiveBands(loadedSources, preferredReg: reg);
+      allEntries = [
+        for (final band in merged)
+          for (final m in band.channels)
+            LiveChannelSwitchEntry(
+              channel: m.primary,
+              primaryReg: m.primaryReg,
+              candidates: m.candidates,
+            ),
+      ];
+    } else {
+      allEntries = currentBandFallback;
+    }
+  }
+
+  return _assembleAllBandsMiniEpgSnapshot(
+    container: container,
+    reg: reg,
+    allEntries: allEntries,
+    terrestrialGuide:
+        terGuide ?? container.read(epgGuideProvider(reg)).value,
+    bsGuide: bsGuide ?? container.read(bsEpgGuideProvider(reg)).value,
+    loadingOtherBands: false,
+  );
+}
+
 Widget _buildLivePlayerScreen({
   required ProviderContainer container,
   required RegisteredNasne reg,
@@ -2212,6 +2425,22 @@ Widget _buildLivePlayerScreen({
   }
 
   final initialMeta = buildCachedChannelMeta();
+  final cachedTerGuide = container.read(epgGuideProvider(reg)).value;
+  final cachedBsGuide = container.read(bsEpgGuideProvider(reg)).value;
+  final cachedAllEntries = _cachedAllBandEntries(
+    container,
+    reg,
+    multiNasneRegs,
+    liveSwitchChannels,
+  );
+  final initialAllBandsMiniEpg = _assembleAllBandsMiniEpgSnapshot(
+    container: container,
+    reg: reg,
+    allEntries: cachedAllEntries,
+    terrestrialGuide: cachedTerGuide,
+    bsGuide: cachedBsGuide,
+    loadingOtherBands: cachedTerGuide == null || cachedBsGuide == null,
+  );
   return PlayerScreen(
     title: channel.channelName ?? channel.programTitle,
     session: session,
@@ -2229,6 +2458,13 @@ Widget _buildLivePlayerScreen({
     },
     initialLiveChannelNumbers: initialMeta.numbers,
     initialLiveChannelLogos: initialMeta.logos,
+    initialAllBandsMiniEpg: initialAllBandsMiniEpg,
+    loadAllBandsMiniEpg: () => _loadAllBandsMiniEpgSnapshot(
+      container: container,
+      reg: reg,
+      multiNasneRegs: multiNasneRegs,
+      currentBandFallback: liveSwitchChannels,
+    ),
     loadLiveChannelMetadata: () async {
       List<Channel> channels = const [];
       Map<int, List<int>> rawLogos = const {};

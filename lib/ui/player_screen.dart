@@ -200,6 +200,7 @@ import 'jikkyo_momentum_graph.dart';
 import 'jikkyo_overlay.dart';
 import 'live_channel_switch_policy.dart';
 import 'live_chase_policy.dart';
+import 'live_mini_epg_strip.dart';
 import 'live_recording_policy.dart';
 import 'multi_nasne_policy.dart';
 import 'nasuka_pip_frame.dart';
@@ -3088,6 +3089,8 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.initialLiveChannelNumbers = const {},
     this.initialLiveChannelLogos = const {},
     this.loadLiveChannelMetadata,
+    this.initialAllBandsMiniEpg,
+    this.loadAllBandsMiniEpg,
     this.onSwitchLiveChannel,
     this.onCheckRecordingConflict,
     this.onStartLiveAntennaMonitor,
@@ -3243,6 +3246,14 @@ class PlayerScreen extends ConsumerStatefulWidget {
   final Future<({Map<String, String> numbers, Map<String, Uint8List> logos})>
   Function()?
   loadLiveChannelMetadata;
+
+  /// Pre-loaded all-band (terrestrial / BS / CS) snapshot for the torne-style
+  /// live mini-EPG strip.
+  final LiveMiniEpgSnapshot? initialAllBandsMiniEpg;
+
+  /// Asynchronous all-band snapshot loader triggered when opening the live
+  /// mini-EPG strip while other bands are still uncached.
+  final Future<LiveMiniEpgSnapshot> Function()? loadAllBandsMiniEpg;
 
   /// Called when live playback actually exits (skipping `pushReplacement` hops
   /// such as channel/quality switches or failover), passing the last active channel.
@@ -3571,6 +3582,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   Map<String, String> _liveChannelNumbers = const {};
   Map<String, Uint8List> _liveChannelLogos = const {};
   bool _liveChannelMetaLoading = false;
+  bool _miniEpgOpen = false;
+  LiveMiniEpgSlot _miniEpgSlot = LiveMiniEpgSlot.now;
+  int _miniEpgFocusedIndex = 0;
+  LiveMiniEpgSnapshot? _allBandsMiniEpg;
+  bool _loadingAllBandsMiniEpg = false;
   String? _recordedChannelNumber;
   Uint8List? _recordedChannelLogo;
   bool _recordedChannelMetaLoading = false;
@@ -4314,6 +4330,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _liveChannelLogos = Map<String, Uint8List>.of(
       widget.initialLiveChannelLogos,
     );
+    _allBandsMiniEpg = widget.initialAllBandsMiniEpg;
     if (widget.live &&
         widget.loadLiveChannelMetadata != null &&
         (_liveChannelNumbers.isEmpty || _liveChannelLogos.isEmpty)) {
@@ -9125,6 +9142,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _syncDisplayedBufferBadge(force: true);
     setState(() {
       _channelPreviewDirection = null;
+      _miniEpgOpen = false;
       _osdOpen = true;
     });
     if (widget.live && _activeLiveChannel != null) {
@@ -9159,7 +9177,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   void _startOsdClockTimer() {
     _osdClockTimer?.cancel();
     _osdClockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      final active = _osdOpen || _isTouchSplitActive;
+      final active = _osdOpen || _miniEpgOpen || _isTouchSplitActive;
       if (!mounted || !active) return;
       _syncDisplayedBufferBadge();
       if (shouldPollLiveCacheOnOsdTick(
@@ -9209,7 +9227,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       );
     }
     _osdTimer?.cancel();
-    if (!_isTouchSplitActive) {
+    if (!_isTouchSplitActive && !_miniEpgOpen) {
       _osdClockTimer?.cancel();
       _osdClockTimer = null;
     }
@@ -9238,6 +9256,179 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _rootFocusNode.requestFocus();
       }
     });
+  }
+
+  LiveMiniEpgSnapshot get _effectiveMiniEpgSnapshot {
+    final multi = _allBandsMiniEpg;
+    if (multi != null && multi.entries.isNotEmpty) {
+      if (!_loadingAllBandsMiniEpg) return multi;
+      return LiveMiniEpgSnapshot(
+        entries: multi.entries,
+        guideEventsByServiceKey: multi.guideEventsByServiceKey,
+        channelNumbers: multi.channelNumbers,
+        channelLogos: multi.channelLogos,
+        loadingOtherBands: true,
+      );
+    }
+    return LiveMiniEpgSnapshot(
+      entries: _liveSwitchChannels,
+      guideEventsByServiceKey: _liveBandGuideEvents,
+      channelNumbers: _liveChannelNumbers,
+      channelLogos: _liveChannelLogos,
+      loadingOtherBands: _loadingAllBandsMiniEpg,
+    );
+  }
+
+  bool get _canOpenMiniEpg =>
+      widget.live && _effectiveMiniEpgSnapshot.entries.isNotEmpty;
+
+  void _openMiniEpg() {
+    final entries = _effectiveMiniEpgSnapshot.entries;
+    if (!widget.live || entries.isEmpty) return;
+    _channelPreviewTimer?.cancel();
+    final activeKey = _activeLiveChannel != null
+        ? liveServiceKey(_activeLiveChannel!)
+        : null;
+    final matchedIdx = activeKey == null
+        ? -1
+        : entries.indexWhere((e) => liveServiceKey(e.channel) == activeKey);
+    final initialIdx = matchedIdx >= 0
+        ? matchedIdx
+        : (_currentLiveSwitchIndex >= 0 &&
+                  _currentLiveSwitchIndex < entries.length
+              ? _currentLiveSwitchIndex
+              : 0);
+    setState(() {
+      _channelPreviewDirection = null;
+      _miniEpgFocusedIndex = initialIdx;
+      _miniEpgOpen = true;
+      if (!_isTouchSplitActive && _osdOpen) {
+        _osdOpen = false;
+        _detailOpen = false;
+        _osdTimer?.cancel();
+        _osdFadeController.reverse();
+      }
+    });
+    _startOsdClockTimer();
+    if (widget.loadAllBandsMiniEpg != null && !_loadingAllBandsMiniEpg) {
+      unawaited(_refreshAllBandsMiniEpg());
+    }
+  }
+
+  Future<void> _refreshAllBandsMiniEpg() async {
+    final loader = widget.loadAllBandsMiniEpg;
+    if (loader == null || _loadingAllBandsMiniEpg) return;
+    _loadingAllBandsMiniEpg = true;
+    if (mounted) setState(() {});
+    try {
+      final loaded = await loader();
+      if (!mounted) return;
+      final activeKey = _activeLiveChannel != null
+          ? liveServiceKey(_activeLiveChannel!)
+          : null;
+      final prevEntries = _effectiveMiniEpgSnapshot.entries;
+      final focusedKey =
+          (_miniEpgFocusedIndex >= 0 &&
+              _miniEpgFocusedIndex < prevEntries.length)
+          ? liveServiceKey(prevEntries[_miniEpgFocusedIndex].channel)
+          : activeKey;
+      final nextEntries = loaded.entries;
+      var nextIdx = focusedKey == null
+          ? -1
+          : nextEntries.indexWhere(
+              (e) => liveServiceKey(e.channel) == focusedKey,
+            );
+      if (nextIdx < 0 && nextEntries.isNotEmpty) {
+        nextIdx = _miniEpgFocusedIndex.clamp(0, nextEntries.length - 1);
+      }
+      setState(() {
+        _allBandsMiniEpg = loaded;
+        _loadingAllBandsMiniEpg = false;
+        if (nextIdx >= 0) _miniEpgFocusedIndex = nextIdx;
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _loadingAllBandsMiniEpg = false;
+          if (_allBandsMiniEpg != null) {
+            _allBandsMiniEpg = LiveMiniEpgSnapshot(
+              entries: _allBandsMiniEpg!.entries,
+              guideEventsByServiceKey: _allBandsMiniEpg!.guideEventsByServiceKey,
+              channelNumbers: _allBandsMiniEpg!.channelNumbers,
+              channelLogos: _allBandsMiniEpg!.channelLogos,
+              loadingOtherBands: false,
+            );
+          }
+        });
+      }
+    }
+  }
+
+  void _closeMiniEpg({bool fromBackKey = false}) {
+    if (fromBackKey) {
+      _suppressBackPopUntil = DateTime.now().add(
+        const Duration(milliseconds: 450),
+      );
+    }
+    if (!_miniEpgOpen) return;
+    setState(() => _miniEpgOpen = false);
+    if (!_osdOpen && !_isTouchSplitActive) {
+      _osdClockTimer?.cancel();
+      _osdClockTimer = null;
+    }
+  }
+
+  void _toggleMiniEpg() {
+    if (_miniEpgOpen) {
+      _closeMiniEpg();
+    } else {
+      _openMiniEpg();
+    }
+  }
+
+  void _moveMiniEpgFocus(int delta) {
+    final count = _effectiveMiniEpgSnapshot.entries.length;
+    if (count <= 0) return;
+    setState(() {
+      _miniEpgFocusedIndex = (_miniEpgFocusedIndex + delta + count) % count;
+    });
+  }
+
+  void _selectMiniEpgChannel(LiveChannelSwitchEntry target) {
+    final activeKey = _activeLiveChannel != null
+        ? liveServiceKey(_activeLiveChannel!)
+        : null;
+    _closeMiniEpg();
+    if (activeKey != null && liveServiceKey(target.channel) == activeKey) {
+      return;
+    }
+    unawaited(_executeLiveChannelSwitch(target));
+  }
+
+  Widget _buildLiveMiniEpgStripWidget({bool compact = false}) {
+    final snap = _effectiveMiniEpgSnapshot;
+    final activeKey = _activeLiveChannel != null
+        ? liveServiceKey(_activeLiveChannel!)
+        : null;
+    return LiveMiniEpgStrip(
+      snapshot: snap,
+      currentServiceKey: activeKey,
+      focusedIndex: _miniEpgFocusedIndex,
+      slot: _miniEpgSlot,
+      now: _now(),
+      isTvMode: _uiMode.isTv,
+      compact: compact,
+      onSelectSlot: (slot) {
+        if (_miniEpgSlot != slot) setState(() => _miniEpgSlot = slot);
+      },
+      onFocusIndexChanged: (idx) {
+        if (_miniEpgFocusedIndex != idx) {
+          setState(() => _miniEpgFocusedIndex = idx);
+        }
+      },
+      onSelectChannel: _selectMiniEpgChannel,
+      onClose: () => _closeMiniEpg(),
+    );
   }
 
   void _toggleOsd() {
@@ -10633,8 +10824,57 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
       return KeyEventResult.handled;
     }
+    if (_miniEpgOpen) {
+      if (key == LogicalKeyboardKey.arrowLeft) {
+        _moveMiniEpgFocus(-1);
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowRight) {
+        _moveMiniEpgFocus(1);
+        return KeyEventResult.handled;
+      }
+      if (event is KeyDownEvent) {
+        if (key == LogicalKeyboardKey.arrowUp ||
+            key == LogicalKeyboardKey.arrowDown) {
+          setState(() {
+            _miniEpgSlot = _miniEpgSlot == LiveMiniEpgSlot.now
+                ? LiveMiniEpgSlot.next
+                : LiveMiniEpgSlot.now;
+          });
+          return KeyEventResult.handled;
+        }
+        if (key == LogicalKeyboardKey.select ||
+            key == LogicalKeyboardKey.enter ||
+            key == LogicalKeyboardKey.numpadEnter ||
+            key == LogicalKeyboardKey.gameButtonA) {
+          final entries = _effectiveMiniEpgSnapshot.entries;
+          if (entries.isNotEmpty) {
+            final idx = _miniEpgFocusedIndex.clamp(0, entries.length - 1);
+            _selectMiniEpgChannel(entries[idx]);
+          } else {
+            _closeMiniEpg();
+          }
+          return KeyEventResult.handled;
+        }
+        if (key == LogicalKeyboardKey.escape ||
+            key == LogicalKeyboardKey.goBack ||
+            key == LogicalKeyboardKey.contextMenu) {
+          _closeMiniEpg(fromBackKey: true);
+          return KeyEventResult.handled;
+        }
+        if (_uiMode.isDesktop && key == LogicalKeyboardKey.keyG) {
+          _closeMiniEpg();
+          return KeyEventResult.handled;
+        }
+      }
+      return KeyEventResult.handled;
+    }
     if (_uiMode.isDesktop) {
       if (event is KeyDownEvent) {
+        if (key == LogicalKeyboardKey.keyG && _canOpenMiniEpg) {
+          _toggleMiniEpg();
+          return KeyEventResult.handled;
+        }
         if (key == LogicalKeyboardKey.keyF) {
           unawaited(_toggleDesktopFullscreen());
           return KeyEventResult.handled;
@@ -10985,6 +11225,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
       return KeyEventResult.handled;
     }
+    if (key == LogicalKeyboardKey.arrowDown &&
+        widget.live &&
+        _canOpenMiniEpg) {
+      _openMiniEpg();
+      return KeyEventResult.handled;
+    }
     if (key == LogicalKeyboardKey.arrowUp ||
         key == LogicalKeyboardKey.arrowDown ||
         key == LogicalKeyboardKey.contextMenu ||
@@ -11078,6 +11324,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         if (didPop) return;
         if (_inPipMode && uiMode.isDesktop) {
           unawaited(_togglePip());
+          return;
+        }
+        if (_miniEpgOpen && !_detailOpen) {
+          _closeMiniEpg(fromBackKey: true);
           return;
         }
         if (uiMode.isDesktop &&
@@ -11705,6 +11955,25 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                               horizontalInset: touchHorizontalInset,
                             ),
                         ],
+                        if (_miniEpgOpen &&
+                            !_detailOpen &&
+                            !_interrupted &&
+                            _error == null &&
+                            !_switchingChannel) ...[
+                          if (!uiMode.isTv)
+                            Positioned.fill(
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.translucent,
+                                onTap: () => _closeMiniEpg(),
+                              ),
+                            ),
+                          Positioned(
+                            left: touchHorizontalInset,
+                            right: touchHorizontalInset,
+                            bottom: mediaPadding.bottom,
+                            child: _buildLiveMiniEpgStripWidget(),
+                          ),
+                        ],
                         if (_detailOpen && _hasProgramDetail)
                           Positioned(
                             top: 20,
@@ -12192,6 +12461,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                     volume: ref.watch(playerVolumeProvider),
                     muted: ref.watch(playerMutedProvider),
                     sliderWidth: constraints.maxWidth < 400 ? 84.0 : 108.0,
+                    showMiniEpg: _canOpenMiniEpg,
+                    miniEpgActive: _miniEpgOpen,
+                    onToggleMiniEpg: () {
+                      _toggleMiniEpg();
+                      _resetTouchPortraitOverlayTimer();
+                    },
                     showPip: _pipSupported,
                     pipActive: _inPipMode,
                     onInteract: _resetTouchPortraitOverlayTimer,
@@ -12233,11 +12508,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                 Expanded(
                   child: Container(
                     color: Colors.black,
-                    child: Center(
-                      child: AspectRatio(
-                        aspectRatio: 16 / 9,
-                        child: videoSurface,
-                      ),
+                    child: Column(
+                      children: [
+                        Expanded(
+                          child: Center(
+                            child: AspectRatio(
+                              aspectRatio: 16 / 9,
+                              child: videoSurface,
+                            ),
+                          ),
+                        ),
+                        if (_miniEpgOpen)
+                          _buildLiveMiniEpgStripWidget(compact: true),
+                      ],
                     ),
                   ),
                 ),
@@ -12247,6 +12530,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           : Column(
               children: [
                 AspectRatio(aspectRatio: 16 / 9, child: videoSurface),
+                if (_miniEpgOpen) _buildLiveMiniEpgStripWidget(compact: true),
                 Expanded(child: osdPanel),
               ],
             ),
@@ -13856,6 +14140,23 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                         color: badge.color,
                       ),
                     ],
+                  if (_canOpenMiniEpg) ...[
+                    const SizedBox(width: 6),
+                    VideoOverlayIconButton(
+                      key: const ValueKey('player_mini_epg_button'),
+                      icon: _miniEpgOpen
+                          ? Icons.view_column
+                          : Icons.view_column_outlined,
+                      tooltip: '全チャンネル番組表',
+                      active: _miniEpgOpen,
+                      size: 32,
+                      iconSize: 18,
+                      onPressed: () {
+                        _toggleMiniEpg();
+                        _resetOsdTimer();
+                      },
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -14100,6 +14401,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                           onVolumeChanged: _setPlayerVolume,
                         ),
                         const Spacer(),
+                        if (_canOpenMiniEpg)
+                          IconButton(
+                            key: const ValueKey('player_mini_epg_button'),
+                            icon: Icon(
+                              _miniEpgOpen
+                                  ? Icons.view_column
+                                  : Icons.view_column_outlined,
+                              color: _miniEpgOpen
+                                  ? Colors.cyanAccent
+                                  : Colors.white,
+                            ),
+                            tooltip: '全チャンネル番組表',
+                            onPressed: _toggleMiniEpg,
+                          ),
                         if (_pipSupported)
                           IconButton(
                             key: const ValueKey('player_pip_icon_button'),

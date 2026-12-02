@@ -20,6 +20,8 @@ import 'package:tmhb/ui/channel_badge.dart';
 import 'package:tmhb/ui/epg_screen.dart';
 import 'package:tmhb/ui/epg_title_badges.dart';
 import 'package:tmhb/ui/live_channel_switch_policy.dart';
+import 'package:tmhb/ui/live_mini_epg_strip.dart';
+import 'package:tmhb/ui/multi_nasne_policy.dart';
 import 'package:tmhb/ui/player_cache_policy.dart';
 import 'package:tmhb/ui/player_multiplatform_controls.dart';
 import 'package:tmhb/ui/player_screen.dart';
@@ -1460,6 +1462,219 @@ void main() {
         );
         expect(resolved.programTitle, '夜の報道番組');
         expect(resolved.progressFraction, closeTo(0.25, 1e-6));
+      },
+    );
+
+    test(
+      'resolveLiveNextProgram returns the upcoming broadcast after current event',
+      () {
+        final now = DateTime.utc(2026, 12, 2, 9, 20);
+        final events = [
+          EpgEvent(
+            eventId: 1,
+            start: DateTime.utc(2026, 12, 2, 9, 0),
+            duration: const Duration(minutes: 30),
+            title: '今の番組',
+          ),
+          EpgEvent(
+            eventId: 2,
+            start: DateTime.utc(2026, 12, 2, 9, 30),
+            duration: const Duration(minutes: 45),
+            title: '次の特集番組',
+          ),
+        ];
+
+        final next = resolveLiveNextProgram(guideEvents: events, now: now);
+        expect(next, isNotNull);
+        expect(next!.programTitle, '次の特集番組');
+        expect(next.broadcastTimeRange, isNotNull);
+        expect(next.progressFraction, 0.0);
+
+        expect(resolveLiveNextProgram(guideEvents: const [], now: now), isNull);
+      },
+    );
+
+    testWidgets(
+      'LiveMiniEpgStrip renders multi-band Now/Next cards, loading badge, and callbacks',
+      (tester) async {
+        tester.view.physicalSize = const Size(960, 540);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        const reg = RegisteredNasne(
+          host: '192.0.2.1',
+          udn: 'uuid:test',
+          friendlyName: 'nasne',
+          macAddr: '00:11:22:33:44:55',
+        );
+        const chTer = LiveChannel(
+          id: 'ch_ter',
+          bandId: '0/video/LiveTuner/DTTB',
+          networkId: 1,
+          transportStreamId: 1,
+          serviceId: 1024,
+          channelName: 'ＮＨＫ総合',
+          channelNr: 11,
+          programTitle: '現在の地デジ番組',
+        );
+        const chBs = LiveChannel(
+          id: 'ch_bs',
+          bandId: '0/video/LiveTuner/BS',
+          networkId: 4,
+          transportStreamId: 16625,
+          serviceId: 101,
+          channelName: 'ＮＨＫ　ＢＳ',
+          channelNr: 101,
+          programTitle: '現在のＢＳ番組',
+        );
+        final now = DateTime.utc(2026, 12, 2, 9, 15);
+        final snap = LiveMiniEpgSnapshot(
+          entries: const [
+            LiveChannelSwitchEntry(channel: chTer, primaryReg: reg),
+            LiveChannelSwitchEntry(channel: chBs, primaryReg: reg),
+          ],
+          guideEventsByServiceKey: {
+            liveServiceKey(chTer): [
+              EpgEvent(
+                eventId: 1,
+                start: DateTime.utc(2026, 12, 2, 9, 0),
+                duration: const Duration(hours: 1),
+                title: '現在の地デジ番組',
+              ),
+              EpgEvent(
+                eventId: 2,
+                start: DateTime.utc(2026, 12, 2, 10, 0),
+                duration: const Duration(hours: 1),
+                title: '次の地デジ番組',
+              ),
+            ],
+            liveServiceKey(chBs): [
+              EpgEvent(
+                eventId: 3,
+                start: DateTime.utc(2026, 12, 2, 9, 0),
+                duration: const Duration(minutes: 45),
+                title: '現在のＢＳ番組',
+              ),
+              EpgEvent(
+                eventId: 4,
+                start: DateTime.utc(2026, 12, 2, 9, 45),
+                duration: const Duration(minutes: 30),
+                title: '次のＢＳ番組',
+              ),
+            ],
+          },
+          loadingOtherBands: true,
+        );
+
+        var slot = LiveMiniEpgSlot.now;
+        int? tappedFocus;
+        LiveChannelSwitchEntry? selectedChannel;
+        var closed = 0;
+
+        await tester.pumpWidget(
+          StatefulBuilder(
+            builder: (context, setState) => MaterialApp(
+              home: Scaffold(
+                backgroundColor: Colors.black,
+                body: Align(
+                  alignment: Alignment.bottomCenter,
+                  child: LiveMiniEpgStrip(
+                    snapshot: snap,
+                    currentServiceKey: liveServiceKey(chTer),
+                    focusedIndex: 0,
+                    slot: slot,
+                    now: now,
+                    isTvMode: false,
+                    onSelectSlot: (next) => setState(() => slot = next),
+                    onFocusIndexChanged: (idx) => tappedFocus = idx,
+                    onSelectChannel: (entry) => selectedChannel = entry,
+                    onClose: () => closed++,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.byKey(const ValueKey('live_mini_epg_strip')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('live_mini_epg_loading_badge')),
+          findsOneWidget,
+        );
+        expect(find.text('現在の地デジ番組'), findsOneWidget);
+        expect(find.text('現在のＢＳ番組'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('live_mini_epg_slot_next')));
+        await tester.pump();
+        expect(slot, LiveMiniEpgSlot.next);
+        expect(find.text('次の地デジ番組'), findsOneWidget);
+        expect(find.text('次のＢＳ番組'), findsOneWidget);
+
+        await tester.tap(
+          find.byKey(ValueKey('live_mini_epg_card_${liveServiceKey(chBs)}')),
+        );
+        await tester.pump();
+        expect(tappedFocus, 1);
+        expect(selectedChannel?.channel.serviceId, 101);
+
+        await tester.tap(find.byKey(const ValueKey('live_mini_epg_close_button')));
+        expect(closed, 1);
+      },
+    );
+
+    testWidgets(
+      'TouchPortraitBottomOverlayBar shows mini-EPG icon button when enabled',
+      (tester) async {
+        var toggledMiniEpg = 0;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              backgroundColor: Colors.black,
+              body: Align(
+                alignment: Alignment.bottomCenter,
+                child: TouchPortraitBottomOverlayBar(
+                  volume: 50,
+                  muted: false,
+                  sliderWidth: 84,
+                  showMiniEpg: true,
+                  miniEpgActive: false,
+                  onToggleMiniEpg: () => toggledMiniEpg++,
+                  showPip: false,
+                  onInteract: () {},
+                  onToggleMute: () {},
+                  onVolumeChanged: (_) {},
+                  onTogglePip: () {},
+                  onEnterFullscreen: () {},
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final btnFinder = find.byKey(const ValueKey('player_mini_epg_button'));
+        expect(btnFinder, findsOneWidget);
+        await tester.tap(btnFinder);
+        expect(toggledMiniEpg, 1);
+      },
+    );
+
+    test(
+      'PlayerScreen and LiveScreen wire Down key, G shortcut, overlay icons, and multi-band loader',
+      () {
+        final playerSrc = File('lib/ui/player_screen.dart').readAsStringSync();
+        expect(playerSrc, contains('key == LogicalKeyboardKey.keyG && _canOpenMiniEpg'));
+        expect(playerSrc, contains('key == LogicalKeyboardKey.arrowDown &&\n        widget.live &&\n        _canOpenMiniEpg'));
+        expect(playerSrc, contains('if (_miniEpgOpen) {'));
+        expect(playerSrc, contains('_moveMiniEpgFocus(-1)'));
+        expect(playerSrc, contains('_moveMiniEpgFocus(1)'));
+        expect(playerSrc, contains('player_mini_epg_button'));
+
+        final liveSrc = File('lib/ui/live_screen.dart').readAsStringSync();
+        expect(liveSrc, contains('_assembleAllBandsMiniEpgSnapshot'));
+        expect(liveSrc, contains('_loadAllBandsMiniEpgSnapshot'));
+        expect(liveSrc, contains('initialAllBandsMiniEpg:'));
+        expect(liveSrc, contains('loadAllBandsMiniEpg:'));
       },
     );
   });

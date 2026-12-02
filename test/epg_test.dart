@@ -1499,4 +1499,135 @@ void main() {
       expect(find.widgetWithText(FilledButton, '視聴'), findsOneWidget);
     });
   });
+
+  group('EPG pinch-to-zoom metrics and gesture scaling', () {
+    test('computeEpgZoomMetrics & computeZoomAnchoredOffset scale consistently', () {
+      final base = computeEpgZoomMetrics(viewportWidth: 390, zoomScale: 1.0);
+      expect(base.channelWidth, closeTo(resolveEpgChannelWidth(390), 1e-6));
+      expect(base.pxPerMinute, closeTo(2.4, 1e-6));
+      expect(base.compactHeader, isFalse);
+
+      final zoomedIn = computeEpgZoomMetrics(
+        viewportWidth: 390,
+        zoomScale: 1.5,
+      );
+      expect(zoomedIn.channelWidth, greaterThan(base.channelWidth));
+      expect(zoomedIn.pxPerMinute, closeTo(3.6, 1e-6));
+      expect(zoomedIn.titleFontSize, greaterThan(base.titleFontSize));
+      expect(zoomedIn.timeFontSize, greaterThan(base.timeFontSize));
+
+      final zoomedOut = computeEpgZoomMetrics(
+        viewportWidth: 320,
+        zoomScale: 0.65,
+      );
+      expect(zoomedOut.channelWidth, lessThan(base.channelWidth));
+      expect(zoomedOut.compactHeader, isTrue);
+      expect(zoomedOut.titleFontSize, lessThan(base.titleFontSize));
+
+      final anchored = computeZoomAnchoredOffset(
+        currentOffset: 100,
+        focalCoord: 200,
+        oldScale: 1.0,
+        newScale: 1.5,
+        maxScrollExtent: 2000,
+      );
+      // (100 + 200) * 1.5 - 200 = 250
+      expect(anchored, closeTo(250.0, 1e-6));
+    });
+
+    testWidgets(
+      'two-finger pinch on EpgScreen scales grid & badge resets to 100%',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        const reg = RegisteredNasne(
+          host: '192.0.2.1',
+          udn: 'uuid:test',
+          friendlyName: 'nasne',
+          macAddr: '00:11:22:33:44:55',
+        );
+        Channel channelN(int n) => Channel(
+          broadcastingType: 2,
+          networkId: 0x1111,
+          transportStreamId: 0x2222 + n,
+          serviceId: 0x3300 + n,
+          serviceType: 1,
+          channelNumber: n + 1,
+          serviceName: '局$n',
+        );
+        final now = DateTime.now().toUtc();
+        final guide = EpgGuide(
+          broadcastingType: 2,
+          services: [
+            for (var i = 0; i < 4; i++)
+              EpgServiceGuide(
+                channel: channelN(i),
+                events: [
+                  EpgEvent(
+                    eventId: i + 1,
+                    start: now.subtract(const Duration(minutes: 15)),
+                    duration: const Duration(hours: 2),
+                    title: 'ズーム対象番組$i',
+                  ),
+                ],
+              ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              registrationStoreProvider.overrideWithValue(
+                InMemoryRegistrationStore(const [reg]),
+              ),
+              epgGuideProvider.overrideWith((ref, r) async => guide),
+              channelLogosProvider.overrideWith(
+                (ref, r) async => const <int, List<int>>{},
+              ),
+            ],
+            child: const MaterialApp(home: EpgScreen()),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        final beforeColGap =
+            tester.getCenter(find.text('局1')).dx -
+            tester.getCenter(find.text('局0')).dx;
+        final beforeFontSize =
+            tester.widget<Text>(find.text('局0')).style?.fontSize ?? 12.0;
+
+        // Two-finger pinch-out (expand) in center of grid.
+        final center = tester.getCenter(find.byType(EpgScreen));
+        final g1 = await tester.startGesture(center.translate(-30, -20));
+        final g2 = await tester.startGesture(center.translate(30, 20));
+        await tester.pump(const Duration(milliseconds: 20));
+        await g1.moveBy(const Offset(-40, -30));
+        await g2.moveBy(const Offset(40, 30));
+        await tester.pump(const Duration(milliseconds: 50));
+        await g1.up();
+        await g2.up();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        final afterColGap =
+            tester.getCenter(find.text('局1')).dx -
+            tester.getCenter(find.text('局0')).dx;
+        final afterFontSize =
+            tester.widget<Text>(find.text('局0')).style?.fontSize ?? 12.0;
+        expect(afterColGap, greaterThan(beforeColGap));
+        expect(afterFontSize, greaterThan(beforeFontSize));
+        expect(find.byKey(const ValueKey('epg_zoom_badge')), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('epg_zoom_badge')));
+        await tester.pump(const Duration(milliseconds: 50));
+        final resetColGap =
+            tester.getCenter(find.text('局1')).dx -
+            tester.getCenter(find.text('局0')).dx;
+        expect(resetColGap, closeTo(beforeColGap, 0.5));
+        expect(find.byKey(const ValueKey('epg_zoom_badge')), findsNothing);
+      },
+    );
+  });
 }

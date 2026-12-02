@@ -507,6 +507,9 @@ class TouchPortraitBottomOverlayBar extends StatelessWidget {
     required this.volume,
     required this.muted,
     required this.sliderWidth,
+    this.showMiniEpg = false,
+    this.miniEpgActive = false,
+    this.onToggleMiniEpg,
     required this.showPip,
     this.pipActive = false,
     required this.onInteract,
@@ -519,6 +522,9 @@ class TouchPortraitBottomOverlayBar extends StatelessWidget {
   final double volume;
   final bool muted;
   final double sliderWidth;
+  final bool showMiniEpg;
+  final bool miniEpgActive;
+  final VoidCallback? onToggleMiniEpg;
   final bool showPip;
   final bool pipActive;
   final VoidCallback onInteract;
@@ -557,6 +563,20 @@ class TouchPortraitBottomOverlayBar extends StatelessWidget {
               },
             ),
             const Spacer(),
+            if (showMiniEpg && onToggleMiniEpg != null) ...[
+              VideoOverlayIconButton(
+                key: const ValueKey('player_mini_epg_button'),
+                icon: miniEpgActive
+                    ? Icons.view_column
+                    : Icons.view_column_outlined,
+                tooltip: miniEpgActive ? '番組一覧: ON' : '全チャンネル番組表',
+                active: miniEpgActive,
+                size: 36,
+                iconSize: 19,
+                onPressed: onToggleMiniEpg!,
+              ),
+              const SizedBox(width: 6),
+            ],
             if (showPip) ...[
               VideoOverlayIconButton(
                 key: const ValueKey('player_pip_icon_button'),

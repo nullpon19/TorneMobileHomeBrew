@@ -1,0 +1,621 @@
+/// torne-style horizontal all-channel Now/Next mini-EPG strip for live TV.
+library;
+
+import 'dart:typed_data';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../app/bs_epg_providers.dart';
+import '../app/state.dart';
+import '../core/core.dart';
+import 'channel_badge.dart';
+import 'epg_title_badges.dart';
+import 'live_channel_switch_policy.dart';
+import 'live_recording_policy.dart';
+import 'multi_nasne_policy.dart';
+
+/// Programme slot displayed inside [LiveMiniEpgStrip].
+enum LiveMiniEpgSlot { now, next }
+
+/// Immutable multi-band snapshot consumed by [LiveMiniEpgStrip].
+class LiveMiniEpgSnapshot {
+  const LiveMiniEpgSnapshot({
+    this.entries = const [],
+    this.guideEventsByServiceKey = const {},
+    this.channelNumbers = const {},
+    this.channelLogos = const {},
+    this.loadingOtherBands = false,
+  });
+
+  const LiveMiniEpgSnapshot.empty() : this();
+
+  final List<LiveChannelSwitchEntry> entries;
+  final Map<String, List<EpgEvent>> guideEventsByServiceKey;
+  final Map<String, String> channelNumbers;
+  final Map<String, Uint8List> channelLogos;
+  final bool loadingOtherBands;
+}
+
+/// Short display badge for a live channel's broadcasting band.
+String liveBandShortLabel(String? bandId) {
+  if (bandId == null || bandId.isEmpty) return '';
+  return switch (broadcastingTypeForLiveBandId(bandId)) {
+    terrestrialBroadcastingType => '地デジ',
+    bsBroadcastingType => 'BS',
+    csBroadcastingType => 'CS',
+    _ => '',
+  };
+}
+
+/// Compact horizontal Now/Next programme strip overlay inspired by torne.
+class LiveMiniEpgStrip extends StatefulWidget {
+  const LiveMiniEpgStrip({
+    super.key,
+    required this.snapshot,
+    required this.currentServiceKey,
+    required this.focusedIndex,
+    required this.slot,
+    required this.now,
+    required this.isTvMode,
+    this.compact = false,
+    required this.onSelectSlot,
+    required this.onFocusIndexChanged,
+    required this.onSelectChannel,
+    required this.onClose,
+  });
+
+  final LiveMiniEpgSnapshot snapshot;
+  final String? currentServiceKey;
+  final int focusedIndex;
+  final LiveMiniEpgSlot slot;
+  final DateTime now;
+  final bool isTvMode;
+  final bool compact;
+  final ValueChanged<LiveMiniEpgSlot> onSelectSlot;
+  final ValueChanged<int> onFocusIndexChanged;
+  final ValueChanged<LiveChannelSwitchEntry> onSelectChannel;
+  final VoidCallback onClose;
+
+  @override
+  State<LiveMiniEpgStrip> createState() => _LiveMiniEpgStripState();
+}
+
+class _LiveMiniEpgStripState extends State<LiveMiniEpgStrip> {
+  final ScrollController _scrollController = ScrollController();
+
+  double get _cardWidth => widget.compact ? 148.0 : 164.0;
+  double get _cardSpacing => 8.0;
+  double get _itemExtent => _cardWidth + _cardSpacing;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _ensureFocusedVisible(jump: true));
+  }
+
+  @override
+  void didUpdateWidget(covariant LiveMiniEpgStrip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.focusedIndex != widget.focusedIndex ||
+        oldWidget.snapshot.entries.length != widget.snapshot.entries.length) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _ensureFocusedVisible());
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _ensureFocusedVisible({bool jump = false}) {
+    if (!mounted || !_scrollController.hasClients) return;
+    final entries = widget.snapshot.entries;
+    if (entries.isEmpty) return;
+    final clampedIndex = widget.focusedIndex.clamp(0, entries.length - 1);
+    final viewport = _scrollController.position.viewportDimension;
+    final targetCenter = clampedIndex * _itemExtent + _cardWidth / 2;
+    final rawOffset = targetCenter - viewport / 2;
+    final targetOffset = rawOffset
+        .clamp(0.0, _scrollController.position.maxScrollExtent)
+        .toDouble();
+    if ((_scrollController.offset - targetOffset).abs() < 1.0) return;
+    if (jump) {
+      _scrollController.jumpTo(targetOffset);
+    } else {
+      _scrollController.animateTo(
+        targetOffset,
+        duration: const Duration(milliseconds: 160),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final entries = widget.snapshot.entries;
+    final focusedIdx = entries.isEmpty
+        ? -1
+        : widget.focusedIndex.clamp(0, entries.length - 1);
+    final focusedBandLabel = focusedIdx >= 0
+        ? liveBandShortLabel(entries[focusedIdx].channel.bandId)
+        : '';
+    return Material(
+      key: const ValueKey('live_mini_epg_strip'),
+      color: const Color(0xEC0C1018),
+      child: Container(
+        decoration: const BoxDecoration(
+          border: Border(
+            top: BorderSide(color: Colors.white24, width: 1),
+          ),
+        ),
+        padding: EdgeInsets.fromLTRB(
+          10,
+          widget.compact ? 6 : 8,
+          10,
+          widget.compact ? 8 : 10,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                _SlotPill(
+                  key: const ValueKey('live_mini_epg_slot_now'),
+                  label: '今',
+                  selected: widget.slot == LiveMiniEpgSlot.now,
+                  onTap: () => widget.onSelectSlot(LiveMiniEpgSlot.now),
+                ),
+                const SizedBox(width: 6),
+                _SlotPill(
+                  key: const ValueKey('live_mini_epg_slot_next'),
+                  label: '次',
+                  selected: widget.slot == LiveMiniEpgSlot.next,
+                  onTap: () => widget.onSelectSlot(LiveMiniEpgSlot.next),
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  '全チャンネル番組表',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: widget.compact ? 12 : 13,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                if (focusedBandLabel.isNotEmpty) ...[
+                  const SizedBox(width: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 1.5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.white12,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Text(
+                      focusedBandLabel,
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+                if (widget.snapshot.loadingOtherBands) ...[
+                  const SizedBox(width: 8),
+                  Container(
+                    key: const ValueKey('live_mini_epg_loading_badge'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.lightBlueAccent.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(
+                        color: Colors.lightBlueAccent.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SizedBox(
+                          width: 10,
+                          height: 10,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.6,
+                            color: Colors.lightBlueAccent,
+                          ),
+                        ),
+                        SizedBox(width: 5),
+                        Text(
+                          '他バンド読み込み中…',
+                          style: TextStyle(
+                            color: Colors.lightBlueAccent,
+                            fontSize: 10,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                const Spacer(),
+                if (widget.isTvMode)
+                  const Flexible(
+                    child: Text(
+                      '◀▶ 選局  ▲▼ 今/次  決定 切替  戻る 閉じる',
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: Colors.white60,
+                        fontSize: 11,
+                      ),
+                    ),
+                  )
+                else
+                  IconButton(
+                    key: const ValueKey('live_mini_epg_close_button'),
+                    onPressed: widget.onClose,
+                    icon: const Icon(Icons.close, color: Colors.white70, size: 18),
+                    tooltip: '閉じる',
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints.tightFor(width: 30, height: 30),
+                    padding: EdgeInsets.zero,
+                  ),
+              ],
+            ),
+            SizedBox(height: widget.compact ? 6 : 8),
+            SizedBox(
+              height: widget.compact ? 114 : 126,
+              child: entries.isEmpty
+                  ? const Center(
+                      child: Text(
+                        'チャンネル情報を読み込み中…',
+                        style: TextStyle(color: Colors.white70, fontSize: 12),
+                      ),
+                    )
+                  : ListView.builder(
+                      controller: _scrollController,
+                      scrollDirection: Axis.horizontal,
+                      itemCount: entries.length,
+                      itemBuilder: (context, index) {
+                        final entry = entries[index];
+                        final serviceKey = liveServiceKey(entry.channel);
+                        final events =
+                            widget.snapshot.guideEventsByServiceKey[serviceKey] ??
+                            const <EpgEvent>[];
+                        final isCurrentChannel =
+                            widget.currentServiceKey == serviceKey;
+                        final isFocused = index == focusedIdx;
+                        final isNextSlot = widget.slot == LiveMiniEpgSlot.next;
+                        final currentResolved = resolveLiveSwitchEntryProgram(
+                          entry: entry,
+                          guideEvents: events,
+                          now: widget.now,
+                        );
+                        final nextResolved = isNextSlot
+                            ? resolveLiveNextProgram(
+                                guideEvents: events,
+                                now: widget.now,
+                                currentProgramEnd: entry.channel.programEnd,
+                              )
+                            : null;
+                        final bandTag = liveBandShortLabel(entry.channel.bandId);
+                        return Padding(
+                          padding: EdgeInsets.only(
+                            right: index == entries.length - 1 ? 0 : _cardSpacing,
+                          ),
+                          child: _MiniEpgCard(
+                            key: ValueKey('live_mini_epg_card_$serviceKey'),
+                            width: _cardWidth,
+                            compact: widget.compact,
+                            entry: entry,
+                            bandTag: bandTag,
+                            channelNumber:
+                                widget.snapshot.channelNumbers[serviceKey],
+                            logoBytes: widget.snapshot.channelLogos[serviceKey],
+                            isCurrentChannel: isCurrentChannel,
+                            isFocused: isFocused,
+                            isNextSlot: isNextSlot,
+                            programTitle: isNextSlot
+                                ? (nextResolved?.programTitle ??
+                                      (events.isEmpty &&
+                                              widget.snapshot.loadingOtherBands
+                                          ? '読み込み中…'
+                                          : '番組情報なし'))
+                                : currentResolved.programTitle,
+                            timeRange: isNextSlot
+                                ? nextResolved?.broadcastTimeRange
+                                : currentResolved.broadcastTimeRange,
+                            progressFraction: isNextSlot
+                                ? null
+                                : currentResolved.progressFraction,
+                            onTap: () {
+                              widget.onFocusIndexChanged(index);
+                              widget.onSelectChannel(entry);
+                            },
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SlotPill extends StatelessWidget {
+  const _SlotPill({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+        decoration: BoxDecoration(
+          color: selected
+              ? const Color(0xFF0288D1)
+              : Colors.white.withValues(alpha: 0.10),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: selected ? Colors.cyanAccent : Colors.white24,
+            width: selected ? 1.5 : 1,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: selected ? Colors.white : Colors.white70,
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MiniEpgCard extends StatelessWidget {
+  const _MiniEpgCard({
+    super.key,
+    required this.width,
+    required this.compact,
+    required this.entry,
+    required this.bandTag,
+    required this.channelNumber,
+    required this.logoBytes,
+    required this.isCurrentChannel,
+    required this.isFocused,
+    required this.isNextSlot,
+    required this.programTitle,
+    required this.timeRange,
+    required this.progressFraction,
+    required this.onTap,
+  });
+
+  final double width;
+  final bool compact;
+  final LiveChannelSwitchEntry entry;
+  final String bandTag;
+  final String? channelNumber;
+  final Uint8List? logoBytes;
+  final bool isCurrentChannel;
+  final bool isFocused;
+  final bool isNextSlot;
+  final String programTitle;
+  final String? timeRange;
+  final double? progressFraction;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final borderRadius = BorderRadius.circular(8);
+    final elapsedColor = isFocused
+        ? const Color(0xFF1A4B63)
+        : const Color(0xFF2B313B);
+    final remainingColor = isFocused
+        ? const Color(0xFF0288D1)
+        : const Color(0xFF557A2D);
+    final dividerColor = isFocused
+        ? const Color(0xFF4FC3F7)
+        : const Color(0xFF9CCC65);
+    final uniformBgColor = isFocused
+        ? const Color(0xFF0277BD)
+        : const Color(0xFF232832);
+    return SizedBox(
+      width: width,
+      child: GestureDetector(
+        onTap: onTap,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: borderRadius,
+              border: Border.all(
+                color: isFocused
+                    ? Colors.cyanAccent
+                    : (isCurrentChannel
+                          ? Colors.lightBlueAccent.withValues(alpha: 0.55)
+                          : Colors.white24),
+                width: isFocused ? 2.0 : 1.0,
+              ),
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(isFocused ? 6.0 : 7.0),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Container(
+                    color: isFocused
+                        ? const Color(0xFF132234)
+                        : const Color(0xFF161A22),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 4,
+                    ),
+                    child: Row(
+                      children: [
+                        if (logoBytes != null) ...[
+                          ChannelLogoPlate(
+                            bytes: logoBytes!,
+                            width: 24,
+                            height: 14,
+                            darkSurface: true,
+                          ),
+                          const SizedBox(width: 4),
+                        ],
+                        if (channelNumber != null) ...[
+                          ChannelNumberBadge(
+                            label: channelNumber!,
+                            darkSurface: true,
+                            compact: true,
+                          ),
+                          const SizedBox(width: 4),
+                        ],
+                        Expanded(
+                          child: Text(
+                            entry.displayChannelName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: compact ? 10.5 : 11,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                        if (bandTag.isNotEmpty) ...[
+                          const SizedBox(width: 3),
+                          Text(
+                            bandTag,
+                            style: const TextStyle(
+                              color: Colors.white54,
+                              fontSize: 9,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                        if (isCurrentChannel) ...[
+                          const SizedBox(width: 3),
+                          Container(
+                            width: 6,
+                            height: 6,
+                            decoration: const BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: Colors.cyanAccent,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  Expanded(
+                    child: Stack(
+                      children: [
+                        if (progressFraction != null)
+                          Positioned.fill(
+                            child: LayoutBuilder(
+                              builder: (context, constraints) {
+                                final h = constraints.maxHeight;
+                                final p = progressFraction!
+                                    .clamp(0.0, 1.0)
+                                    .toDouble();
+                                final elapsedH = h * p;
+                                return Stack(
+                                  children: [
+                                    Positioned(
+                                      top: 0,
+                                      left: 0,
+                                      right: 0,
+                                      height: elapsedH,
+                                      child: ColoredBox(color: elapsedColor),
+                                    ),
+                                    Positioned(
+                                      top: elapsedH,
+                                      left: 0,
+                                      right: 0,
+                                      bottom: 0,
+                                      child: ColoredBox(color: remainingColor),
+                                    ),
+                                    if (p > 0.01 && p < 0.99)
+                                      Positioned(
+                                        top: elapsedH,
+                                        left: 0,
+                                        right: 0,
+                                        height: 1,
+                                        child: ColoredBox(color: dividerColor),
+                                      ),
+                                  ],
+                                );
+                              },
+                            ),
+                          )
+                        else
+                          Positioned.fill(
+                            child: ColoredBox(color: uniformBgColor),
+                          ),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(6, 5, 6, 5),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Expanded(
+                                child: BroadcastTitleLine(
+                                  rawTitle: programTitle,
+                                  maxLines: 3,
+                                  darkSurface: true,
+                                  style: TextStyle(
+                                    color: isNextSlot && timeRange == null
+                                        ? Colors.white60
+                                        : Colors.white,
+                                    fontSize: compact ? 11 : 11.5,
+                                    fontWeight: isFocused
+                                        ? FontWeight.w700
+                                        : FontWeight.w500,
+                                    height: 1.25,
+                                  ),
+                                ),
+                              ),
+                              if (timeRange != null && timeRange!.isNotEmpty)
+                                Text(
+                                  timeRange!,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: Colors.white70,
+                                    fontSize: 10,
+                                    fontFeatures: [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
