@@ -173,6 +173,56 @@ class PipController {
     }
   }
 
+  /// Publishes media metadata and lock-screen transport state on iOS / iPadOS.
+  Future<void> updateNowPlaying({
+    required String title,
+    String? subtitle,
+    required bool isPlaying,
+    required bool isLive,
+    Duration? duration,
+    Duration? position,
+  }) async {
+    if (_isSupportedOverride == false ||
+        (_isSupportedOverride == null && !_hasPlatformImplementation)) {
+      return;
+    }
+    try {
+      final durationSec = duration != null && duration > Duration.zero
+          ? duration.inMilliseconds / 1000.0
+          : null;
+      final elapsedSec = position != null && position >= Duration.zero
+          ? position.inMilliseconds / 1000.0
+          : null;
+      await _channel.invokeMethod<bool>('updateNowPlaying', {
+        'title': title,
+        'subtitle': subtitle ?? '',
+        'isPlaying': isPlaying,
+        'isLive': isLive,
+        'durationSeconds': ?durationSec,
+        'elapsedSeconds': ?elapsedSec,
+      });
+    } on MissingPluginException {
+      // Safe no-op in tests or unsupported platforms.
+    } on PlatformException {
+      // Non-fatal.
+    }
+  }
+
+  /// Clears lock-screen Now Playing info and remote command handlers.
+  Future<void> clearNowPlaying() async {
+    if (_isSupportedOverride == false ||
+        (_isSupportedOverride == null && !_hasPlatformImplementation)) {
+      return;
+    }
+    try {
+      await _channel.invokeMethod<bool>('clearNowPlaying');
+    } on MissingPluginException {
+      // Safe no-op in tests or unsupported platforms.
+    } on PlatformException {
+      // Non-fatal.
+    }
+  }
+
   Future<void> setAutoPipEnabled(bool enabled) async {
     if (_isSupportedOverride == false ||
         (_isSupportedOverride == null && !_hasPlatformImplementation)) {

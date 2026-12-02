@@ -1839,5 +1839,281 @@ void main() {
         expect(scrollableState.position.pixels, greaterThan(0.0));
       },
     );
+
+    test('Channel sorting helpers order terrestrial/BS channels by 3-digit channelNumber', () {
+      const ch081 = Channel(
+        broadcastingType: 2,
+        networkId: 10,
+        transportStreamId: 10,
+        serviceId: 800,
+        serviceType: 1,
+        channelNumber: 81,
+        serviceName: 'CH081',
+      );
+      const ch011 = Channel(
+        broadcastingType: 2,
+        networkId: 10,
+        transportStreamId: 11,
+        serviceId: 100,
+        serviceType: 1,
+        channelNumber: 11,
+        serviceName: 'CH011',
+      );
+      const ch041 = Channel(
+        broadcastingType: 2,
+        networkId: 10,
+        transportStreamId: 12,
+        serviceId: 400,
+        serviceType: 1,
+        channelNumber: 41,
+        serviceName: 'CH041',
+      );
+      const ch051 = Channel(
+        broadcastingType: 2,
+        networkId: 10,
+        transportStreamId: 13,
+        serviceId: 500,
+        serviceType: 1,
+        channelNumber: 51,
+        serviceName: 'CH051',
+      );
+      final sorted = sortChannelsByNumber([ch081, ch041, ch051, ch011]);
+      expect(
+        sorted.map((c) => c.channelNumber).toList(),
+        [11, 41, 51, 81],
+      );
+
+      final liveUnsorted = [
+        LiveChannel(
+          id: 'ch-81',
+          bandId: '0/video/LiveTuner/DTTB',
+          networkId: 10,
+          transportStreamId: 10,
+          serviceId: 800,
+          channelName: 'CH081',
+          programTitle: 'P81',
+        ),
+        LiveChannel(
+          id: 'ch-11',
+          bandId: '0/video/LiveTuner/DTTB',
+          networkId: 10,
+          transportStreamId: 11,
+          serviceId: 100,
+          channelName: 'CH011',
+          programTitle: 'P11',
+        ),
+        LiveChannel(
+          id: 'ch-51',
+          bandId: '0/video/LiveTuner/DTTB',
+          networkId: 10,
+          transportStreamId: 13,
+          serviceId: 500,
+          channelName: 'CH051',
+          programTitle: 'P51',
+        ),
+      ];
+      final sortedLive = sortLiveChannelsByNumber(liveUnsorted, sorted);
+      expect(sortedLive.map((c) => c.channelName).toList(), [
+        'CH011',
+        'CH051',
+        'CH081',
+      ]);
+    });
+
+    testWidgets(
+      'LiveMiniEpgStrip animates vertical programme rollover on time boundary',
+      (tester) async {
+        const reg = RegisteredNasne(
+          host: '192.0.2.1',
+          udn: 'uuid:test',
+          friendlyName: 'nasne',
+          macAddr: '00:11:22:33:44:55',
+        );
+        const ch = LiveChannel(
+          id: '0/video/LiveTuner/DTTB/ch?nid=1&tsid=1&svid=101',
+          bandId: '0/video/LiveTuner/DTTB',
+          networkId: 1,
+          transportStreamId: 1,
+          serviceId: 101,
+          channelName: 'NHK総合1',
+          programTitle: '前のニュース',
+        );
+        final snap = LiveMiniEpgSnapshot(
+          entries: const [
+            LiveChannelSwitchEntry(
+              channel: ch,
+              primaryReg: reg,
+              candidates: [OwnedLiveChannel(reg: reg, channel: ch)],
+            ),
+          ],
+          guideEventsByServiceKey: {
+            liveServiceKey(ch): [
+              EpgEvent(
+                eventId: 1,
+                start: DateTime(2026, 12, 2, 22, 0),
+                duration: const Duration(minutes: 30),
+                title: '前のニュース',
+              ),
+              EpgEvent(
+                eventId: 2,
+                start: DateTime(2026, 12, 2, 22, 30),
+                duration: const Duration(minutes: 30),
+                title: '切り替わり後ドラマ',
+              ),
+            ],
+          },
+          channelNumbers: {liveServiceKey(ch): '011'},
+        );
+
+        Widget buildStrip(DateTime now) {
+          return MaterialApp(
+            home: Scaffold(
+              body: Align(
+                alignment: Alignment.bottomCenter,
+                child: LiveMiniEpgStrip(
+                  snapshot: snap,
+                  currentServiceKey: liveServiceKey(ch),
+                  focusedIndex: 0,
+                  slot: LiveMiniEpgSlot.now,
+                  now: now,
+                  isTvMode: false,
+                  onSelectSlot: (_) {},
+                  onFocusIndexChanged: (_) {},
+                  onSelectChannel: (_) {},
+                  onClose: () {},
+                ),
+              ),
+            ),
+          );
+        }
+
+        await tester.pumpWidget(buildStrip(DateTime(2026, 12, 2, 22, 29, 59)));
+        expect(find.text('前のニュース'), findsOneWidget);
+        expect(find.text('切り替わり後ドラマ'), findsNothing);
+
+        await tester.pumpWidget(buildStrip(DateTime(2026, 12, 2, 22, 30, 1)));
+        await tester.pump(const Duration(milliseconds: 80));
+        // Mid-transition inside AnimatedSwitcher shows incoming & outgoing slides.
+        expect(find.byType(SlideTransition), findsWidgets);
+        await tester.pumpAndSettle();
+        expect(find.text('切り替わり後ドラマ'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'LiveChannelSwitchPreviewCard renders more compactly on narrow touch screens',
+      (tester) async {
+        const reg = RegisteredNasne(
+          host: '192.0.2.1',
+          udn: 'uuid:test',
+          friendlyName: 'nasne',
+          macAddr: '00:11:22:33:44:55',
+        );
+        const ch = LiveChannel(
+          id: 'ch-next',
+          bandId: '0/video/LiveTuner/DTTB',
+          channelName: 'ABS秋田放送1',
+          programTitle: 'テスト番組タイトル',
+        );
+        const entry = LiveChannelSwitchEntry(
+          channel: ch,
+          primaryReg: reg,
+          candidates: [OwnedLiveChannel(reg: reg, channel: ch)],
+        );
+
+        Widget buildCard(Size size, UiControlMode mode) {
+          return MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: size.width,
+                height: size.height,
+                child: Stack(
+                  children: [
+                    LiveChannelSwitchPreviewCard(
+                      direction: ChannelSwitchDirection.next,
+                      visible: true,
+                      uiMode: mode,
+                      entry: entry,
+                      channelNumber: '041',
+                      onTap: () {},
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }
+
+        await tester.pumpWidget(
+          buildCard(const Size(360, 210), UiControlMode.touch),
+        );
+        await tester.pumpAndSettle();
+        final phoneCardSize = tester.getSize(
+          find.byKey(const ValueKey('live_channel_preview_next')),
+        );
+        expect(phoneCardSize.width, lessThanOrEqualTo(210.5));
+
+        await tester.pumpWidget(
+          buildCard(const Size(1280, 720), UiControlMode.desktop),
+        );
+        await tester.pumpAndSettle();
+        final desktopCardSize = tester.getSize(
+          find.byKey(const ValueKey('live_channel_preview_next')),
+        );
+        expect(desktopCardSize.width, greaterThanOrEqualTo(260.0));
+      },
+    );
+
+    testWidgets(
+      'asyncSection preserves existing data when reload fails with transient error',
+      (tester) async {
+        var shouldFail = false;
+        final testProvider = FutureProvider<String>(
+          (ref) async {
+            if (shouldFail) {
+              throw NasneError.unreachable(
+                'http://192.0.2.1',
+                cause: 'timeout',
+              );
+            }
+            return 'cached channel list';
+          },
+          retry: (_, _) => null,
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            child: MaterialApp(
+              home: Scaffold(
+                body: Consumer(
+                  builder: (context, ref, _) {
+                    final asyncVal = ref.watch(testProvider);
+                    return asyncSection<String>(
+                      asyncVal,
+                      (data) => Text(data),
+                      onRetry: () {},
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('cached channel list'), findsOneWidget);
+
+        shouldFail = true;
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(Scaffold)),
+        );
+        container.invalidate(testProvider);
+        try {
+          await container.read(testProvider.future);
+        } catch (_) {}
+        await tester.pump();
+        expect(find.text('cached channel list'), findsOneWidget);
+        expect(find.text('再試行'), findsNothing);
+      },
+    );
   });
 }

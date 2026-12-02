@@ -106,13 +106,17 @@ class PendingChaseCleanupEntry {
       jsonEncode([for (final e in entries) e.toJson()]);
 }
 
+/// Minimum continuous rebuffer stall duration counted as a real instability
+/// event so momentary <3s network fluctuations do not trigger chase banners.
+const Duration kMinInstabilityRebufferDuration = Duration(seconds: 3);
+
 /// Sliding-window detector that triggers a non-intrusive suggestion to switch
 /// to chase-playback mode when normal Live playback experiences repeated
-/// stalls/interruptions over poor cellular connections.
+/// sustained stalls/interruptions over poor connections.
 class LiveInstabilityDetector {
   LiveInstabilityDetector({
     this.window = const Duration(seconds: 90),
-    this.threshold = 2,
+    this.threshold = 4,
   });
 
   final Duration window;

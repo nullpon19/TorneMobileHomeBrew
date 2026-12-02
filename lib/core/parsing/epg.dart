@@ -227,7 +227,7 @@ EpgGuide parseEpgGuide(
     }
   }
   final services = <EpgServiceGuide>[];
-  for (final ch in channels) {
+  for (final ch in sortChannelsByNumber(channels)) {
     final merged = byService[ch.serviceId];
     if (merged == null || merged.isEmpty) continue;
     final events = merged.values

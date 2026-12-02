@@ -58,6 +58,9 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
   /// Container id / band key whose tab is selected; null means the first band
   /// with channels.
   String? _selectedBandId;
+  Timer? _resumeRefreshTimer;
+  Timer? _resumeRetryTimer;
+  int _resumeRetryAttempt = 0;
 
   void _handleTwoPanePlaybackReturned(
     LiveWatchedChannelTarget target, {
@@ -98,15 +101,64 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
     if (state == AppLifecycleState.resumed &&
         mounted &&
         ref.read(tabIndexProvider) == AppTabs.live) {
-      _refreshOnReveal();
+      _resumeRefreshTimer?.cancel();
+      _resumeRetryTimer?.cancel();
+      _resumeRetryAttempt = 0;
+      _resumeRefreshTimer = Timer(const Duration(milliseconds: 700), () {
+        if (!mounted || ref.read(tabIndexProvider) != AppTabs.live) return;
+        unawaited(_runResilientResumeRefresh());
+      });
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden) {
+      _resumeRefreshTimer?.cancel();
+      _resumeRetryTimer?.cancel();
     }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _resumeRefreshTimer?.cancel();
+    _resumeRetryTimer?.cancel();
     _detailWatchFocusNode.dispose();
     super.dispose();
+  }
+
+  Future<void> _runResilientResumeRefresh() async {
+    _refreshOnReveal();
+    final regs =
+        ref.read(registrationsProvider).value ?? const <RegisteredNasne>[];
+    final selected = ref.read(selectedRegistrationProvider);
+    final activeRegs = regs.length > 1
+        ? regs
+        : (selected != null ? [selected] : const <RegisteredNasne>[]);
+    if (activeRegs.isEmpty) return;
+    var anyFailed = false;
+    for (final r in activeRegs) {
+      try {
+        await ref.read(liveChannelsProvider(r).future);
+      } catch (_) {
+        anyFailed = true;
+      }
+    }
+    if (!mounted ||
+        !anyFailed ||
+        ref.read(tabIndexProvider) != AppTabs.live ||
+        _resumeRetryAttempt >= 3) {
+      return;
+    }
+    const backoffsMs = [1500, 3000, 5000];
+    final delayMs = backoffsMs[_resumeRetryAttempt];
+    _resumeRetryAttempt++;
+    _resumeRetryTimer?.cancel();
+    _resumeRetryTimer = Timer(Duration(milliseconds: delayMs), () {
+      if (!mounted || ref.read(tabIndexProvider) != AppTabs.live) return;
+      if (_resumeRetryAttempt >= 2) {
+        ref.invalidate(httpClientProvider);
+      }
+      unawaited(_runResilientResumeRefresh());
+    });
   }
 
   void _refreshOnReveal() {
@@ -195,6 +247,7 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
                       builder: (_) => LiveChannelDetailPage(
                         reg: targetReg,
                         channelId: channel.id,
+                        initialChannel: channel,
                         candidates: candidates,
                       ),
                     ),
@@ -430,6 +483,8 @@ class _LiveListState extends ConsumerState<_LiveList>
   DateTime? _lastBoundaryInvalidateAt;
   bool _appResumed = true;
   int _clockTick = 0;
+  List<MergedLiveBand>? _lastMergedBands;
+  bool _lastMultiShowingCachedReconnect = false;
 
   @override
   void initState() {
@@ -642,8 +697,15 @@ class _LiveListState extends ConsumerState<_LiveList>
             (band) => band.containerId == widget.selectedBandId,
             orElse: () => tabBands.first,
           );
+          final selectedBandType = selectedBand.channels.isNotEmpty
+              ? broadcastingTypeForLiveBandId(selectedBand.channels.first.bandId)
+              : null;
+          final sortedSelectedChannels = sortLiveChannelsByNumber(
+            selectedBand.channels,
+            _watchedBandChannels(ref, widget.reg, selectedBandType),
+          );
           final rows = [
-            for (final channel in selectedBand.channels)
+            for (final channel in sortedSelectedChannels)
               () {
                 final state = _resolveRowState(
                   ownerReg: widget.reg,
@@ -663,9 +725,6 @@ class _LiveListState extends ConsumerState<_LiveList>
                 );
               }(),
           ];
-          final selectedBandType = selectedBand.channels.isNotEmpty
-              ? broadcastingTypeForLiveBandId(selectedBand.channels.first.bandId)
-              : null;
           final epgLoading = _isBandEpgLoading(
             ref,
             [widget.reg],
@@ -787,24 +846,36 @@ class _LiveListState extends ConsumerState<_LiveList>
       }
     }
 
+    var usingCachedMerged = false;
+    late final List<MergedLiveBand> mergedBands;
     if (loadedSources.isEmpty) {
-      _cancelRefreshTimer();
-      if (anyLoading) return const LoadingView();
-      return ErrorView(
-        message: firstError != null
-            ? userMessageForError(firstError)
-            : '視聴可能なチャンネルを取得できませんでした',
-        onRetry: () {
-          ref.invalidate(httpClientProvider);
-          for (final r in widget.activeRegs) {
-            ref.invalidate(liveChannelsProvider(r));
-            ref.invalidate(schedulesProvider(r));
-          }
-        },
-      );
+      if (anyLoading && _lastMergedBands == null) {
+        _cancelRefreshTimer();
+        return const LoadingView();
+      }
+      if (_lastMergedBands != null && _lastMergedBands!.isNotEmpty) {
+        mergedBands = _lastMergedBands!;
+        usingCachedMerged = true;
+      } else {
+        _cancelRefreshTimer();
+        return ErrorView(
+          message: firstError != null
+              ? userMessageForError(firstError)
+              : '視聴可能なチャンネルを取得できませんでした',
+          onRetry: () {
+            ref.invalidate(httpClientProvider);
+            for (final r in widget.activeRegs) {
+              ref.invalidate(liveChannelsProvider(r));
+              ref.invalidate(schedulesProvider(r));
+            }
+          },
+        );
+      }
+    } else {
+      mergedBands = mergeLiveBands(loadedSources, preferredReg: widget.reg);
+      _lastMergedBands = mergedBands;
     }
-
-    final mergedBands = mergeLiveBands(loadedSources, preferredReg: widget.reg);
+    _lastMultiShowingCachedReconnect = usingCachedMerged;
     final tabBands = [
       for (final band in mergedBands)
         if (band.channels.isNotEmpty) band,
@@ -821,8 +892,28 @@ class _LiveListState extends ConsumerState<_LiveList>
       orElse: () => tabBands.first,
     );
     final selectedBandKey = _mergedBandTabKey(selectedBand);
+    final selectedBandType = selectedBand.channels.isNotEmpty
+        ? broadcastingTypeForLiveBandId(
+            selectedBand.channels.first.primary.bandId,
+          )
+        : null;
+    final mergedSortLookupChannels = <Channel>[
+      for (final r in (loadedSources.isNotEmpty
+          ? [for (final s in loadedSources) s.reg]
+          : widget.activeRegs))
+        ..._watchedBandChannels(ref, r, selectedBandType),
+    ];
+    final sortedMergedChannels = List<MergedLiveChannel>.of(
+      selectedBand.channels,
+    )..sort(
+        (a, b) => compareLiveChannelsByNumber(
+          a.primary,
+          b.primary,
+          mergedSortLookupChannels,
+        ),
+      );
     final mergedRows = [
-      for (final merged in selectedBand.channels)
+      for (final merged in sortedMergedChannels)
         () {
           final state = _resolveRowState(
             ownerReg: merged.primaryReg,
@@ -840,11 +931,6 @@ class _LiveListState extends ConsumerState<_LiveList>
           );
         }(),
     ];
-    final selectedBandType = selectedBand.channels.isNotEmpty
-        ? broadcastingTypeForLiveBandId(
-            selectedBand.channels.first.primary.bandId,
-          )
-        : null;
     final epgLoading = _isBandEpgLoading(
       ref,
       [for (final s in loadedSources) s.reg],
@@ -884,7 +970,9 @@ class _LiveListState extends ConsumerState<_LiveList>
         );
         final content = Column(
           children: [
-            if (failedLabels.isNotEmpty)
+            if (_lastMultiShowingCachedReconnect)
+              const LinearProgressIndicator(minHeight: 2),
+            if (failedLabels.isNotEmpty && !_lastMultiShowingCachedReconnect)
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
                 child: Align(
@@ -1391,6 +1479,7 @@ Future<LiveWatchedChannelTarget?> openLiveChannelForEpg(
       builder: (_) => LiveChannelDetailPage(
         reg: primary.reg,
         channelId: primary.channel.id,
+        initialChannel: primary.channel,
         candidates: candidates.length > 1 ? candidates : null,
         onActiveChannelChanged: (target) => latestTarget = target,
       ),
@@ -1410,12 +1499,14 @@ class LiveChannelDetailPage extends ConsumerStatefulWidget {
     super.key,
     required this.reg,
     required this.channelId,
+    this.initialChannel,
     this.candidates,
     this.onActiveChannelChanged,
   });
 
   final RegisteredNasne reg;
   final String channelId;
+  final LiveChannel? initialChannel;
   final List<OwnedLiveChannel>? candidates;
   final ValueChanged<LiveWatchedChannelTarget>? onActiveChannelChanged;
 
@@ -1424,18 +1515,60 @@ class LiveChannelDetailPage extends ConsumerStatefulWidget {
       _LiveChannelDetailPageState();
 }
 
-class _LiveChannelDetailPageState extends ConsumerState<LiveChannelDetailPage> {
+class _LiveChannelDetailPageState extends ConsumerState<LiveChannelDetailPage>
+    with WidgetsBindingObserver {
   late RegisteredNasne _activeReg;
   late String _activeChannelId;
   List<OwnedLiveChannel>? _activeCandidates;
   LiveChannel? _fallbackChannel;
+  Timer? _resumeRetryTimer;
+  int _resumeRetryAttempt = 0;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _activeReg = widget.reg;
     _activeChannelId = widget.channelId;
     _activeCandidates = widget.candidates;
+    _fallbackChannel = widget.initialChannel;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      _resumeRetryAttempt = 0;
+      _scheduleDetailSilentRetry(delay: const Duration(milliseconds: 700));
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden) {
+      _resumeRetryTimer?.cancel();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _resumeRetryTimer?.cancel();
+    super.dispose();
+  }
+
+  void _scheduleDetailSilentRetry({Duration? delay}) {
+    if (!mounted || _resumeRetryAttempt >= 3) return;
+    const backoffsMs = [1500, 3000, 5000];
+    final effectiveDelay =
+        delay ?? Duration(milliseconds: backoffsMs[_resumeRetryAttempt]);
+    if (delay == null) _resumeRetryAttempt++;
+    _resumeRetryTimer?.cancel();
+    _resumeRetryTimer = Timer(effectiveDelay, () {
+      if (!mounted) return;
+      final current = ref.read(liveChannelsProvider(_activeReg));
+      if (!current.hasError && delay != null) return;
+      if (_resumeRetryAttempt >= 2) {
+        ref.invalidate(httpClientProvider);
+      }
+      ref.invalidate(liveChannelsProvider(_activeReg));
+    });
   }
 
   void _handlePlaybackReturned(LiveWatchedChannelTarget target) {
@@ -1465,45 +1598,84 @@ class _LiveChannelDetailPageState extends ConsumerState<LiveChannelDetailPage> {
     widget.onActiveChannelChanged?.call(target);
   }
 
+  LiveChannel? _resolveMatchedChannel(List<LiveBand> list) {
+    LiveChannel? matched;
+    final fallback = _fallbackChannel;
+    final fallbackKey = fallback != null ? liveServiceKey(fallback) : null;
+    for (final band in list) {
+      for (final ch in band.channels) {
+        if (ch.id == _activeChannelId) {
+          matched = ch;
+          break;
+        }
+      }
+      if (matched != null) break;
+    }
+    if (matched == null && fallbackKey != null) {
+      for (final band in list) {
+        for (final ch in band.channels) {
+          if (liveServiceKey(ch) == fallbackKey) {
+            matched = ch;
+            break;
+          }
+        }
+        if (matched != null) break;
+      }
+    }
+    return matched ?? _fallbackChannel;
+  }
+
   @override
   Widget build(BuildContext context) {
     final bands = ref.watch(liveChannelsProvider(_activeReg));
+    final fallback = _fallbackChannel;
+    if (bands.hasError && !bands.hasValue && fallback != null) {
+      _scheduleDetailSilentRetry();
+      return Scaffold(
+        appBar: AppBar(title: const Text('チャンネルの詳細')),
+        body: Column(
+          children: [
+            const LinearProgressIndicator(minHeight: 2),
+            Expanded(
+              child: LiveChannelDetailView(
+                reg: _activeReg,
+                channel: fallback,
+                candidates: _activeCandidates,
+                autofocusWatch: true,
+                onLivePlaybackReturned: _handlePlaybackReturned,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+    if (bands.hasError && bands.hasValue && fallback != null) {
+      _scheduleDetailSilentRetry();
+    } else if (!bands.hasError && !bands.isLoading) {
+      _resumeRetryAttempt = 0;
+    }
     return Scaffold(
       appBar: AppBar(title: const Text('チャンネルの詳細')),
       body: asyncSection(
         bands,
         (list) {
-          LiveChannel? matched;
-          final fallback = _fallbackChannel;
-          final fallbackKey = fallback != null ? liveServiceKey(fallback) : null;
-          for (final band in list) {
-            for (final ch in band.channels) {
-              if (ch.id == _activeChannelId) {
-                matched = ch;
-                break;
-              }
-            }
-            if (matched != null) break;
-          }
-          if (matched == null && fallbackKey != null) {
-            for (final band in list) {
-              for (final ch in band.channels) {
-                if (liveServiceKey(ch) == fallbackKey) {
-                  matched = ch;
-                  break;
-                }
-              }
-              if (matched != null) break;
-            }
-          }
-          matched ??= _fallbackChannel;
+          final matched = _resolveMatchedChannel(list);
           if (matched != null) {
-            return LiveChannelDetailView(
-              reg: _activeReg,
-              channel: matched,
-              candidates: _activeCandidates,
-              autofocusWatch: true,
-              onLivePlaybackReturned: _handlePlaybackReturned,
+            _fallbackChannel = matched;
+            return Column(
+              children: [
+                if (bands.hasError || bands.isLoading)
+                  const LinearProgressIndicator(minHeight: 2),
+                Expanded(
+                  child: LiveChannelDetailView(
+                    reg: _activeReg,
+                    channel: matched,
+                    candidates: _activeCandidates,
+                    autofocusWatch: true,
+                    onLivePlaybackReturned: _handlePlaybackReturned,
+                  ),
+                ),
+              ],
             );
           }
           return const Center(child: Text('チャンネルが見つかりません'));
@@ -1942,6 +2114,35 @@ Future<List<LiveBand>?> _fetchLiveBandsForSwitch({
   }
 }
 
+List<Channel> _allCachedChannelsForContainer(
+  ProviderContainer container,
+  RegisteredNasne reg, {
+  EpgGuide? terrestrialGuide,
+  EpgGuide? bsGuide,
+}) {
+  final ter =
+      container.read(channelsProvider(reg)).value ??
+      [
+        for (final s
+            in (terrestrialGuide ??
+                        container.read(epgGuideProvider(reg)).value)
+                    ?.services ??
+                const <EpgServiceGuide>[])
+          s.channel,
+      ];
+  final bs =
+      container.read(bsChannelsProvider(reg)).value ??
+      [
+        for (final s
+            in (bsGuide ?? container.read(bsEpgGuideProvider(reg)).value)
+                    ?.services ??
+                const <EpgServiceGuide>[])
+          s.channel,
+      ];
+  final cs = container.read(csChannelsProvider(reg)).value ?? const <Channel>[];
+  return <Channel>[...ter, ...bs, ...cs];
+}
+
 Future<
   ({List<LiveChannelSwitchEntry> entries, int currentIndex})
 > _resolveLiveSwitchContext({
@@ -1968,14 +2169,22 @@ Future<
         ) ??
         const <LiveBand>[];
     final bands = liveBandsWithSubchannelSetting(rawBands, showSubchannels);
+    final lookupChannels = _allCachedChannelsForContainer(container, currentReg);
     for (final band in bands) {
-      final idx = band.channels.indexWhere(
+      final containsCurrent = band.channels.any(
         (c) => liveServiceKey(c) == targetKey || c.id == currentChannel.id,
       );
-      if (idx >= 0) {
+      if (containsCurrent) {
+        final sortedChannels = sortLiveChannelsByNumber(
+          band.channels,
+          lookupChannels,
+        );
+        final idx = sortedChannels.indexWhere(
+          (c) => liveServiceKey(c) == targetKey || c.id == currentChannel.id,
+        );
         return (
           entries: [
-            for (final ch in band.channels)
+            for (final ch in sortedChannels)
               LiveChannelSwitchEntry(
                 channel: ch,
                 primaryReg: currentReg,
@@ -2010,12 +2219,25 @@ Future<
     return (entries: const <LiveChannelSwitchEntry>[], currentIndex: -1);
   }
   final mergedBands = mergeLiveBands(loadedSources, preferredReg: currentReg);
+  final lookupChannels = <Channel>[
+    for (final s in loadedSources)
+      ..._allCachedChannelsForContainer(container, s.reg),
+  ];
   for (final band in mergedBands) {
-    final idx = band.channels.indexWhere((m) => m.serviceKey == targetKey);
-    if (idx >= 0) {
+    final containsCurrent = band.channels.any((m) => m.serviceKey == targetKey);
+    if (containsCurrent) {
+      final sortedChannels = List<MergedLiveChannel>.of(band.channels)
+        ..sort(
+          (a, b) => compareLiveChannelsByNumber(
+            a.primary,
+            b.primary,
+            lookupChannels,
+          ),
+        );
+      final idx = sortedChannels.indexWhere((m) => m.serviceKey == targetKey);
       return (
         entries: [
-          for (final m in band.channels)
+          for (final m in sortedChannels)
             LiveChannelSwitchEntry(
               channel: m.primary,
               primaryReg: m.primaryReg,
@@ -2144,30 +2366,25 @@ LiveMiniEpgSnapshot _assembleAllBandsMiniEpgSnapshot({
   required EpgGuide? bsGuide,
   required bool loadingOtherBands,
 }) {
+  final cachedChannels = _allCachedChannelsForContainer(
+    container,
+    reg,
+    terrestrialGuide: terrestrialGuide,
+    bsGuide: bsGuide,
+  );
   final sortedEntries = List<LiveChannelSwitchEntry>.of(allEntries)
-    ..sort(
-      (a, b) => _miniEpgBandOrder(a.channel.bandId).compareTo(
-        _miniEpgBandOrder(b.channel.bandId),
-      ),
-    );
+    ..sort((a, b) {
+      final byBand = _miniEpgBandOrder(
+        a.channel.bandId,
+      ).compareTo(_miniEpgBandOrder(b.channel.bandId));
+      if (byBand != 0) return byBand;
+      return compareLiveChannelsByNumber(a.channel, b.channel, cachedChannels);
+    });
   final allChannels = [for (final e in sortedEntries) e.channel];
   final guideEvents = <String, List<EpgEvent>>{
     ..._bandGuideEventsMap(terrestrialGuide, allChannels),
     ..._bandGuideEventsMap(bsGuide, allChannels),
   };
-  final cachedChannels = <Channel>[
-    ...container.read(channelsProvider(reg)).value ??
-        [
-          for (final s in terrestrialGuide?.services ?? const <EpgServiceGuide>[])
-            s.channel,
-        ],
-    ...container.read(bsChannelsProvider(reg)).value ??
-        [
-          for (final s in bsGuide?.services ?? const <EpgServiceGuide>[])
-            s.channel,
-        ],
-    ...container.read(csChannelsProvider(reg)).value ?? const <Channel>[],
-  ];
   final numbers = <String, String>{};
   final logos = <String, Uint8List>{};
   final terLogos =

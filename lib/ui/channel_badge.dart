@@ -54,6 +54,53 @@ String? resolveLiveChannelNumberLabel(
       formatChannelNumber3Digit(live.channelNr);
 }
 
+/// Resolves the numeric sort key (`channelNumber` in `1..999`, else
+/// `upnp:channelNr`) for [live] so live lists, channel switchers, and mini-EPG
+/// share EPG's ascending channel-number order.
+int? resolveLiveChannelSortNumber(
+  LiveChannel live,
+  Iterable<Channel> channels,
+) {
+  final matched = findMatchingChannelForLive(live, channels);
+  if (matched != null && matched.channelNumber > 0) {
+    return matched.channelNumber;
+  }
+  final nr = live.channelNr;
+  if (nr != null && nr > 0 && nr <= 999) return nr;
+  return null;
+}
+
+/// Comparator sorting two [LiveChannel]s by resolved channel number ascending,
+/// falling back to `channelNr`, `serviceId`, and DIDL `id`.
+int compareLiveChannelsByNumber(
+  LiveChannel a,
+  LiveChannel b,
+  Iterable<Channel> channels,
+) {
+  final numA = resolveLiveChannelSortNumber(a, channels) ?? 999999;
+  final numB = resolveLiveChannelSortNumber(b, channels) ?? 999999;
+  final byNum = numA.compareTo(numB);
+  if (byNum != 0) return byNum;
+  final nrA = (a.channelNr != null && a.channelNr! > 0) ? a.channelNr! : 999999;
+  final nrB = (b.channelNr != null && b.channelNr! > 0) ? b.channelNr! : 999999;
+  final byNr = nrA.compareTo(nrB);
+  if (byNr != 0) return byNr;
+  final sidA = a.serviceId ?? 9999999;
+  final sidB = b.serviceId ?? 9999999;
+  final bySid = sidA.compareTo(sidB);
+  if (bySid != 0) return bySid;
+  return a.id.compareTo(b.id);
+}
+
+/// Returns a copy of [liveChannels] sorted by [compareLiveChannelsByNumber].
+List<LiveChannel> sortLiveChannelsByNumber(
+  Iterable<LiveChannel> liveChannels,
+  Iterable<Channel> channels,
+) {
+  return List<LiveChannel>.of(liveChannels)
+    ..sort((a, b) => compareLiveChannelsByNumber(a, b, channels));
+}
+
 /// Resolves cached PNG logo bytes for [live] by its `serviceId`, returning
 /// `null` when unavailable or empty.
 Uint8List? resolveLiveChannelLogoBytes(

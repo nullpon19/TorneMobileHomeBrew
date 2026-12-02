@@ -787,18 +787,6 @@ class LiveChannelSwitchPreviewCard extends StatelessWidget {
     final metaColor = isDark ? Colors.white70 : const Color(0xFF4B5563);
     final hintColor = isDark ? Colors.white60 : const Color(0xFF6B7280);
     final shadowColor = isDark ? Colors.black54 : Colors.black26;
-    final cardRadius = isNext
-        ? const BorderRadius.only(
-            topLeft: Radius.circular(14),
-            bottomLeft: Radius.circular(14),
-          )
-        : const BorderRadius.only(
-            topRight: Radius.circular(14),
-            bottomRight: Radius.circular(14),
-          );
-    final innerPadding = isNext
-        ? const EdgeInsets.fromLTRB(18, 14, 22, 14)
-        : const EdgeInsets.fromLTRB(22, 14, 18, 14);
     final cardKey = ValueKey(
       isNext ? 'live_channel_preview_next' : 'live_channel_preview_previous',
     );
@@ -810,276 +798,393 @@ class LiveChannelSwitchPreviewCard extends StatelessWidget {
         ? parseBroadcastTitleBadges(programTitle)
         : null;
     final progressFraction = resolvedProgram?.progressFraction;
-    final attrBadges = parsedProgramTitle == null
-        ? const <String>[]
-        : parsedProgramTitle.attributeBadges.take(5).toList(growable: false);
     return Positioned.fill(
       child: IgnorePointer(
         ignoring: !showCard,
         child: Padding(
           padding: EdgeInsets.symmetric(horizontal: horizontalInset),
-          child: ClipRect(
-            child: Align(
-              alignment: alignment,
-              child: AnimatedSlide(
-            offset: targetOffset,
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOutCubic,
-            child: AnimatedOpacity(
-              opacity: showCard && data != null ? (visible ? 1.0 : 0.94) : 0.0,
-              duration: const Duration(milliseconds: 180),
-              child: data == null
-                  ? const SizedBox.shrink()
-                  : FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: alignment,
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(
-                          minWidth: 260,
-                          maxWidth: 340,
-                        ),
-                        child: MouseRegion(
-                          cursor: SystemMouseCursors.click,
-                          onEnter: (_) => onHoverEnter?.call(),
-                          onExit: (_) => onHoverExit?.call(),
-                          child: GestureDetector(
-                            onTap: visible ? onTap : onPeekTap,
-                            child: Container(
-                              key: cardKey,
-                              decoration: BoxDecoration(
-                                color: progressFraction == null ? bgColor : null,
-                                borderRadius: cardRadius,
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: shadowColor,
-                                    blurRadius: 16,
-                                    offset: const Offset(0, 6),
-                                  ),
-                                ],
-                              ),
-                              child: ClipRRect(
-                                borderRadius: cardRadius,
-                                child: Stack(
-                                  children: [
-                                    if (progressFraction != null)
-                                      Positioned.fill(
-                                        child: LayoutBuilder(
-                                          builder: (context, constraints) {
-                                            final h = constraints.maxHeight;
-                                            final p = progressFraction
-                                                .clamp(0.0, 1.0)
-                                                .toDouble();
-                                            final elapsedH = h * p;
-                                            final elapsedColor = isDark
-                                                ? const Color(0x9E0D1117)
-                                                : const Color(0xCFE8ECF4);
-                                            final remainingBase = isDark
-                                                ? const Color(0xEB152036)
-                                                : const Color(0xFAFFFFFF);
-                                            final remainingColor = Color.alphaBlend(
-                                              accentColor.withValues(
-                                                alpha: isDark ? 0.14 : 0.10,
-                                              ),
-                                              remainingBase,
-                                            );
-                                            return Stack(
-                                              key: ValueKey(
-                                                isNext
-                                                    ? 'live_channel_preview_next_progress'
-                                                    : 'live_channel_preview_previous_progress',
-                                              ),
-                                              children: [
-                                                Positioned(
-                                                  top: 0,
-                                                  left: 0,
-                                                  right: 0,
-                                                  height: elapsedH,
-                                                  child: ColoredBox(
-                                                    color: elapsedColor,
-                                                  ),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final compactCard =
+                  uiMode.isTouch &&
+                  (constraints.maxWidth < 520 || constraints.maxHeight < 280);
+              final radiusValue = compactCard ? 10.0 : 14.0;
+              final cardRadius = isNext
+                  ? BorderRadius.only(
+                      topLeft: Radius.circular(radiusValue),
+                      bottomLeft: Radius.circular(radiusValue),
+                    )
+                  : BorderRadius.only(
+                      topRight: Radius.circular(radiusValue),
+                      bottomRight: Radius.circular(radiusValue),
+                    );
+              final innerPadding = compactCard
+                  ? (isNext
+                        ? const EdgeInsets.fromLTRB(10, 8, 12, 8)
+                        : const EdgeInsets.fromLTRB(12, 8, 10, 8))
+                  : (isNext
+                        ? const EdgeInsets.fromLTRB(18, 14, 22, 14)
+                        : const EdgeInsets.fromLTRB(22, 14, 18, 14));
+              final minCardWidth = compactCard ? 156.0 : 260.0;
+              final maxCardWidth = compactCard
+                  ? math.min(
+                      210.0,
+                      math.max(minCardWidth, constraints.maxWidth * 0.56),
+                    )
+                  : 340.0;
+              final attrBadges = parsedProgramTitle == null
+                  ? const <String>[]
+                  : parsedProgramTitle.attributeBadges
+                        .take(compactCard ? 3 : 5)
+                        .toList(growable: false);
+              return ClipRect(
+                child: Align(
+                  alignment: alignment,
+                  child: AnimatedSlide(
+                    offset: targetOffset,
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeOutCubic,
+                    child: AnimatedOpacity(
+                      opacity: showCard && data != null
+                          ? (visible ? 1.0 : 0.94)
+                          : 0.0,
+                      duration: const Duration(milliseconds: 180),
+                      child: data == null
+                          ? const SizedBox.shrink()
+                          : FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: alignment,
+                              child: ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  minWidth: minCardWidth,
+                                  maxWidth: maxCardWidth,
+                                ),
+                                child: MouseRegion(
+                                  cursor: SystemMouseCursors.click,
+                                  onEnter: (_) => onHoverEnter?.call(),
+                                  onExit: (_) => onHoverExit?.call(),
+                                  child: GestureDetector(
+                                    onTap: visible ? onTap : onPeekTap,
+                                    child: Container(
+                                      key: cardKey,
+                                      decoration: BoxDecoration(
+                                        color: progressFraction == null
+                                            ? bgColor
+                                            : null,
+                                        borderRadius: cardRadius,
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: shadowColor,
+                                            blurRadius: compactCard ? 10 : 16,
+                                            offset: const Offset(0, 6),
+                                          ),
+                                        ],
+                                      ),
+                                      child: ClipRRect(
+                                        borderRadius: cardRadius,
+                                        child: Stack(
+                                          children: [
+                                            if (progressFraction != null)
+                                              Positioned.fill(
+                                                child: LayoutBuilder(
+                                                  builder:
+                                                      (context, pConstraints) {
+                                                    final h =
+                                                        pConstraints.maxHeight;
+                                                    final p = progressFraction
+                                                        .clamp(0.0, 1.0)
+                                                        .toDouble();
+                                                    final elapsedH = h * p;
+                                                    final elapsedColor = isDark
+                                                        ? const Color(
+                                                            0x9E0D1117,
+                                                          )
+                                                        : const Color(
+                                                            0xCFE8ECF4,
+                                                          );
+                                                    final remainingBase = isDark
+                                                        ? const Color(
+                                                            0xEB152036,
+                                                          )
+                                                        : const Color(
+                                                            0xFAFFFFFF,
+                                                          );
+                                                    final remainingColor =
+                                                        Color.alphaBlend(
+                                                          accentColor
+                                                              .withValues(
+                                                                alpha: isDark
+                                                                    ? 0.14
+                                                                    : 0.10,
+                                                              ),
+                                                          remainingBase,
+                                                        );
+                                                    return Stack(
+                                                      key: ValueKey(
+                                                        isNext
+                                                            ? 'live_channel_preview_next_progress'
+                                                            : 'live_channel_preview_previous_progress',
+                                                      ),
+                                                      children: [
+                                                        Positioned(
+                                                          top: 0,
+                                                          left: 0,
+                                                          right: 0,
+                                                          height: elapsedH,
+                                                          child: ColoredBox(
+                                                            color: elapsedColor,
+                                                          ),
+                                                        ),
+                                                        Positioned(
+                                                          top: elapsedH,
+                                                          left: 0,
+                                                          right: 0,
+                                                          bottom: 0,
+                                                          child: ColoredBox(
+                                                            color:
+                                                                remainingColor,
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    );
+                                                  },
                                                 ),
-                                                Positioned(
-                                                  top: elapsedH,
-                                                  left: 0,
-                                                  right: 0,
-                                                  bottom: 0,
-                                                  child: ColoredBox(
-                                                    color: remainingColor,
+                                              ),
+                                            Padding(
+                                              padding: innerPadding,
+                                              child: Column(
+                                                mainAxisSize: MainAxisSize.min,
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                children: [
+                                                  Row(
+                                                    mainAxisSize:
+                                                        MainAxisSize.min,
+                                                    children: [
+                                                      if (!isNext) ...[
+                                                        Icon(
+                                                          Icons.chevron_left,
+                                                          size: compactCard
+                                                              ? 13
+                                                              : 16,
+                                                          color: accentColor,
+                                                        ),
+                                                        const SizedBox(
+                                                          width: 2,
+                                                        ),
+                                                      ],
+                                                      Text(
+                                                        isNext
+                                                            ? '次のチャンネル'
+                                                            : '前のチャンネル',
+                                                        style: TextStyle(
+                                                          color: accentColor,
+                                                          fontSize: compactCard
+                                                              ? 10
+                                                              : 12,
+                                                          fontWeight:
+                                                              FontWeight.bold,
+                                                        ),
+                                                      ),
+                                                      if (isNext) ...[
+                                                        const SizedBox(
+                                                          width: 2,
+                                                        ),
+                                                        Icon(
+                                                          Icons.chevron_right,
+                                                          size: compactCard
+                                                              ? 13
+                                                              : 16,
+                                                          color: accentColor,
+                                                        ),
+                                                      ],
+                                                    ],
                                                   ),
-                                                ),
-                                              ],
-                                            );
-                                          },
+                                                  SizedBox(
+                                                    height: compactCard ? 4 : 6,
+                                                  ),
+                                                  Row(
+                                                    children: [
+                                                      if (channelLogoBytes !=
+                                                          null) ...[
+                                                        ChannelLogoPlate(
+                                                          bytes:
+                                                              channelLogoBytes!,
+                                                          width: compactCard
+                                                              ? 26
+                                                              : 38,
+                                                          height: compactCard
+                                                              ? 15
+                                                              : 22,
+                                                          darkSurface: isDark,
+                                                        ),
+                                                        SizedBox(
+                                                          width: compactCard
+                                                              ? 4
+                                                              : 6,
+                                                        ),
+                                                      ],
+                                                      if (channelNumber !=
+                                                          null) ...[
+                                                        ChannelNumberBadge(
+                                                          label: channelNumber!,
+                                                          darkSurface: isDark,
+                                                          compact: true,
+                                                        ),
+                                                        SizedBox(
+                                                          width: compactCard
+                                                              ? 4
+                                                              : 6,
+                                                        ),
+                                                      ],
+                                                      Expanded(
+                                                        child: Text(
+                                                          data.displayChannelName,
+                                                          maxLines: 1,
+                                                          overflow: TextOverflow
+                                                              .ellipsis,
+                                                          style: TextStyle(
+                                                            color: titleColor,
+                                                            fontSize:
+                                                                compactCard
+                                                                ? 13
+                                                                : 17,
+                                                            fontWeight:
+                                                                FontWeight.bold,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                  SizedBox(
+                                                    height: compactCard ? 2 : 4,
+                                                  ),
+                                                  EpgFormattedTitleText(
+                                                    parsed: parsedProgramTitle!,
+                                                    maxLines: 2,
+                                                    badgeScale: compactCard
+                                                        ? 0.9
+                                                        : 1.05,
+                                                    style: TextStyle(
+                                                      color: titleColor,
+                                                      fontSize: compactCard
+                                                          ? 11.5
+                                                          : 14,
+                                                      height: compactCard
+                                                          ? 1.22
+                                                          : 1.3,
+                                                    ),
+                                                  ),
+                                                  if (timeRange != null ||
+                                                      attrBadges
+                                                          .isNotEmpty) ...[
+                                                    SizedBox(
+                                                      height: compactCard
+                                                          ? 2
+                                                          : 4,
+                                                    ),
+                                                    Wrap(
+                                                      spacing: 4,
+                                                      runSpacing: 2,
+                                                      crossAxisAlignment:
+                                                          WrapCrossAlignment
+                                                              .center,
+                                                      children: [
+                                                        if (timeRange != null)
+                                                          Text(
+                                                            timeRange,
+                                                            style: TextStyle(
+                                                              color: metaColor,
+                                                              fontSize:
+                                                                  compactCard
+                                                                  ? 10
+                                                                  : 12,
+                                                            ),
+                                                          ),
+                                                        for (final tag
+                                                            in attrBadges)
+                                                          EpgAttributeMiniBadge(
+                                                            label: tag,
+                                                            isDark: isDark,
+                                                            badgeScale:
+                                                                compactCard
+                                                                ? 0.85
+                                                                : 1.0,
+                                                          ),
+                                                      ],
+                                                    ),
+                                                  ],
+                                                  SizedBox(
+                                                    height: compactCard ? 4 : 8,
+                                                  ),
+                                                  if (uiMode.isTv)
+                                                    Row(
+                                                      mainAxisSize:
+                                                          MainAxisSize.min,
+                                                      children: [
+                                                        Text(
+                                                          'もう一度 ',
+                                                          style: TextStyle(
+                                                            color: hintColor,
+                                                            fontSize: 11,
+                                                          ),
+                                                        ),
+                                                        if (isNext)
+                                                          Icon(
+                                                            Icons.play_arrow,
+                                                            size: 12,
+                                                            color: hintColor,
+                                                          )
+                                                        else
+                                                          Transform.flip(
+                                                            flipX: true,
+                                                            child: Icon(
+                                                              Icons.play_arrow,
+                                                              size: 12,
+                                                              color: hintColor,
+                                                            ),
+                                                          ),
+                                                        Text(
+                                                          ' / 決定 で切替',
+                                                          style: TextStyle(
+                                                            color: hintColor,
+                                                            fontSize: 11,
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    )
+                                                  else
+                                                    Text(
+                                                      uiMode.isDesktop
+                                                          ? 'クリックで切替'
+                                                          : 'タップまたはもう一度スワイプで切替',
+                                                      style: TextStyle(
+                                                        color: hintColor,
+                                                        fontSize: compactCard
+                                                            ? 9.5
+                                                            : 11,
+                                                      ),
+                                                    ),
+                                                ],
+                                              ),
+                                            ),
+                                          ],
                                         ),
                                       ),
-                                    Padding(
-                                      padding: innerPadding,
-                                      child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (!isNext) ...[
-                                    Icon(
-                                      Icons.chevron_left,
-                                      size: 16,
-                                      color: accentColor,
-                                    ),
-                                    const SizedBox(width: 2),
-                                  ],
-                                  Text(
-                                    isNext ? '次のチャンネル' : '前のチャンネル',
-                                    style: TextStyle(
-                                      color: accentColor,
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.bold,
                                     ),
                                   ),
-                                  if (isNext) ...[
-                                    const SizedBox(width: 2),
-                                    Icon(
-                                      Icons.chevron_right,
-                                      size: 16,
-                                      color: accentColor,
-                                    ),
-                                  ],
-                                ],
-                              ),
-                              const SizedBox(height: 6),
-                              Row(
-                                children: [
-                                  if (channelLogoBytes != null) ...[
-                                    ChannelLogoPlate(
-                                      bytes: channelLogoBytes!,
-                                      width: 38,
-                                      height: 22,
-                                      darkSurface: isDark,
-                                    ),
-                                    const SizedBox(width: 6),
-                                  ],
-                                  if (channelNumber != null) ...[
-                                    ChannelNumberBadge(
-                                      label: channelNumber!,
-                                      darkSurface: isDark,
-                                      compact: true,
-                                    ),
-                                    const SizedBox(width: 6),
-                                  ],
-                                  Expanded(
-                                    child: Text(
-                                      data.displayChannelName,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: titleColor,
-                                        fontSize: 17,
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 4),
-                              EpgFormattedTitleText(
-                                parsed: parsedProgramTitle!,
-                                maxLines: 2,
-                                badgeScale: 1.05,
-                                style: TextStyle(
-                                  color: titleColor,
-                                  fontSize: 14,
-                                  height: 1.3,
-                                ),
-                              ),
-                              if (timeRange != null || attrBadges.isNotEmpty) ...[
-                                const SizedBox(height: 4),
-                                Wrap(
-                                  spacing: 4,
-                                  runSpacing: 3,
-                                  crossAxisAlignment: WrapCrossAlignment.center,
-                                  children: [
-                                    if (timeRange != null)
-                                      Text(
-                                        timeRange,
-                                        style: TextStyle(
-                                          color: metaColor,
-                                          fontSize: 12,
-                                        ),
-                                      ),
-                                    for (final tag in attrBadges)
-                                      EpgAttributeMiniBadge(
-                                        label: tag,
-                                        isDark: isDark,
-                                        badgeScale: 1.0,
-                                      ),
-                                  ],
-                                ),
-                              ],
-                              const SizedBox(height: 8),
-                              if (uiMode.isTv)
-                                Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      'もう一度 ',
-                                      style: TextStyle(
-                                        color: hintColor,
-                                        fontSize: 11,
-                                      ),
-                                    ),
-                                    if (isNext)
-                                      Icon(
-                                        Icons.play_arrow,
-                                        size: 12,
-                                        color: hintColor,
-                                      )
-                                    else
-                                      Transform.flip(
-                                        flipX: true,
-                                        child: Icon(
-                                          Icons.play_arrow,
-                                          size: 12,
-                                          color: hintColor,
-                                        ),
-                                      ),
-                                    Text(
-                                      ' / 決定 で切替',
-                                      style: TextStyle(
-                                        color: hintColor,
-                                        fontSize: 11,
-                                      ),
-                                    ),
-                                  ],
-                                )
-                              else
-                                Text(
-                                  uiMode.isDesktop
-                                      ? 'クリックで切替'
-                                      : 'タップまたはもう一度スワイプで切替',
-                                  style: TextStyle(
-                                    color: hintColor,
-                                    fontSize: 11,
-                                  ),
-                                ),
-                            ],
-                          ),
-                                    ),
-                                  ],
                                 ),
                               ),
                             ),
-                          ),
-                        ),
-                      ),
                     ),
                   ),
                 ),
-              ),
-            ),
+              );
+            },
           ),
         ),
-      );
+      ),
+    );
   }
 }
 
@@ -3569,6 +3674,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   Map<String, Uint8List> _liveChannelLogos = const {};
   bool _liveChannelMetaLoading = false;
   bool _miniEpgOpen = false;
+  late final AnimationController _miniEpgAnimController;
+  late final Animation<double> _miniEpgSlideAnimation;
   LiveMiniEpgSlot _miniEpgSlot = LiveMiniEpgSlot.now;
   int _miniEpgFocusedIndex = 0;
   LiveMiniEpgSnapshot? _allBandsMiniEpg;
@@ -3648,6 +3755,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool _iosVideoOutputDetached = false;
   bool _pendingIosVideoOutputReattach = false;
   bool _iosPipStarting = false;
+  bool _iosReattaching = false;
+  DateTime? _lastIosNowPlayingAt;
+  String? _lastIosNowPlayingKey;
   StreamSubscription<bool>? _pipSubscription;
   bool _pointerOverControls = false;
   ChannelSwitchDirection? _hoveredChannelEdge;
@@ -3766,6 +3876,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   int _lastResumeWatchdogServedBytes = 0;
   final LiveInstabilityDetector _liveInstabilityDetector =
       LiveInstabilityDetector();
+  Timer? _rebufferInstabilityTimer;
   bool _showChaseSuggestionBanner = false;
   bool _chaseToggleInFlight = false;
 
@@ -3903,6 +4014,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _logPlaybackTrace(
         'started in ${startedAt.elapsedMilliseconds}ms (${_buildCompactDiagnosticsSummary()})',
       );
+    }
+    if (Platform.isIOS) {
+      _syncIosNowPlaying(force: true);
     }
     return true;
   }
@@ -4292,6 +4406,22 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       curve: Curves.easeOut,
       reverseCurve: Curves.easeIn,
     );
+    _miniEpgAnimController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+      reverseDuration: const Duration(milliseconds: 180),
+    )..addStatusListener((status) {
+      if ((status == AnimationStatus.dismissed ||
+              status == AnimationStatus.completed) &&
+          mounted) {
+        setState(() {});
+      }
+    });
+    _miniEpgSlideAnimation = CurvedAnimation(
+      parent: _miniEpgAnimController,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
     _diag = ref.read(diagLogProvider);
     _ringLogSink = ref.read(playbackEventRingLogProvider);
     _fireTvHelper = ref.read(fireTvHelperProvider);
@@ -4544,13 +4674,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           }
           _maybeLatchInitialPlaybackStarted();
         }
-        if (Platform.isIOS && _inPipMode) {
-          unawaited(
-            _pipController.updatePlaybackState(
-              isPlaying: playing,
-              isLive: widget.live,
-            ),
-          );
+        if (Platform.isIOS) {
+          if (_inPipMode) {
+            unawaited(
+              _pipController.updatePlaybackState(
+                isPlaying: playing,
+                isLive: widget.live,
+              ),
+            );
+          }
+          _syncIosNowPlaying(force: true);
         }
         if (playing && !enforcedPauseNow && !_osdBufferToppingUp) {
           _maybeCancelStartWatchdog();
@@ -4592,6 +4725,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           _bufferingSincePlaying = buffering;
         }
         if (!buffering) {
+          _rebufferInstabilityTimer?.cancel();
+          _rebufferInstabilityTimer = null;
           _stallTimer?.cancel();
           _stallDeferCount = 0;
           if (_playingNow) {
@@ -4611,7 +4746,22 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             'ahead': _bufferedAheadSeconds.toStringAsFixed(1),
             'reconn': _readProxyReconnecting(),
           });
-          _recordLiveInstability('rebuffer');
+          if (_rebufferInstabilityTimer == null ||
+              !_rebufferInstabilityTimer!.isActive) {
+            _rebufferInstabilityTimer = Timer(
+              kMinInstabilityRebufferDuration,
+              () {
+                if (!mounted ||
+                    !_buffering ||
+                    !_playingNow ||
+                    _interrupted ||
+                    _userPaused) {
+                  return;
+                }
+                _recordLiveInstability('rebuffer_sustained');
+              },
+            );
+          }
           if (_stallTimer == null || !_stallTimer!.isActive) {
             final waitSec = _bufferPlan?.rebufferWaitSeconds ?? 0;
             final timeout = computeEffectiveStallTimeout(
@@ -4714,6 +4864,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           shouldRebuild = true;
         }
         if (shouldRebuild && mounted) setState(() {});
+        if (Platform.isIOS) {
+          _syncIosNowPlaying();
+        }
       }),
     );
     _subscriptions.add(
@@ -5159,8 +5312,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed &&
         Platform.isIOS &&
-        _pendingIosVideoOutputReattach &&
-        !_inPipMode) {
+        !_inPipMode &&
+        !_iosPipStarting &&
+        (_pendingIosVideoOutputReattach || _iosVideoOutputDetached)) {
       _pendingIosVideoOutputReattach = false;
       unawaited(_reattachIosVideoOutput());
       return;
@@ -5454,6 +5608,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   void _enterInterruptedState(String? detail) {
+    _rebufferInstabilityTimer?.cancel();
+    _rebufferInstabilityTimer = null;
     _resuming = false;
     _preBufferingEnforcedPause = false;
     _osdBufferToppingUp = false;
@@ -8235,6 +8391,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         (name: 'osd timer', run: () => _osdTimer?.cancel()),
         (name: 'osd clock timer', run: () => _osdClockTimer?.cancel()),
         (
+          name: 'rebuffer instability timer',
+          run: () => _rebufferInstabilityTimer?.cancel(),
+        ),
+        (
           name: 'touch portrait overlay timer',
           run: () => _touchPortraitOverlayTimer?.cancel(),
         ),
@@ -8281,6 +8441,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             _chaseSuggestDismissFocusNode.dispose();
             _seekable.dispose();
             _osdFadeController.dispose();
+            _miniEpgAnimController.dispose();
           },
         ),
         (
@@ -8300,6 +8461,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             _lastAutoPipSent = false;
             _pipController.setNativeCommandHandler();
             unawaited(_pipController.setAutoPipEnabled(false));
+            if (Platform.isIOS) {
+              unawaited(_pipController.clearNowPlaying());
+            }
             if (_initialUiMode.isDesktop && _inPipMode) {
               unawaited(_pipController.exitPip());
             }
@@ -8714,13 +8878,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (_uiMode.isDesktop) {
         PlayerSessionFullscreenHandoff.desktopPip = inPip;
       }
-      if (Platform.isIOS && !inPip && _iosVideoOutputDetached) {
-        final lifecycle = WidgetsBinding.instance.lifecycleState;
-        if (lifecycle == null || lifecycle == AppLifecycleState.resumed) {
-          unawaited(_reattachIosVideoOutput());
-        } else {
-          _pendingIosVideoOutputReattach = true;
+      if (Platform.isIOS) {
+        if (!inPip && _iosVideoOutputDetached) {
+          final lifecycle = WidgetsBinding.instance.lifecycleState;
+          if (lifecycle == null || lifecycle == AppLifecycleState.resumed) {
+            unawaited(_reattachIosVideoOutput());
+          } else {
+            _pendingIosVideoOutputReattach = true;
+          }
         }
+        _syncIosNowPlaying(force: true);
       }
       setState(() {
         _inPipMode = inPip;
@@ -8749,14 +8916,69 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
+  void _syncIosNowPlaying({bool force = false}) {
+    if (!Platform.isIOS || !mounted || _conflictHandled) return;
+    final ch = widget.live ? _activeLiveChannel : null;
+    final resolvedLiveInfo = (widget.live && ch != null)
+        ? resolveLiveOsdProgramInfo(
+            channel: ch,
+            guideEvents: _guideEventsForChannel(ch),
+            now: _effectiveLivePlaybackClock(_now()),
+          )
+        : null;
+    final resolvedTitle = widget.live
+        ? (resolvedLiveInfo?.currentTitle.isNotEmpty == true
+              ? resolvedLiveInfo!.currentTitle
+              : (ch?.programTitle ?? widget.title))
+        : (widget.programDetailTitle ?? widget.title);
+    final resolvedSubtitle = widget.live
+        ? (ch?.channelName ?? widget.title)
+        : (widget.programDetailMeta ?? '');
+    final key =
+        '$resolvedTitle|$resolvedSubtitle|${_playingNow ? 1 : 0}|${widget.live ? 1 : 0}';
+    final now = DateTime.now();
+    if (!force &&
+        key == _lastIosNowPlayingKey &&
+        _lastIosNowPlayingAt != null &&
+        now.difference(_lastIosNowPlayingAt!) < const Duration(seconds: 5)) {
+      return;
+    }
+    _lastIosNowPlayingKey = key;
+    _lastIosNowPlayingAt = now;
+    unawaited(
+      _pipController.updateNowPlaying(
+        title: resolvedTitle,
+        subtitle: resolvedSubtitle,
+        isPlaying: _playingNow,
+        isLive: widget.live,
+        duration: widget.live ? null : _effectiveDuration,
+        position: widget.live ? null : _effectiveRecordedPosition,
+      ),
+    );
+  }
+
   Future<void> _reattachIosVideoOutput() async {
-    if (!Platform.isIOS || !_iosVideoOutputDetached || !mounted) return;
-    _iosVideoOutputDetached = false;
+    if (!Platform.isIOS ||
+        !_iosVideoOutputDetached ||
+        _iosReattaching ||
+        !mounted) {
+      return;
+    }
+    _iosReattaching = true;
     _pendingIosVideoOutputReattach = false;
+    void Function()? detachListener;
     try {
+      // Allow UIKit PiP restore animation and application active transition to
+      // finish before initializing the new OpenGL ES TextureHW context.
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      if (!mounted || !_iosVideoOutputDetached || _inPipMode) return;
+
       final handle = await _player.handle;
+      final oldTextureId = _videoController.id.value;
       final platform = _player.platform;
       if (platform is NativePlayer) {
+        await platform.setProperty('vid', 'no');
+        await platform.setProperty('vo', 'libmpv');
         if (_hwdecMode == VideoHwdecMode.software) {
           await platform.setProperty('hwdec', 'no');
         } else if (_hwdecMode == VideoHwdecMode.mpeg2Software) {
@@ -8768,21 +8990,75 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         } else {
           await platform.setProperty('hwdec', 'auto-copy');
         }
+      }
+
+      final idCompleter = Completer<void>();
+      void onIdChanged() {
+        final nextId = _videoController.id.value;
+        if (!idCompleter.isCompleted &&
+            nextId != null &&
+            nextId != oldTextureId) {
+          idCompleter.complete();
+        }
+      }
+
+      _videoController.id.addListener(onIdChanged);
+      detachListener = () => _videoController.id.removeListener(onIdChanged);
+
+      await _mediaKitVideoChannel.invokeMethod<void>(
+        'VideoOutputManager.Create',
+        {
+          'handle': handle.toString(),
+          'configuration': {
+            'width': 'null',
+            'height': 'null',
+            'enableHardwareAcceleration':
+                _hwdecMode != VideoHwdecMode.software,
+          },
+        },
+      );
+      await idCompleter.future.timeout(
+        const Duration(seconds: 2),
+        onTimeout: () {},
+      );
+      detachListener();
+      detachListener = null;
+
+      if (!mounted) return;
+      if (platform is NativePlayer) {
         await platform.setProperty('vid', 'auto');
       }
-      await _mediaKitVideoChannel.invokeMethod<void>('VideoOutputManager.Create', {
-        'handle': handle.toString(),
-        'configuration': {
-          'width': 'null',
-          'height': 'null',
-          'enableHardwareAcceleration': _hwdecMode != VideoHwdecMode.software,
-        },
-      });
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      if (!mounted) return;
+      final rect = _videoController.rect.value;
+      final pw = _player.state.width;
+      final ph = _player.state.height;
+      if ((rect == null || rect.width <= 1 || rect.height <= 1) &&
+          pw != null &&
+          ph != null &&
+          pw > 0 &&
+          ph > 0) {
+        await _mediaKitVideoChannel.invokeMethod<void>(
+          'VideoOutputManager.SetSize',
+          {
+            'handle': handle.toString(),
+            'width': pw.toString(),
+            'height': ph.toString(),
+          },
+        );
+      }
     } catch (e) {
       _diag(DiagCategory.playback, 'player: iOS VideoOutput reattach failed: $e');
+    } finally {
+      detachListener?.call();
+      _iosReattaching = false;
     }
     if (mounted) {
-      setState(() {});
+      setState(() {
+        _iosVideoOutputDetached = false;
+      });
+    } else {
+      _iosVideoOutputDetached = false;
     }
   }
 
@@ -9323,6 +9599,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _channelPreviewDirection = null;
       _miniEpgFocusedIndex = initialIdx;
       _miniEpgOpen = true;
+      _miniEpgAnimController.forward();
       if (!_isTouchSplitActive && _osdOpen) {
         _osdOpen = false;
         _detailOpen = false;
@@ -9393,6 +9670,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
     if (!_miniEpgOpen) return;
     setState(() => _miniEpgOpen = false);
+    _miniEpgAnimController.reverse();
     if (!_osdOpen && !_isTouchSplitActive) {
       _osdClockTimer?.cancel();
       _osdClockTimer = null;
@@ -9424,6 +9702,37 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     unawaited(_executeLiveChannelSwitch(target));
+  }
+
+  bool get _shouldRenderMiniEpgStrip =>
+      _miniEpgOpen ||
+      _miniEpgAnimController.status != AnimationStatus.dismissed;
+
+  Widget _buildAnimatedLiveMiniEpgStrip({
+    required bool compact,
+    bool sizeTransition = false,
+  }) {
+    Widget child = SlideTransition(
+      position: Tween<Offset>(
+        begin: const Offset(0, 1),
+        end: Offset.zero,
+      ).animate(_miniEpgSlideAnimation),
+      child: FadeTransition(
+        opacity: _miniEpgSlideAnimation,
+        child: _buildLiveMiniEpgStripWidget(compact: compact),
+      ),
+    );
+    if (sizeTransition) {
+      child = SizeTransition(
+        sizeFactor: _miniEpgSlideAnimation,
+        alignment: Alignment.topCenter,
+        child: child,
+      );
+    }
+    return IgnorePointer(
+      ignoring: !_miniEpgOpen,
+      child: ClipRect(child: child),
+    );
   }
 
   Widget _buildLiveMiniEpgStripWidget({bool compact = false}) {
@@ -9523,6 +9832,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   void _setLivePlaybackPaused(bool paused) {
     if (!widget.live) return;
     if (paused) {
+      _rebufferInstabilityTimer?.cancel();
+      _rebufferInstabilityTimer = null;
       _userPaused = true;
       _bufferingSincePlaying = false;
       _stallTimer?.cancel();
@@ -12016,12 +12327,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                               horizontalInset: touchHorizontalInset,
                             ),
                         ],
-                        if (_miniEpgOpen &&
+                        if (_shouldRenderMiniEpgStrip &&
                             !_detailOpen &&
                             !_interrupted &&
                             _error == null &&
                             !_switchingChannel) ...[
-                          if (!uiMode.isTv)
+                          if (_miniEpgOpen && !uiMode.isTv)
                             Positioned.fill(
                               child: GestureDetector(
                                 behavior: HitTestBehavior.translucent,
@@ -12032,7 +12343,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                             left: touchHorizontalInset,
                             right: touchHorizontalInset,
                             bottom: mediaPadding.bottom,
-                            child: _buildLiveMiniEpgStripWidget(),
+                            child: _buildAnimatedLiveMiniEpgStrip(
+                              compact: false,
+                            ),
                           ),
                         ],
                         if (_detailOpen && _hasProgramDetail)
@@ -12604,8 +12917,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                             ),
                           ),
                         ),
-                        if (_miniEpgOpen)
-                          _buildLiveMiniEpgStripWidget(compact: true),
+                        if (_shouldRenderMiniEpgStrip &&
+                            !_interrupted &&
+                            _error == null &&
+                            !_switchingChannel)
+                          _buildAnimatedLiveMiniEpgStrip(
+                            compact: true,
+                            sizeTransition: true,
+                          ),
                       ],
                     ),
                   ),
@@ -12616,7 +12935,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           : Column(
               children: [
                 AspectRatio(aspectRatio: 16 / 9, child: videoSurface),
-                if (_miniEpgOpen) _buildLiveMiniEpgStripWidget(compact: true),
+                if (_shouldRenderMiniEpgStrip &&
+                    !_interrupted &&
+                    _error == null &&
+                    !_switchingChannel)
+                  _buildAnimatedLiveMiniEpgStrip(
+                    compact: true,
+                    sizeTransition: true,
+                  ),
                 Expanded(child: osdPanel),
               ],
             ),

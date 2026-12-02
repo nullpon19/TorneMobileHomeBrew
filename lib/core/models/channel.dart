@@ -73,3 +73,21 @@ class Channel {
     );
   }
 }
+
+/// Orders [Channel] entries ascending by 3-digit broadcast [Channel.channelNumber]
+/// (`011` < `021` < `041` < `081` < `101`...), breaking ties by [Channel.branchNumber]
+/// and [Channel.serviceId]. Unset/non-positive numbers are placed last.
+int compareChannelsByNumber(Channel a, Channel b) {
+  final numA = a.channelNumber > 0 ? a.channelNumber : 999999;
+  final numB = b.channelNumber > 0 ? b.channelNumber : 999999;
+  final byNumber = numA.compareTo(numB);
+  if (byNumber != 0) return byNumber;
+  final byBranch = a.branchNumber.compareTo(b.branchNumber);
+  if (byBranch != 0) return byBranch;
+  return a.serviceId.compareTo(b.serviceId);
+}
+
+/// Returns a new [List] of [channels] sorted by [compareChannelsByNumber].
+List<Channel> sortChannelsByNumber(Iterable<Channel> channels) {
+  return List<Channel>.of(channels)..sort(compareChannelsByNumber);
+}

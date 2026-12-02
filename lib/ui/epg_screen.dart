@@ -817,12 +817,22 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
     });
   }
 
+  Timer? _resumeRefreshTimer;
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed &&
         mounted &&
         ref.read(tabIndexProvider) == AppTabs.epg) {
-      _refreshOnReveal();
+      _resumeRefreshTimer?.cancel();
+      _resumeRefreshTimer = Timer(const Duration(milliseconds: 700), () {
+        if (!mounted || ref.read(tabIndexProvider) != AppTabs.epg) return;
+        _refreshOnReveal();
+      });
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden) {
+      _resumeRefreshTimer?.cancel();
     }
   }
 
@@ -833,6 +843,7 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
       _tabBackHandlers.remove(AppTabs.epg);
     }
     _zoomBadgeTimer?.cancel();
+    _resumeRefreshTimer?.cancel();
     _topBarFocusNode.dispose();
     _daySelectorFocusNode.dispose();
     _gridFocusNode.dispose();
@@ -1399,6 +1410,8 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
         Expanded(
           child: guideAsync.when(
             skipLoadingOnReload: true,
+            skipLoadingOnRefresh: guideAsync.hasValue,
+            skipError: guideAsync.hasValue,
             loading: () => const LoadingView(),
             error: (e, _) => ErrorView(
               message: userMessageForError(e),

@@ -290,6 +290,18 @@ void main() {
       expect(detector.recordEvent(t0.add(const Duration(seconds: 5))), isFalse);
     });
 
+    test('LiveInstabilityDetector default threshold is 4 and requires 3s sustained rebuffer', () {
+      expect(kMinInstabilityRebufferDuration, const Duration(seconds: 3));
+      final detector = LiveInstabilityDetector();
+      expect(detector.window, const Duration(seconds: 90));
+      expect(detector.threshold, 4);
+      final t0 = DateTime.utc(2026, 12, 2, 22, 0, 0);
+      expect(detector.recordEvent(t0), isFalse);
+      expect(detector.recordEvent(t0.add(const Duration(seconds: 15))), isFalse);
+      expect(detector.recordEvent(t0.add(const Duration(seconds: 30))), isFalse);
+      expect(detector.recordEvent(t0.add(const Duration(seconds: 45))), isTrue);
+    });
+
     test('PendingChaseCleanupEntry JSON encode/decode round-trips safely', () {
       final encoded = PendingChaseCleanupEntry.encodeList([
         const PendingChaseCleanupEntry(

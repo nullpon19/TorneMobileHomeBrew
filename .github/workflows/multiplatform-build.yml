@@ -87,6 +87,7 @@ jobs:
 
       - name: Build macOS app via workspace
         run: |
+          rm -rf "build/macos/Build/Products/Release/torne mobile HB.app"
           flutter build macos --config-only --release
           xcodebuild -workspace macos/Runner.xcworkspace -scheme Runner \
             -configuration Release -derivedDataPath build/macos \
@@ -109,6 +110,7 @@ jobs:
             echo "ERROR: keychain-access-groups present in signature" >&2
             exit 1
           fi
+          touch "$APP"
           mkdir -p dist
           ditto -c -k --keepParent "$APP" "dist/TorneMobileHomeBrew-macos.zip"
 

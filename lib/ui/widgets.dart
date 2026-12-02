@@ -265,16 +265,20 @@ class _SectionCardState extends State<SectionCard> {
 }
 
 /// Renders an [AsyncValue] as data / loading / error, uniformly.
+/// Preserves previously loaded [AsyncValue.value] across transient reload/resume
+/// errors unless [skipErrorOnHasValue] is set to `false`.
 Widget asyncSection<T>(
   AsyncValue<T> value,
   Widget Function(T data) builder, {
   VoidCallback? onRetry,
   bool skipLoadingOnReload = false,
   bool? skipLoadingOnRefresh,
+  bool skipErrorOnHasValue = true,
 }) {
   return value.when(
     skipLoadingOnReload: skipLoadingOnReload,
     skipLoadingOnRefresh: skipLoadingOnRefresh ?? value.hasValue,
+    skipError: skipErrorOnHasValue && value.hasValue,
     data: builder,
     loading: () => const Padding(
       padding: EdgeInsets.all(24),

@@ -538,6 +538,18 @@ class _MiniEpgCard extends StatefulWidget {
 
 class _MiniEpgCardState extends State<_MiniEpgCard> {
   bool _hovered = false;
+  bool _slideUp = true;
+
+  @override
+  void didUpdateWidget(covariant _MiniEpgCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isNextSlot != widget.isNextSlot) {
+      _slideUp = widget.isNextSlot;
+    } else if (oldWidget.programTitle != widget.programTitle ||
+        oldWidget.timeRange != widget.timeRange) {
+      _slideUp = true;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -557,6 +569,9 @@ class _MiniEpgCardState extends State<_MiniEpgCard> {
     final uniformBgColor = isFocused
         ? const Color(0xFF0277BD)
         : (_hovered ? const Color(0xFF2D3340) : const Color(0xFF232832));
+    final bodyKey = ValueKey<String>(
+      '${widget.isNextSlot ? 'next' : 'now'}|${widget.programTitle}|${widget.timeRange ?? ''}',
+    );
     return SizedBox(
       width: widget.width,
       child: GestureDetector(
@@ -649,92 +664,136 @@ class _MiniEpgCardState extends State<_MiniEpgCard> {
                     ),
                   ),
                   Expanded(
-                    child: Stack(
-                      children: [
-                        if (widget.progressFraction != null)
-                          Positioned.fill(
-                            child: LayoutBuilder(
-                              builder: (context, constraints) {
-                                final h = constraints.maxHeight;
-                                final p = widget.progressFraction!
-                                    .clamp(0.0, 1.0)
-                                    .toDouble();
-                                final elapsedH = h * p;
-                                return Stack(
+                    child: ClipRect(
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 240),
+                        switchInCurve: Curves.easeOutCubic,
+                        switchOutCurve: Curves.easeInCubic,
+                        layoutBuilder: (currentChild, previousChildren) {
+                          return Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              ...previousChildren,
+                              ?currentChild,
+                            ],
+                          );
+                        },
+                        transitionBuilder: (child, animation) {
+                          final incoming = child.key == bodyKey;
+                          final slideUp = _slideUp;
+                          final beginOffset = incoming
+                              ? (slideUp
+                                    ? const Offset(0, 1)
+                                    : const Offset(0, -1))
+                              : (slideUp
+                                    ? const Offset(0, -1)
+                                    : const Offset(0, 1));
+                          return FadeTransition(
+                            opacity: animation,
+                            child: SlideTransition(
+                              position: Tween<Offset>(
+                                begin: beginOffset,
+                                end: Offset.zero,
+                              ).animate(animation),
+                              child: child,
+                            ),
+                          );
+                        },
+                        child: Container(
+                          key: bodyKey,
+                          child: Stack(
+                            children: [
+                              if (widget.progressFraction != null)
+                                Positioned.fill(
+                                  child: LayoutBuilder(
+                                    builder: (context, constraints) {
+                                      final h = constraints.maxHeight;
+                                      final p = widget.progressFraction!
+                                          .clamp(0.0, 1.0)
+                                          .toDouble();
+                                      final elapsedH = h * p;
+                                      return Stack(
+                                        children: [
+                                          Positioned(
+                                            top: 0,
+                                            left: 0,
+                                            right: 0,
+                                            height: elapsedH,
+                                            child: ColoredBox(color: elapsedColor),
+                                          ),
+                                          Positioned(
+                                            top: elapsedH,
+                                            left: 0,
+                                            right: 0,
+                                            bottom: 0,
+                                            child: ColoredBox(
+                                              color: remainingColor,
+                                            ),
+                                          ),
+                                          if (p > 0.01 && p < 0.99)
+                                            Positioned(
+                                              top: elapsedH,
+                                              left: 0,
+                                              right: 0,
+                                              height: 1,
+                                              child: ColoredBox(
+                                                color: dividerColor,
+                                              ),
+                                            ),
+                                        ],
+                                      );
+                                    },
+                                  ),
+                                )
+                              else
+                                Positioned.fill(
+                                  child: ColoredBox(color: uniformBgColor),
+                                ),
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(6, 5, 6, 5),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    Positioned(
-                                      top: 0,
-                                      left: 0,
-                                      right: 0,
-                                      height: elapsedH,
-                                      child: ColoredBox(color: elapsedColor),
+                                    Expanded(
+                                      child: BroadcastTitleLine(
+                                        rawTitle: widget.programTitle,
+                                        maxLines: 3,
+                                        darkSurface: true,
+                                        style: TextStyle(
+                                          color:
+                                              widget.isNextSlot &&
+                                                  widget.timeRange == null
+                                              ? Colors.white60
+                                              : Colors.white,
+                                          fontSize: widget.compact ? 11 : 11.5,
+                                          fontWeight: isFocused
+                                              ? FontWeight.w700
+                                              : FontWeight.w500,
+                                          height: 1.25,
+                                        ),
+                                      ),
                                     ),
-                                    Positioned(
-                                      top: elapsedH,
-                                      left: 0,
-                                      right: 0,
-                                      bottom: 0,
-                                      child: ColoredBox(color: remainingColor),
-                                    ),
-                                    if (p > 0.01 && p < 0.99)
-                                      Positioned(
-                                        top: elapsedH,
-                                        left: 0,
-                                        right: 0,
-                                        height: 1,
-                                        child: ColoredBox(color: dividerColor),
+                                    if (widget.timeRange != null &&
+                                        widget.timeRange!.isNotEmpty)
+                                      Text(
+                                        widget.timeRange!,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Colors.white70,
+                                          fontSize: 10,
+                                          fontFeatures: [
+                                            FontFeature.tabularFigures(),
+                                          ],
+                                        ),
                                       ),
                                   ],
-                                );
-                              },
-                            ),
-                          )
-                        else
-                          Positioned.fill(
-                            child: ColoredBox(color: uniformBgColor),
-                          ),
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(6, 5, 6, 5),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Expanded(
-                                child: BroadcastTitleLine(
-                                  rawTitle: widget.programTitle,
-                                  maxLines: 3,
-                                  darkSurface: true,
-                                  style: TextStyle(
-                                    color:
-                                        widget.isNextSlot &&
-                                            widget.timeRange == null
-                                        ? Colors.white60
-                                        : Colors.white,
-                                    fontSize: widget.compact ? 11 : 11.5,
-                                    fontWeight: isFocused
-                                        ? FontWeight.w700
-                                        : FontWeight.w500,
-                                    height: 1.25,
-                                  ),
                                 ),
                               ),
-                              if (widget.timeRange != null &&
-                                  widget.timeRange!.isNotEmpty)
-                                Text(
-                                  widget.timeRange!,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    color: Colors.white70,
-                                    fontSize: 10,
-                                    fontFeatures: [
-                                      FontFeature.tabularFigures(),
-                                    ],
-                                  ),
-                                ),
                             ],
                           ),
                         ),
-                      ],
+                      ),
                     ),
                   ),
                 ],

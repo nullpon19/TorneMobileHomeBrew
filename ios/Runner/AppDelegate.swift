@@ -4,6 +4,7 @@ import CoreMedia
 import CoreVideo
 import Darwin
 import Flutter
+import MediaPlayer
 import UIKit
 
 @main
@@ -406,10 +407,21 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
   private var pipPossibleTimer: Timer?
   private var pendingStartResult: FlutterResult?
   private var activeSessionToken: Int = 0
+  private var activeMpvHandle: OpaquePointer?
   private var isPlayingState: Bool = true
   private var isLiveState: Bool = false
   private var restoringUI: Bool = false
   private var lastStartFailedBecauseContextBusy: Bool = false
+  private var remoteCommandsRegistered: Bool = false
+  private var playCommandTarget: Any?
+  private var pauseCommandTarget: Any?
+  private var togglePlayPauseCommandTarget: Any?
+  private var skipBackwardCommandTarget: Any?
+  private var skipForwardCommandTarget: Any?
+  private var nowPlayingTitle: String = ""
+  private var nowPlayingSubtitle: String = ""
+  private var nowPlayingDuration: Double?
+  private var nowPlayingElapsed: Double?
 
   func register(messenger: FlutterBinaryMessenger) {
     let channel = FlutterMethodChannel(
@@ -452,6 +464,31 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
       }
       DispatchQueue.main.async { [weak self] in
         self?.pipController?.invalidatePlaybackState()
+        self?.refreshNowPlayingRateOnMain()
+      }
+      result(true)
+    case "updateNowPlaying":
+      let args = call.arguments as? [String: Any] ?? [:]
+      let title = (args["title"] as? String) ?? ""
+      let subtitle = (args["subtitle"] as? String) ?? ""
+      let playing = (args["isPlaying"] as? Bool) ?? true
+      let live = (args["isLive"] as? Bool) ?? false
+      let durationSec = (args["durationSeconds"] as? NSNumber)?.doubleValue
+      let elapsedSec = (args["elapsedSeconds"] as? NSNumber)?.doubleValue
+      DispatchQueue.main.async { [weak self] in
+        self?.updateNowPlayingOnMain(
+          title: title,
+          subtitle: subtitle,
+          isPlaying: playing,
+          isLive: live,
+          durationSeconds: durationSec,
+          elapsedSeconds: elapsedSec
+        )
+      }
+      result(true)
+    case "clearNowPlaying":
+      DispatchQueue.main.async { [weak self] in
+        self?.clearNowPlayingOnMain()
       }
       result(true)
     case "enterPip":
@@ -618,15 +655,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     lastStartFailedBecauseContextBusy = false
     pendingStartResult = result
 
-    do {
-      let session = AVAudioSession.sharedInstance()
-      try session.setCategory(.playback, mode: .moviePlayback)
-      try session.setActive(true)
-    } catch {
-      pendingStartResult = nil
-      result(false)
-      return
-    }
+    ensurePlaybackAudioSession()
 
     let (w, h) = computeRenderDimensions(aspectW: aspectWidth, aspectH: aspectHeight)
     guard let pool = createPixelBufferPool(width: w, height: h) else {
@@ -662,6 +691,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     renderWidth = w
     renderHeight = h
     pixelBufferPool = pool
+    activeMpvHandle = handlePtr
     hostView = videoView
     displayLayer = videoView.sampleBufferDisplayLayer
     pipController = controller
@@ -982,6 +1012,8 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     needsAnotherRender = false
     let ctx = renderContext
     renderContext = nil
+    let mpvH = activeMpvHandle
+    activeMpvHandle = nil
     pixelBufferPool = nil
     let view = hostView
     hostView = nil
@@ -997,6 +1029,11 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
       renderQueue.sync {
         // Drain any in-flight render call before freeing render context.
       }
+      if let mpvH = mpvH {
+        // Flush video pipeline while keeping audio running so the returning
+        // TextureHW render context cleanly receives fresh frames after create.
+        setMpvStringProperty(mpvH, name: "vid", value: "no")
+      }
       mpvFreeFn?(ctx)
     }
 
@@ -1006,6 +1043,176 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     if emitStoppedEvent {
       eventSink?(false)
     }
+  }
+
+  private func ensurePlaybackAudioSession() {
+    do {
+      let session = AVAudioSession.sharedInstance()
+      try session.setCategory(.playback, mode: .moviePlayback)
+      try session.setActive(true)
+    } catch {
+      NSLog("IosPipHub audio session setup failed: \(error)")
+    }
+  }
+
+  private func registerRemoteCommandsIfNeeded() {
+    if remoteCommandsRegistered { return }
+    remoteCommandsRegistered = true
+    UIApplication.shared.beginReceivingRemoteControlEvents()
+    let center = MPRemoteCommandCenter.shared()
+
+    center.playCommand.isEnabled = true
+    playCommandTarget = center.playCommand.addTarget { [weak self] _ in
+      guard let self = self else { return .commandFailed }
+      self.isPlayingState = true
+      self.methodChannel?.invokeMethod("onPipSetPlaying", arguments: ["playing": true])
+      self.pipController?.invalidatePlaybackState()
+      self.refreshNowPlayingRateOnMain()
+      return .success
+    }
+
+    center.pauseCommand.isEnabled = true
+    pauseCommandTarget = center.pauseCommand.addTarget { [weak self] _ in
+      guard let self = self else { return .commandFailed }
+      self.isPlayingState = false
+      self.methodChannel?.invokeMethod("onPipSetPlaying", arguments: ["playing": false])
+      self.pipController?.invalidatePlaybackState()
+      self.refreshNowPlayingRateOnMain()
+      return .success
+    }
+
+    center.togglePlayPauseCommand.isEnabled = true
+    togglePlayPauseCommandTarget = center.togglePlayPauseCommand.addTarget { [weak self] _ in
+      guard let self = self else { return .commandFailed }
+      let nextPlaying = !self.isPlayingState
+      self.isPlayingState = nextPlaying
+      self.methodChannel?.invokeMethod("onPipSetPlaying", arguments: ["playing": nextPlaying])
+      self.pipController?.invalidatePlaybackState()
+      self.refreshNowPlayingRateOnMain()
+      return .success
+    }
+
+    center.skipBackwardCommand.preferredIntervals = [10]
+    center.skipBackwardCommand.isEnabled = !isLiveState
+    skipBackwardCommandTarget = center.skipBackwardCommand.addTarget { [weak self] event in
+      guard let self = self, !self.isLiveState else { return .commandFailed }
+      let delta = Int(((event as? MPSkipIntervalCommandEvent)?.interval ?? 10.0).rounded())
+      self.methodChannel?.invokeMethod(
+        "onPipSkipByInterval",
+        arguments: ["deltaSeconds": -max(1, delta)]
+      )
+      return .success
+    }
+
+    center.skipForwardCommand.preferredIntervals = [30]
+    center.skipForwardCommand.isEnabled = !isLiveState
+    skipForwardCommandTarget = center.skipForwardCommand.addTarget { [weak self] event in
+      guard let self = self, !self.isLiveState else { return .commandFailed }
+      let delta = Int(((event as? MPSkipIntervalCommandEvent)?.interval ?? 30.0).rounded())
+      self.methodChannel?.invokeMethod(
+        "onPipSkipByInterval",
+        arguments: ["deltaSeconds": max(1, delta)]
+      )
+      return .success
+    }
+  }
+
+  private func unregisterRemoteCommands() {
+    if !remoteCommandsRegistered { return }
+    remoteCommandsRegistered = false
+    let center = MPRemoteCommandCenter.shared()
+    if let t = playCommandTarget {
+      center.playCommand.removeTarget(t)
+      playCommandTarget = nil
+    }
+    if let t = pauseCommandTarget {
+      center.pauseCommand.removeTarget(t)
+      pauseCommandTarget = nil
+    }
+    if let t = togglePlayPauseCommandTarget {
+      center.togglePlayPauseCommand.removeTarget(t)
+      togglePlayPauseCommandTarget = nil
+    }
+    if let t = skipBackwardCommandTarget {
+      center.skipBackwardCommand.removeTarget(t)
+      skipBackwardCommandTarget = nil
+    }
+    if let t = skipForwardCommandTarget {
+      center.skipForwardCommand.removeTarget(t)
+      skipForwardCommandTarget = nil
+    }
+    center.playCommand.isEnabled = false
+    center.pauseCommand.isEnabled = false
+    center.togglePlayPauseCommand.isEnabled = false
+    center.skipBackwardCommand.isEnabled = false
+    center.skipForwardCommand.isEnabled = false
+    UIApplication.shared.endReceivingRemoteControlEvents()
+  }
+
+  private func applyNowPlayingDictionaryOnMain() {
+    let resolvedTitle = nowPlayingTitle.isEmpty ? "torne mobile HB" : nowPlayingTitle
+    var info: [String: Any] = [
+      MPMediaItemPropertyTitle: resolvedTitle,
+      MPNowPlayingInfoPropertyIsLiveStream: isLiveState,
+      MPNowPlayingInfoPropertyPlaybackRate: isPlayingState ? 1.0 : 0.0,
+    ]
+    if !nowPlayingSubtitle.isEmpty {
+      info[MPMediaItemPropertyArtist] = nowPlayingSubtitle
+    }
+    if !isLiveState, let dur = nowPlayingDuration, dur.isFinite, dur > 0 {
+      info[MPMediaItemPropertyPlaybackDuration] = dur
+      let elapsed = max(0.0, min(dur, nowPlayingElapsed ?? 0.0))
+      info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
+    }
+    let center = MPNowPlayingInfoCenter.default()
+    center.nowPlayingInfo = info
+    if #available(iOS 13.0, *) {
+      center.playbackState = isPlayingState ? .playing : .paused
+    }
+  }
+
+  private func refreshNowPlayingRateOnMain() {
+    guard remoteCommandsRegistered else { return }
+    let commandCenter = MPRemoteCommandCenter.shared()
+    commandCenter.skipBackwardCommand.isEnabled = !isLiveState
+    commandCenter.skipForwardCommand.isEnabled = !isLiveState
+    applyNowPlayingDictionaryOnMain()
+  }
+
+  private func updateNowPlayingOnMain(
+    title: String,
+    subtitle: String,
+    isPlaying: Bool,
+    isLive: Bool,
+    durationSeconds: Double?,
+    elapsedSeconds: Double?
+  ) {
+    ensurePlaybackAudioSession()
+    nowPlayingTitle = title
+    nowPlayingSubtitle = subtitle
+    isPlayingState = isPlaying
+    isLiveState = isLive
+    nowPlayingDuration = durationSeconds
+    nowPlayingElapsed = elapsedSeconds
+    registerRemoteCommandsIfNeeded()
+    let commandCenter = MPRemoteCommandCenter.shared()
+    commandCenter.skipBackwardCommand.isEnabled = !isLive
+    commandCenter.skipForwardCommand.isEnabled = !isLive
+    applyNowPlayingDictionaryOnMain()
+    pipController?.invalidatePlaybackState()
+  }
+
+  private func clearNowPlayingOnMain() {
+    nowPlayingTitle = ""
+    nowPlayingSubtitle = ""
+    nowPlayingDuration = nil
+    nowPlayingElapsed = nil
+    let infoCenter = MPNowPlayingInfoCenter.default()
+    infoCenter.nowPlayingInfo = nil
+    if #available(iOS 13.0, *) {
+      infoCenter.playbackState = .stopped
+    }
+    unregisterRemoteCommands()
   }
 
   // MARK: - AVPictureInPictureControllerDelegate

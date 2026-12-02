@@ -205,12 +205,14 @@ final channelsProvider = FutureProvider.family<List<Channel>, RegisteredNasne>((
   final service = ref.watch(deviceServicesProvider(reg)).deviceInfo;
   final cache = ref.watch(channelCacheProvider);
   try {
-    final channels = await service.listChannels(terrestrialBroadcastingType);
+    final channels = sortChannelsByNumber(
+      await service.listChannels(terrestrialBroadcastingType),
+    );
     await cache.save(reg.host, terrestrialBroadcastingType, channels);
     return channels;
   } on NasneError {
     final cached = await cache.load(reg.host, terrestrialBroadcastingType);
-    if (cached != null) return cached;
+    if (cached != null) return sortChannelsByNumber(cached);
     rethrow;
   }
 });

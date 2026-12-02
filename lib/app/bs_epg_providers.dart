@@ -21,12 +21,14 @@ final bsChannelsProvider = FutureProvider.family<List<Channel>, RegisteredNasne>
     final service = ref.watch(deviceServicesProvider(reg)).deviceInfo;
     final cache = ref.watch(channelCacheProvider);
     try {
-      final channels = await service.listChannels(bsBroadcastingType);
+      final channels = sortChannelsByNumber(
+        await service.listChannels(bsBroadcastingType),
+      );
       await cache.save(reg.host, bsBroadcastingType, channels);
       return channels;
     } on NasneError {
       final cached = await cache.load(reg.host, bsBroadcastingType);
-      if (cached != null) return cached;
+      if (cached != null) return sortChannelsByNumber(cached);
       rethrow;
     }
   },
@@ -65,12 +67,14 @@ final csChannelsProvider = FutureProvider.family<List<Channel>, RegisteredNasne>
     final service = ref.watch(deviceServicesProvider(reg)).deviceInfo;
     final cache = ref.watch(channelCacheProvider);
     try {
-      final channels = await service.listChannels(csBroadcastingType);
+      final channels = sortChannelsByNumber(
+        await service.listChannels(csBroadcastingType),
+      );
       await cache.save(reg.host, csBroadcastingType, channels);
       return channels;
     } on NasneError {
-      return await cache.load(reg.host, csBroadcastingType) ??
-          const <Channel>[];
+      final cached = await cache.load(reg.host, csBroadcastingType);
+      return cached != null ? sortChannelsByNumber(cached) : const <Channel>[];
     }
   },
 );
