@@ -93,6 +93,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     );
     final videoHwdecMode = ref.watch(videoHwdecModeProvider);
     final startupTab = ref.watch(startupTabPreferenceProvider);
+    final autoPipOnBackground = ref.watch(autoPipOnBackgroundProvider);
+    final bgIdleReleaseMinutes = ref.watch(backgroundIdleReleaseMinutesProvider);
     final dlnaServers = ref.watch(dlnaServersProvider);
     return Scaffold(
       appBar: AppBar(title: const Text('設定')),
@@ -598,6 +600,37 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             value: ref.watch(autoPlayNextEpisodeProvider),
             onChanged: (value) =>
                 ref.read(autoPlayNextEpisodeProvider.notifier).set(value),
+          ),
+          SwitchListTile(
+            key: const ValueKey('settings_auto_pip_switch'),
+            title: const Text('別アプリ切替時に自動でピクチャ イン ピクチャ'),
+            subtitle: const Text(
+              '視聴中にホーム画面や別アプリへ移動した際、自動で小窓再生（PiP）へ移行します（対応端末のみ）',
+            ),
+            value: autoPipOnBackground,
+            onChanged: (value) =>
+                ref.read(autoPipOnBackgroundProvider.notifier).set(value),
+          ),
+          ListTile(
+            key: const ValueKey('settings_bg_idle_release_tile'),
+            title: const Text('バックグラウンド一時停止の自動解放'),
+            subtitle: Text(
+              '設定: ${formatBackgroundIdleReleaseLabel(bgIdleReleaseMinutes)}'
+              '（PiP 以外のバックグラウンド一時停止が続いた際、nasne のチューナー接続を自動解放します）',
+            ),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  formatBackgroundIdleReleaseLabel(bgIdleReleaseMinutes),
+                  style: Theme.of(context).textTheme.labelLarge,
+                ),
+                const SizedBox(width: 4),
+                const Icon(Icons.chevron_right),
+              ],
+            ),
+            onTap: () =>
+                _pickBackgroundIdleReleaseMinutes(bgIdleReleaseMinutes),
           ),
           const Divider(),
           _sectionTitle(context, '録画再生 (DTCP-IP)'),
@@ -1212,6 +1245,36 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     );
     if (chosen != null && mounted) {
       await ref.read(startupTabPreferenceProvider.notifier).set(chosen);
+    }
+  }
+
+  Future<void> _pickBackgroundIdleReleaseMinutes(int current) async {
+    final chosen = await showDialog<int>(
+      context: context,
+      builder: (dialogContext) => SimpleDialog(
+        title: const Text('バックグラウンド一時停止の自動解放'),
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+            child: Text(
+              'PiP を使わず別アプリへ切り替えて一時停止したまま放置したとき、自動で nasne の接続を解放するまでの時間を選びます。',
+              style: Theme.of(dialogContext).textTheme.bodySmall,
+            ),
+          ),
+          for (final minutes in backgroundIdleReleaseMinuteChoices)
+            _BufferOptionTile(
+              label: formatBackgroundIdleReleaseLabel(minutes),
+              isRecommended: minutes == 3,
+              badge: minutes == 3 ? '標準' : null,
+              selected: minutes == current,
+              autofocus: minutes == current,
+              onTap: () => Navigator.of(dialogContext).pop(minutes),
+            ),
+        ],
+      ),
+    );
+    if (chosen != null && mounted) {
+      await ref.read(backgroundIdleReleaseMinutesProvider.notifier).set(chosen);
     }
   }
 

@@ -1089,6 +1089,84 @@ final autoPlayNextEpisodeProvider =
       AutoPlayNextEpisodeNotifier.new,
     );
 
+/// Persisted toggle for automatically entering PiP when switching away from
+/// the app during playback (defaults ON on supported platforms such as iOS/Android).
+class AutoPipOnBackgroundNotifier extends Notifier<bool> {
+  static const _key = 'auto_pip_on_background';
+  bool _dirty = false;
+
+  @override
+  bool build() {
+    _dirty = false;
+    final store = ref.watch(keyValueStoreProvider);
+    Future.microtask(() async {
+      final raw = await store.read(_key);
+      if (!ref.mounted || _dirty || raw == null) return;
+      final restored = raw == 'true';
+      if (restored != state) {
+        state = restored;
+      }
+    });
+    return true;
+  }
+
+  Future<void> set(bool enabled) async {
+    _dirty = true;
+    state = enabled;
+    await ref.read(keyValueStoreProvider).write(_key, '$enabled');
+  }
+}
+
+final autoPipOnBackgroundProvider =
+    NotifierProvider<AutoPipOnBackgroundNotifier, bool>(
+      AutoPipOnBackgroundNotifier.new,
+    );
+
+/// Available auto-release delays (minutes) for non-PiP background pause (`0` = off).
+const List<int> backgroundIdleReleaseMinuteChoices = [1, 3, 5, 10, 0];
+
+/// Formats a background idle auto-release setting in Japanese.
+String formatBackgroundIdleReleaseLabel(int minutes) =>
+    minutes <= 0 ? '自動解放なし' : '$minutes分で解放';
+
+/// Persisted auto-release timeout (in minutes, `0` = disabled, default `3`)
+/// for releasing nasne connections left paused in the background outside PiP.
+class BackgroundIdleReleaseMinutesNotifier extends Notifier<int> {
+  static const _key = 'background_idle_release_minutes';
+  bool _dirty = false;
+
+  @override
+  int build() {
+    _dirty = false;
+    final store = ref.watch(keyValueStoreProvider);
+    Future.microtask(() async {
+      final raw = await store.read(_key);
+      if (!ref.mounted || _dirty || raw == null) return;
+      final parsed = int.tryParse(raw);
+      if (parsed != null &&
+          backgroundIdleReleaseMinuteChoices.contains(parsed) &&
+          parsed != state) {
+        state = parsed;
+      }
+    });
+    return 3;
+  }
+
+  Future<void> set(int minutes) async {
+    final normalized = backgroundIdleReleaseMinuteChoices.contains(minutes)
+        ? minutes
+        : 3;
+    _dirty = true;
+    state = normalized;
+    await ref.read(keyValueStoreProvider).write(_key, '$normalized');
+  }
+}
+
+final backgroundIdleReleaseMinutesProvider =
+    NotifierProvider<BackgroundIdleReleaseMinutesNotifier, int>(
+      BackgroundIdleReleaseMinutesNotifier.new,
+    );
+
 /// Platform-inferred default UI control mode, overridden in `main.dart` from the
 /// live platform & Android TV flag (defaults to `tv` in unit/widget tests so
 /// existing Fire TV test suites keep running without modification).

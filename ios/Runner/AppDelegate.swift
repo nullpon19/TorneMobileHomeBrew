@@ -6,6 +6,7 @@ import Darwin
 import Flutter
 import MediaPlayer
 import UIKit
+import UserNotifications
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
@@ -47,6 +48,12 @@ import UIKit
       forPlugin: "IosPipChannels")
     {
       IosPipHub.shared.register(messenger: pipRegistrar.messenger())
+    }
+    // Native local notifications & background grace task bridge.
+    if let bgNotifyRegistrar = engineBridge.pluginRegistry.registrar(
+      forPlugin: "LocalNotificationChannels")
+    {
+      LocalNotificationHub.shared.register(messenger: bgNotifyRegistrar.messenger())
     }
   }
 }
@@ -422,6 +429,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
   private var nowPlayingSubtitle: String = ""
   private var nowPlayingDuration: Double?
   private var nowPlayingElapsed: Double?
+  private var pipStartBgTaskId: UIBackgroundTaskIdentifier = .invalid
 
   func register(messenger: FlutterBinaryMessenger) {
     let channel = FlutterMethodChannel(
@@ -647,6 +655,8 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     // Tear down any previous session before starting a fresh one.
     cleanupPipResources(emitStoppedEvent: false)
 
+    beginPipStartBackgroundTask()
+
     activeSessionToken += 1
     let token = activeSessionToken
     isPlayingState = isPlaying
@@ -809,7 +819,25 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     }
   }
 
+  private func beginPipStartBackgroundTask() {
+    endPipStartBackgroundTask()
+    pipStartBgTaskId = UIApplication.shared.beginBackgroundTask(withName: "IosPipStart") { [weak self] in
+      DispatchQueue.main.async {
+        self?.endPipStartBackgroundTask()
+      }
+    }
+  }
+
+  private func endPipStartBackgroundTask() {
+    if pipStartBgTaskId != .invalid {
+      let id = pipStartBgTaskId
+      pipStartBgTaskId = .invalid
+      UIApplication.shared.endBackgroundTask(id)
+    }
+  }
+
   private func finishPendingStart(success: Bool) {
+    endPipStartBackgroundTask()
     guard let pending = pendingStartResult else { return }
     pendingStartResult = nil
     pending(success)
@@ -1293,6 +1321,190 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     if seconds != 0 {
       methodChannel?.invokeMethod(
         "onPipSkipByInterval", arguments: ["deltaSeconds": seconds])
+    }
+    completionHandler()
+  }
+}
+
+final class LocalNotificationHub: NSObject, UNUserNotificationCenterDelegate {
+  static let shared = LocalNotificationHub()
+
+  private static let categoryId = "TMHB_BG_SESSION"
+  private static let stopActionId = "STOP_SESSION"
+  private static let activeNotificationId = "tmhb_bg_session"
+  private static let releasedNotificationId = "tmhb_bg_released"
+
+  private var methodChannel: FlutterMethodChannel?
+  private var graceTaskId: UIBackgroundTaskIdentifier = .invalid
+  private var categoryRegistered = false
+
+  func register(messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(
+      name: "com.markun.tmhb/local_notifications",
+      binaryMessenger: messenger
+    )
+    methodChannel = channel
+    UNUserNotificationCenter.current().delegate = self
+    registerCategoryIfNeeded()
+    channel.setMethodCallHandler { [weak self] call, result in
+      self?.handleMethodCall(call, result: result)
+    }
+  }
+
+  private func registerCategoryIfNeeded() {
+    if categoryRegistered { return }
+    categoryRegistered = true
+    let stopAction = UNNotificationAction(
+      identifier: LocalNotificationHub.stopActionId,
+      title: "視聴を終了（nasne 解放）",
+      options: [.destructive]
+    )
+    let category = UNNotificationCategory(
+      identifier: LocalNotificationHub.categoryId,
+      actions: [stopAction],
+      intentIdentifiers: [],
+      options: []
+    )
+    UNUserNotificationCenter.current().setNotificationCategories([category])
+  }
+
+  private func handleMethodCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "requestPermission":
+      registerCategoryIfNeeded()
+      UNUserNotificationCenter.current().requestAuthorization(
+        options: [.alert, .sound]
+      ) { granted, _ in
+        DispatchQueue.main.async {
+          result(granted)
+        }
+      }
+    case "showBackgroundSessionNotification":
+      let args = call.arguments as? [String: Any] ?? [:]
+      let title = (args["title"] as? String) ?? "torne mobile HB"
+      let body = (args["body"] as? String) ?? "バックグラウンドで一時停止中です"
+      let releaseMinutes = (args["releaseMinutes"] as? NSNumber)?.intValue ?? 0
+      let releasedTitle = (args["releasedTitle"] as? String) ?? "nasne の接続を解放しました"
+      let releasedBody = (args["releasedBody"] as? String) ??
+        "バックグラウンド一時停止が続いたため視聴を終了しました"
+      scheduleBackgroundNotifications(
+        title: title,
+        body: body,
+        releaseMinutes: releaseMinutes,
+        releasedTitle: releasedTitle,
+        releasedBody: releasedBody
+      )
+      result(nil)
+    case "cancelBackgroundSessionNotifications":
+      cancelAllSessionNotifications()
+      result(nil)
+    case "beginBackgroundGraceTask":
+      beginGraceTask()
+      result(nil)
+    case "endBackgroundGraceTask":
+      endGraceTask()
+      result(nil)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func scheduleBackgroundNotifications(
+    title: String,
+    body: String,
+    releaseMinutes: Int,
+    releasedTitle: String,
+    releasedBody: String
+  ) {
+    let center = UNUserNotificationCenter.current()
+    center.removePendingNotificationRequests(withIdentifiers: [
+      LocalNotificationHub.activeNotificationId,
+      LocalNotificationHub.releasedNotificationId,
+    ])
+    center.removeDeliveredNotifications(withIdentifiers: [
+      LocalNotificationHub.activeNotificationId,
+      LocalNotificationHub.releasedNotificationId,
+    ])
+
+    let activeContent = UNMutableNotificationContent()
+    activeContent.title = title
+    activeContent.body = body
+    activeContent.categoryIdentifier = LocalNotificationHub.categoryId
+    let activeTrigger = UNTimeIntervalNotificationTrigger(timeInterval: 0.5, repeats: false)
+    let activeReq = UNNotificationRequest(
+      identifier: LocalNotificationHub.activeNotificationId,
+      content: activeContent,
+      trigger: activeTrigger
+    )
+    center.add(activeReq)
+
+    if releaseMinutes > 0 {
+      let releasedContent = UNMutableNotificationContent()
+      releasedContent.title = releasedTitle
+      releasedContent.body = releasedBody
+      let releasedTrigger = UNTimeIntervalNotificationTrigger(
+        timeInterval: TimeInterval(releaseMinutes * 60),
+        repeats: false
+      )
+      let releasedReq = UNNotificationRequest(
+        identifier: LocalNotificationHub.releasedNotificationId,
+        content: releasedContent,
+        trigger: releasedTrigger
+      )
+      center.add(releasedReq)
+    }
+  }
+
+  private func cancelAllSessionNotifications() {
+    let ids = [
+      LocalNotificationHub.activeNotificationId,
+      LocalNotificationHub.releasedNotificationId,
+    ]
+    let center = UNUserNotificationCenter.current()
+    center.removePendingNotificationRequests(withIdentifiers: ids)
+    center.removeDeliveredNotifications(withIdentifiers: ids)
+  }
+
+  private func beginGraceTask() {
+    endGraceTask()
+    graceTaskId = UIApplication.shared.beginBackgroundTask(withName: "TmhbBgIdleGrace") { [weak self] in
+      DispatchQueue.main.async {
+        self?.endGraceTask()
+      }
+    }
+  }
+
+  private func endGraceTask() {
+    if graceTaskId != .invalid {
+      let id = graceTaskId
+      graceTaskId = .invalid
+      UIApplication.shared.endBackgroundTask(id)
+    }
+  }
+
+  func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    willPresent notification: UNNotification,
+    withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+  ) {
+    if #available(iOS 14.0, *) {
+      completionHandler([.banner, .list])
+    } else {
+      completionHandler([.alert])
+    }
+  }
+
+  func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    didReceive response: UNNotificationResponse,
+    withCompletionHandler completionHandler: @escaping () -> Void
+  ) {
+    if response.actionIdentifier == LocalNotificationHub.stopActionId {
+      DispatchQueue.main.async { [weak self] in
+        self?.methodChannel?.invokeMethod("onBackgroundStopRequested", arguments: nil)
+        completionHandler()
+      }
+      return
     }
     completionHandler()
   }

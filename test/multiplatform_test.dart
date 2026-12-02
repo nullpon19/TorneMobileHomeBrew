@@ -1305,7 +1305,7 @@ void main() {
           contains('iosPipActive:\n                    Platform.isIOS'),
         );
         final reattachStart = src.indexOf('Future<void> _reattachIosVideoOutput()');
-        final toggleStart = src.indexOf('Future<void> _togglePip()');
+        final toggleStart = src.indexOf('Future<void> _togglePip(');
         expect(reattachStart, greaterThan(0));
         expect(toggleStart, greaterThan(reattachStart));
         final reattachSrc = src.substring(reattachStart, toggleStart);
@@ -1331,7 +1331,7 @@ void main() {
         expect(swift, contains('name: "vid", value: "auto"'));
 
         final playerSrc = File('lib/ui/player_screen.dart').readAsStringSync();
-        final pipStart = playerSrc.indexOf('Future<void> _togglePip()');
+        final pipStart = playerSrc.indexOf('Future<void> _togglePip(');
         final pipSrc = playerSrc.substring(pipStart, pipStart + 2600);
         final disposeIdx = pipSrc.indexOf("'VideoOutputManager.Dispose'");
         expect(disposeIdx, greaterThan(0));
@@ -2386,6 +2386,301 @@ void main() {
             "if: (github.event_name != 'workflow_dispatch' || inputs.targets != 'windows_only') && !contains(github.event.head_commit.message, '[windows-only]')",
           ),
         );
+      },
+    );
+
+    testWidgets(
+      'LiveMiniEpgStrip dynamically switches header band badge when scrolling to BS/CS and keeps strip open on next tap',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 320);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        const reg = RegisteredNasne(
+          host: '192.0.2.1',
+          udn: 'uuid:test',
+          friendlyName: 'nasne',
+          macAddr: '00:11:22:33:44:55',
+        );
+        final entries = <LiveChannelSwitchEntry>[
+          for (var i = 0; i < 2; i++)
+            LiveChannelSwitchEntry(
+              channel: LiveChannel(
+                id: 'ter_$i',
+                bandId: '0/video/LiveTuner/DTTB',
+                networkId: 1,
+                transportStreamId: i + 1,
+                serviceId: 101 + i,
+                channelName: '地デジ$i',
+                programTitle: '地デジ番組$i',
+              ),
+              primaryReg: reg,
+            ),
+          for (var i = 0; i < 4; i++)
+            LiveChannelSwitchEntry(
+              channel: LiveChannel(
+                id: 'bs_$i',
+                bandId: '0/video/LiveTuner/BS',
+                networkId: 4,
+                transportStreamId: i + 1,
+                serviceId: 201 + i,
+                channelName: 'BS局$i',
+                programTitle: 'BS番組$i',
+              ),
+              primaryReg: reg,
+            ),
+          LiveChannelSwitchEntry(
+            channel: LiveChannel(
+              id: 'cs_0',
+              bandId: '0/video/LiveTuner/CS',
+              networkId: 6,
+              transportStreamId: 1,
+              serviceId: 301,
+              channelName: 'CS局0',
+              programTitle: 'CS番組0',
+            ),
+            primaryReg: reg,
+          ),
+        ];
+
+        expect(
+          resolveVisibleMiniEpgBandLabel(
+            entries: entries,
+            focusedIndex: 0,
+            scrollOffset: 0,
+            viewportDimension: 340,
+            maxScrollExtent: 900,
+            itemExtent: 172,
+            cardWidth: 164,
+            currentLabel: '',
+          ),
+          '地デジ',
+        );
+        expect(
+          resolveVisibleMiniEpgBandLabel(
+            entries: entries,
+            focusedIndex: 0,
+            scrollOffset: 360,
+            viewportDimension: 340,
+            maxScrollExtent: 900,
+            itemExtent: 172,
+            cardWidth: 164,
+            currentLabel: '地デジ',
+          ),
+          'BS',
+        );
+        expect(
+          resolveVisibleMiniEpgBandLabel(
+            entries: entries,
+            focusedIndex: 0,
+            scrollOffset: 900,
+            viewportDimension: 340,
+            maxScrollExtent: 900,
+            itemExtent: 172,
+            cardWidth: 164,
+            currentLabel: 'BS',
+          ),
+          'CS',
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Align(
+                alignment: Alignment.bottomCenter,
+                child: LiveMiniEpgStrip(
+                  snapshot: LiveMiniEpgSnapshot(entries: entries),
+                  currentServiceKey: liveServiceKey(entries.first.channel),
+                  focusedIndex: 0,
+                  slot: LiveMiniEpgSlot.now,
+                  now: DateTime.utc(2026, 12, 2, 13, 0),
+                  isTvMode: false,
+                  onSelectSlot: (_) {},
+                  onFocusIndexChanged: (_) {},
+                  onSelectChannel: (_) {},
+                  onClose: () {},
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          tester
+              .widget<Text>(find.byKey(const ValueKey('live_mini_epg_band_badge')))
+              .data,
+          '地デジ',
+        );
+
+        final scrollable = find.descendant(
+          of: find.byKey(const ValueKey('live_mini_epg_strip')),
+          matching: find.byType(Scrollable),
+        );
+        await tester.drag(scrollable, const Offset(-450, 0));
+        await tester.pumpAndSettle();
+
+        expect(
+          tester
+              .widget<Text>(find.byKey(const ValueKey('live_mini_epg_band_badge')))
+              .data,
+          'BS',
+        );
+
+        final playerSrc = File('lib/ui/player_screen.dart').readAsStringSync();
+        final nextFnStart = playerSrc.indexOf('void _selectMiniEpgNextProgram(');
+        final nextFnSnippet = playerSrc.substring(nextFnStart, nextFnStart + 320);
+        expect(nextFnSnippet, isNot(contains('_closeMiniEpg(')));
+      },
+    );
+
+    testWidgets(
+      'Paused center indicator, auto-PiP & background idle auto-release policies, settings UI, and iOS close release wiring',
+      (tester) async {
+        expect(
+          shouldShowPausedCenterIndicator(
+            initialPlaybackStarted: true,
+            playingNow: false,
+            userPaused: true,
+            pausedByBackground: false,
+            osdOpen: false,
+            detailOpen: false,
+            interrupted: false,
+            hasError: false,
+            switchingChannel: false,
+            preBuffering: false,
+            osdBufferToppingUp: false,
+            inPipMode: false,
+            miniEpgOpen: false,
+          ),
+          isTrue,
+        );
+        expect(
+          shouldShowPausedCenterIndicator(
+            initialPlaybackStarted: true,
+            playingNow: false,
+            userPaused: false,
+            pausedByBackground: true,
+            osdOpen: false,
+            detailOpen: false,
+            interrupted: false,
+            hasError: false,
+            switchingChannel: false,
+            preBuffering: false,
+            osdBufferToppingUp: false,
+            inPipMode: false,
+            miniEpgOpen: false,
+          ),
+          isTrue,
+        );
+        expect(
+          shouldShowPausedCenterIndicator(
+            initialPlaybackStarted: true,
+            playingNow: false,
+            userPaused: true,
+            pausedByBackground: true,
+            osdOpen: true,
+            detailOpen: false,
+            interrupted: false,
+            hasError: false,
+            switchingChannel: false,
+            preBuffering: false,
+            osdBufferToppingUp: false,
+            inPipMode: false,
+            miniEpgOpen: false,
+          ),
+          isFalse,
+        );
+
+        final base = DateTime(2026, 12, 3, 1, 0, 0);
+        expect(
+          shouldAutoReleaseForBackgroundElapsed(
+            backgroundPausedAt: base,
+            now: base.add(const Duration(minutes: 2, seconds: 59)),
+            releaseMinutes: 3,
+          ),
+          isFalse,
+        );
+        expect(
+          shouldAutoReleaseForBackgroundElapsed(
+            backgroundPausedAt: base,
+            now: base.add(const Duration(minutes: 3)),
+            releaseMinutes: 3,
+          ),
+          isTrue,
+        );
+        expect(
+          shouldAutoReleaseForBackgroundElapsed(
+            backgroundPausedAt: base,
+            now: base.add(const Duration(hours: 2)),
+            releaseMinutes: 0,
+          ),
+          isFalse,
+        );
+        expect(formatBackgroundIdleReleaseLabel(3), '3分で解放');
+        expect(formatBackgroundIdleReleaseLabel(0), '自動解放なし');
+
+        var resumed = 0;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: PlayerPausedCenterIndicator(
+                onResume: () => resumed++,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.text('一時停止中'), findsOneWidget);
+        expect(find.text('タップで再開'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey('player_paused_center_indicator')),
+        );
+        expect(resumed, 1);
+
+        final store = InMemoryKeyValueStore();
+        final container = ProviderContainer(
+          overrides: [keyValueStoreProvider.overrideWithValue(store)],
+        );
+        addTearDown(container.dispose);
+        expect(container.read(autoPipOnBackgroundProvider), isTrue);
+        expect(container.read(backgroundIdleReleaseMinutesProvider), 3);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const MaterialApp(home: SettingsScreen()),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final autoPipSwitch = find.byKey(
+          const ValueKey('settings_auto_pip_switch'),
+        );
+        await tester.scrollUntilVisible(autoPipSwitch, 300);
+        await tester.tap(autoPipSwitch);
+        await tester.pumpAndSettle();
+        expect(container.read(autoPipOnBackgroundProvider), isFalse);
+
+        final releaseTile = find.byKey(
+          const ValueKey('settings_bg_idle_release_tile'),
+        );
+        await tester.scrollUntilVisible(releaseTile, 200);
+        await tester.tap(releaseTile);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('5分で解放').last);
+        await tester.pumpAndSettle();
+        expect(container.read(backgroundIdleReleaseMinutesProvider), 5);
+
+        final playerSrc = File('lib/ui/player_screen.dart').readAsStringSync();
+        expect(
+          playerSrc,
+          contains('_releaseSessionForBackgroundIdle(fromPipClose: true)'),
+        );
+        final swiftSrc = File('ios/Runner/AppDelegate.swift').readAsStringSync();
+        expect(swiftSrc, contains('class LocalNotificationHub'));
+        expect(swiftSrc, contains('TMHB_BG_SESSION'));
+        expect(swiftSrc, contains('STOP_SESSION'));
       },
     );
   });

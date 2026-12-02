@@ -47,6 +47,65 @@ String liveBandShortLabel(String? bandId) {
   };
 }
 
+/// Resolves which broadcasting band badge (`地デジ` / `BS` / `CS`) should be
+/// shown in the [LiveMiniEpgStrip] header for the currently visible viewport.
+String resolveVisibleMiniEpgBandLabel({
+  required List<LiveChannelSwitchEntry> entries,
+  required int focusedIndex,
+  required double scrollOffset,
+  required double viewportDimension,
+  required double maxScrollExtent,
+  required double itemExtent,
+  required double cardWidth,
+  String? currentLabel,
+  bool preferFocusedWhenVisible = false,
+}) {
+  if (entries.isEmpty) return '';
+  final clampedFocus = focusedIndex.clamp(0, entries.length - 1);
+  final focusedBand = liveBandShortLabel(entries[clampedFocus].channel.bandId);
+  if (viewportDimension <= 0 || itemExtent <= 0) {
+    return focusedBand;
+  }
+  int? firstVisible;
+  int? lastVisible;
+  final visibleBands = <String>[];
+  for (var i = 0; i < entries.length; i++) {
+    final start = i * itemExtent;
+    final end = start + cardWidth;
+    if (end > scrollOffset + 1.0 && start < scrollOffset + viewportDimension - 1.0) {
+      firstVisible ??= i;
+      lastVisible = i;
+      final label = liveBandShortLabel(entries[i].channel.bandId);
+      if (label.isNotEmpty && !visibleBands.contains(label)) {
+        visibleBands.add(label);
+      }
+    }
+  }
+  if (visibleBands.isEmpty) return focusedBand;
+  if (visibleBands.length == 1) return visibleBands.first;
+  if (preferFocusedWhenVisible &&
+      firstVisible != null &&
+      lastVisible != null &&
+      clampedFocus >= firstVisible &&
+      clampedFocus <= lastVisible &&
+      focusedBand.isNotEmpty) {
+    return focusedBand;
+  }
+  if (scrollOffset <= 1.0) return visibleBands.first;
+  if (maxScrollExtent > 0 && scrollOffset >= maxScrollExtent - 1.0) {
+    return visibleBands.last;
+  }
+  if (currentLabel != null &&
+      currentLabel.isNotEmpty &&
+      visibleBands.contains(currentLabel)) {
+    return currentLabel;
+  }
+  final midBand = liveBandShortLabel(
+    entries[(firstVisible! + lastVisible!) ~/ 2].channel.bandId,
+  );
+  return midBand.isNotEmpty ? midBand : visibleBands.first;
+}
+
 /// Compact horizontal Now/Next programme strip overlay inspired by torne.
 class LiveMiniEpgStrip extends StatefulWidget {
   const LiveMiniEpgStrip({
@@ -90,6 +149,7 @@ class _LiveMiniEpgStripState extends State<LiveMiniEpgStrip> {
   Duration? _lastSlotSwitchAt;
   double _verticalDragDy = 0.0;
   bool _verticalSwipeHandled = false;
+  String _visibleBandLabel = '';
 
   double get _cardWidth => widget.compact ? 148.0 : 164.0;
   double get _cardSpacing => 8.0;
@@ -180,21 +240,55 @@ class _LiveMiniEpgStripState extends State<LiveMiniEpgStrip> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _ensureFocusedVisible(jump: true));
+    _scrollController.addListener(_syncVisibleBandLabel);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _ensureFocusedVisible(jump: true);
+      _syncVisibleBandLabel(preferFocused: true);
+    });
   }
 
   @override
   void didUpdateWidget(covariant LiveMiniEpgStrip oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.focusedIndex != widget.focusedIndex) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _ensureFocusedVisible());
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _ensureFocusedVisible();
+        _syncVisibleBandLabel(preferFocused: true);
+      });
+    } else if (oldWidget.snapshot.entries.length !=
+        widget.snapshot.entries.length) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncVisibleBandLabel());
     }
   }
 
   @override
   void dispose() {
+    _scrollController.removeListener(_syncVisibleBandLabel);
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _syncVisibleBandLabel({bool preferFocused = false}) {
+    if (!mounted) return;
+    final hasClients = _scrollController.hasClients;
+    final next = resolveVisibleMiniEpgBandLabel(
+      entries: widget.snapshot.entries,
+      focusedIndex: widget.focusedIndex,
+      scrollOffset: hasClients ? _scrollController.offset : 0.0,
+      viewportDimension: hasClients
+          ? _scrollController.position.viewportDimension
+          : 0.0,
+      maxScrollExtent: hasClients
+          ? _scrollController.position.maxScrollExtent
+          : 0.0,
+      itemExtent: _itemExtent,
+      cardWidth: _cardWidth,
+      currentLabel: _visibleBandLabel,
+      preferFocusedWhenVisible: preferFocused || widget.isTvMode,
+    );
+    if (next != _visibleBandLabel) {
+      setState(() => _visibleBandLabel = next);
+    }
   }
 
   void _ensureFocusedVisible({bool jump = false}) {
@@ -229,6 +323,9 @@ class _LiveMiniEpgStripState extends State<LiveMiniEpgStrip> {
     final focusedBandLabel = focusedIdx >= 0
         ? liveBandShortLabel(entries[focusedIdx].channel.bandId)
         : '';
+    final displayBandLabel = _visibleBandLabel.isNotEmpty
+        ? _visibleBandLabel
+        : focusedBandLabel;
     return MouseRegion(
       opaque: true,
       child: Listener(
@@ -281,7 +378,7 @@ class _LiveMiniEpgStripState extends State<LiveMiniEpgStrip> {
                     fontWeight: FontWeight.w700,
                   ),
                 ),
-                if (focusedBandLabel.isNotEmpty) ...[
+                if (displayBandLabel.isNotEmpty) ...[
                   const SizedBox(width: 6),
                   Container(
                     padding: const EdgeInsets.symmetric(
@@ -293,7 +390,8 @@ class _LiveMiniEpgStripState extends State<LiveMiniEpgStrip> {
                       borderRadius: BorderRadius.circular(4),
                     ),
                     child: Text(
-                      focusedBandLabel,
+                      displayBandLabel,
+                      key: const ValueKey('live_mini_epg_band_badge'),
                       style: const TextStyle(
                         color: Colors.white70,
                         fontSize: 10.5,
@@ -388,11 +486,16 @@ class _LiveMiniEpgStripState extends State<LiveMiniEpgStrip> {
                           PointerDeviceKind.unknown,
                         },
                       ),
-                      child: ListView.builder(
-                        controller: _scrollController,
-                        scrollDirection: Axis.horizontal,
-                        itemCount: entries.length,
-                        itemBuilder: (context, index) {
+                      child: NotificationListener<ScrollMetricsNotification>(
+                        onNotification: (_) {
+                          _syncVisibleBandLabel();
+                          return false;
+                        },
+                        child: ListView.builder(
+                          controller: _scrollController,
+                          scrollDirection: Axis.horizontal,
+                          itemCount: entries.length,
+                          itemBuilder: (context, index) {
                           final entry = entries[index];
                           final serviceKey = liveServiceKey(entry.channel);
                           final events =
@@ -460,6 +563,7 @@ class _LiveMiniEpgStripState extends State<LiveMiniEpgStrip> {
                             ),
                           );
                         },
+                      ),
                       ),
                     ),
             ),

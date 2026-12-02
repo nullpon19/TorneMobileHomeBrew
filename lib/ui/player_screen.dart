@@ -181,6 +181,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import '../app/background_session_notifier.dart';
 import '../app/desktop_window.dart';
 import '../app/firetv_helper.dart';
 import '../app/mpv_compat.dart';
@@ -252,6 +253,48 @@ String? playerLoadingLabel({
   if (!hasVideoFrame || !playingStarted) return '読み込み中…';
   if (buffering && playingNow) return 'バッファリング中…';
   return null;
+}
+
+/// Returns whether the centered prominent "一時停止中 / ▶" overlay should be
+/// shown so a user returning from background (or pausing) sees at a glance that
+/// playback is paused rather than frozen.
+bool shouldShowPausedCenterIndicator({
+  required bool initialPlaybackStarted,
+  required bool playingNow,
+  required bool userPaused,
+  required bool pausedByBackground,
+  required bool osdOpen,
+  required bool detailOpen,
+  required bool interrupted,
+  required bool hasError,
+  required bool switchingChannel,
+  required bool preBuffering,
+  required bool osdBufferToppingUp,
+  required bool inPipMode,
+  required bool miniEpgOpen,
+}) {
+  return initialPlaybackStarted &&
+      !playingNow &&
+      (userPaused || pausedByBackground) &&
+      !osdOpen &&
+      !detailOpen &&
+      !interrupted &&
+      !hasError &&
+      !switchingChannel &&
+      !preBuffering &&
+      !osdBufferToppingUp &&
+      !inPipMode &&
+      !miniEpgOpen;
+}
+
+/// Returns true when non-PiP background pause has exceeded [releaseMinutes].
+bool shouldAutoReleaseForBackgroundElapsed({
+  required DateTime? backgroundPausedAt,
+  required DateTime now,
+  required int releaseMinutes,
+}) {
+  if (releaseMinutes <= 0 || backgroundPausedAt == null) return false;
+  return now.difference(backgroundPausedAt) >= Duration(minutes: releaseMinutes);
 }
 
 /// Computes whether the "Next Episode" countdown overlay card should be shown
@@ -727,6 +770,85 @@ class PlayerCornerNotice extends StatelessWidget {
                 ),
               ),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Prominent centered pause/resume card displayed when playback is paused
+/// (especially after returning from background on iOS / iPadOS).
+class PlayerPausedCenterIndicator extends StatelessWidget {
+  const PlayerPausedCenterIndicator({
+    super.key,
+    required this.onResume,
+    this.compact = false,
+    this.uiMode = UiControlMode.touch,
+  });
+
+  final VoidCallback onResume;
+  final bool compact;
+  final UiControlMode uiMode;
+
+  @override
+  Widget build(BuildContext context) {
+    final hint = uiMode.isTv
+        ? '決定キーで再開'
+        : (uiMode.isDesktop ? 'クリックで再開' : 'タップで再開');
+    return Center(
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          key: const ValueKey('player_paused_center_indicator'),
+          onTap: onResume,
+          borderRadius: BorderRadius.circular(18),
+          child: Ink(
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: 0.65),
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: Colors.white24),
+            ),
+            padding: EdgeInsets.symmetric(
+              horizontal: compact ? 18 : 26,
+              vertical: compact ? 12 : 16,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: compact ? 52 : 68,
+                  height: compact ? 52 : 68,
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.14),
+                    shape: BoxShape.circle,
+                    border: Border.all(color: Colors.white54, width: 1.5),
+                  ),
+                  child: Icon(
+                    Icons.play_arrow_rounded,
+                    color: Colors.white,
+                    size: compact ? 36 : 48,
+                  ),
+                ),
+                SizedBox(height: compact ? 6 : 10),
+                Text(
+                  '一時停止中',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: compact ? 14 : 16,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  hint,
+                  style: TextStyle(
+                    color: Colors.white70,
+                    fontSize: compact ? 11.5 : 13,
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -3946,6 +4068,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool _pendingIosVideoOutputReattach = false;
   bool _iosPipStarting = false;
   bool _iosReattaching = false;
+  final BackgroundSessionNotifier _bgNotifier = BackgroundSessionNotifier();
+  bool _pausedByBackground = false;
+  bool _releasedByBackgroundIdle = false;
+  bool _autoPipAttemptedForCurrentBackground = false;
+  DateTime? _backgroundPausedAt;
+  Timer? _backgroundIdleReleaseTimer;
   DateTime? _lastIosNowPlayingAt;
   String? _lastIosNowPlayingKey;
   StreamSubscription<bool>? _pipSubscription;
@@ -4617,6 +4745,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _fireTvHelper = ref.read(fireTvHelperProvider);
     _desktopWindow = ref.read(desktopWindowControllerProvider);
     _pipController = ref.read(pipControllerProvider);
+    _bgNotifier.setOnStopRequested(
+      () => unawaited(
+        _releaseSessionForBackgroundIdle(fromNotificationAction: true),
+      ),
+    );
+    if (Platform.isIOS) {
+      unawaited(_bgNotifier.requestPermission());
+    }
     _initialUiMode = ref.read(uiControlModeProvider);
     _androidSdkInt = ref.read(androidSdkIntProvider);
     _useLegacySyncMpvInit = shouldUseLegacySyncMpvInit(
@@ -5502,13 +5638,30 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed &&
-        Platform.isIOS &&
-        !_inPipMode &&
-        !_iosPipStarting &&
-        (_pendingIosVideoOutputReattach || _iosVideoOutputDetached)) {
-      _pendingIosVideoOutputReattach = false;
-      unawaited(_reattachIosVideoOutput());
+    if (state == AppLifecycleState.resumed) {
+      _autoPipAttemptedForCurrentBackground = false;
+      _backgroundIdleReleaseTimer?.cancel();
+      _backgroundIdleReleaseTimer = null;
+      unawaited(_bgNotifier.cancelBackgroundSessionNotifications());
+      unawaited(_bgNotifier.endBackgroundGraceTask());
+      if (Platform.isIOS &&
+          !_inPipMode &&
+          !_iosPipStarting &&
+          (_pendingIosVideoOutputReattach || _iosVideoOutputDetached)) {
+        _pendingIosVideoOutputReattach = false;
+        unawaited(_reattachIosVideoOutput());
+      }
+      if (!_releasedByBackgroundIdle &&
+          !_inPipMode &&
+          shouldAutoReleaseForBackgroundElapsed(
+            backgroundPausedAt: _backgroundPausedAt,
+            now: _now(),
+            releaseMinutes: ref.read(backgroundIdleReleaseMinutesProvider),
+          )) {
+        unawaited(_releaseSessionForBackgroundIdle());
+      } else if (_pausedByBackground && !_playingNow && mounted) {
+        setState(() {});
+      }
       return;
     }
     if (state == AppLifecycleState.paused ||
@@ -5521,6 +5674,31 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             reason: 'バックグラウンド移行のため計測を停止しました（受信状態を再確認で再計測）',
           ),
         );
+      }
+      if ((state == AppLifecycleState.hidden ||
+              state == AppLifecycleState.paused) &&
+          !_inPipMode &&
+          !_iosPipStarting &&
+          !_conflictHandled &&
+          !_switchingChannel &&
+          !_interrupted &&
+          _error == null &&
+          !_sessionPermanentlyStopped &&
+          !_exitingPlayback &&
+          !_releasedByBackgroundIdle) {
+        final autoPipEnabled = ref.read(autoPipOnBackgroundProvider);
+        if (Platform.isIOS &&
+            autoPipEnabled &&
+            _pipSupported &&
+            _playingNow &&
+            !_userPaused &&
+            !_autoPipAttemptedForCurrentBackground) {
+          _autoPipAttemptedForCurrentBackground = true;
+          unawaited(_tryAutoIosPipThenFallbackPause());
+        } else if (Platform.isIOS ||
+            (Platform.isAndroid && !autoPipEnabled)) {
+          _enterBackgroundPausedState();
+        }
       }
     }
   }
@@ -6290,6 +6468,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     setState(() {
       _resuming = false;
       _interrupted = false;
+      _pausedByBackground = false;
+      _releasedByBackgroundIdle = false;
+      _backgroundPausedAt = null;
       _interruptDetail = null;
       _autoResumeCountdown = 0;
       _osdOpen = false;
@@ -6533,6 +6714,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _autoResumeDisabled = false;
       _autoResumeCountdown = 0;
       _interrupted = false;
+      _pausedByBackground = false;
+      _releasedByBackgroundIdle = false;
+      _backgroundPausedAt = null;
       _interruptDetail = null;
       _initialPlaybackStarted = false;
       _preBufferingEnforcedPause = false;
@@ -8437,6 +8621,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (_exitingPlayback || !mounted) return;
     _exitingPlayback = true;
     _exitConfirmOpen = false;
+    _backgroundIdleReleaseTimer?.cancel();
+    _backgroundIdleReleaseTimer = null;
+    unawaited(_bgNotifier.cancelBackgroundSessionNotifications());
+    unawaited(_bgNotifier.endBackgroundGraceTask());
     await _cancelActiveLiveDiagnosis();
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel().catchError((_) {}));
@@ -8651,6 +8839,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               unawaited(_desktopWindow.setFullscreen(false));
             }
             _lastAutoPipSent = false;
+            _backgroundIdleReleaseTimer?.cancel();
+            _backgroundIdleReleaseTimer = null;
+            _bgNotifier.setOnStopRequested(null);
+            unawaited(_bgNotifier.cancelBackgroundSessionNotifications());
+            unawaited(_bgNotifier.endBackgroundGraceTask());
             _pipController.setNativeCommandHandler();
             unawaited(_pipController.setAutoPipEnabled(false));
             if (Platform.isIOS) {
@@ -9051,16 +9244,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         },
         onClosedInBackground: () {
           if (!mounted) return;
-          if (_playingNow) {
-            if (widget.live) {
-              _setLivePlaybackPaused(true);
-            } else {
-              _userPaused = true;
-              _bufferingSincePlaying = false;
-              _stallTimer?.cancel();
-              unawaited(_player.pause());
-            }
-          }
+          unawaited(_releaseSessionForBackgroundIdle(fromPipClose: true));
         },
       );
     }
@@ -9096,8 +9280,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   void _syncAutoPipState() {
+    final autoPipEnabled = ref.read(autoPipOnBackgroundProvider);
     final wantAutoPip =
         _pipSupported &&
+        autoPipEnabled &&
         _playingNow &&
         !_interrupted &&
         _error == null &&
@@ -9105,6 +9291,135 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (wantAutoPip != _lastAutoPipSent) {
       _lastAutoPipSent = wantAutoPip;
       unawaited(_pipController.setAutoPipEnabled(wantAutoPip));
+    }
+  }
+
+  String _currentSessionNotificationSummary() {
+    if (widget.live) {
+      final ch = _activeLiveChannel;
+      if (ch != null) {
+        final info = resolveLiveOsdProgramInfo(
+          channel: ch,
+          guideEvents: _guideEventsForChannel(ch),
+          now: _effectiveLivePlaybackClock(_now()),
+        );
+        final chLabel = ch.channelName?.isNotEmpty == true
+            ? ch.channelName!
+            : widget.title;
+        final prog = info.currentTitle.isNotEmpty
+            ? info.currentTitle
+            : ch.programTitle;
+        return prog.isNotEmpty ? '$chLabel：$prog' : chLabel;
+      }
+    }
+    return widget.programDetailTitle ?? widget.title;
+  }
+
+  void _enterBackgroundPausedState() {
+    if (!mounted ||
+        _pausedByBackground ||
+        _releasedByBackgroundIdle ||
+        _inPipMode ||
+        _iosPipStarting ||
+        _interrupted ||
+        _error != null ||
+        _switchingChannel ||
+        _conflictHandled ||
+        _sessionPermanentlyStopped ||
+        _exitingPlayback) {
+      return;
+    }
+    if (_playingNow) {
+      _rebufferInstabilityTimer?.cancel();
+      _rebufferInstabilityTimer = null;
+      _bufferingSincePlaying = false;
+      _stallTimer?.cancel();
+      unawaited(_player.pause());
+      if (widget.live) {
+        _markLivePaused(notify: false);
+      }
+    }
+    _pausedByBackground = true;
+    _backgroundPausedAt = _now();
+    final releaseMinutes = ref.read(backgroundIdleReleaseMinutesProvider);
+    final label = _currentSessionNotificationSummary();
+    unawaited(_bgNotifier.beginBackgroundGraceTask());
+    unawaited(
+      _bgNotifier.showBackgroundSessionNotification(
+        title: widget.live
+            ? 'TV 視聴を一時停止中（nasne 接続維持）'
+            : '録画再生を一時停止中（nasne 接続維持）',
+        body: releaseMinutes > 0
+            ? '$label — アプリに戻ると再開できます（$releaseMinutes分放置で自動解放）'
+            : '$label — アプリに戻ると再開できます（通知から終了で nasne 解放）',
+        releaseMinutes: releaseMinutes,
+        releasedTitle: 'nasne との接続を自動解放しました',
+        releasedBody: 'バックグラウンド一時停止が $releaseMinutes 分を超えたため、視聴を終了しました。',
+      ),
+    );
+    _backgroundIdleReleaseTimer?.cancel();
+    if (releaseMinutes > 0) {
+      _backgroundIdleReleaseTimer = Timer(
+        Duration(minutes: releaseMinutes),
+        () => unawaited(_releaseSessionForBackgroundIdle()),
+      );
+    }
+  }
+
+  Future<void> _releaseSessionForBackgroundIdle({
+    bool fromNotificationAction = false,
+    bool fromPipClose = false,
+  }) async {
+    _backgroundIdleReleaseTimer?.cancel();
+    _backgroundIdleReleaseTimer = null;
+    if (!mounted ||
+        _releasedByBackgroundIdle ||
+        _conflictHandled ||
+        _switchingChannel ||
+        _exitingPlayback ||
+        (!fromPipClose && _inPipMode)) {
+      return;
+    }
+    _releasedByBackgroundIdle = true;
+    _pausedByBackground = false;
+    _backgroundPausedAt = null;
+    _autoResumeDisabled = true;
+    _autoResumeCountdown = 0;
+    _autoResumeTimer?.cancel();
+    _autoResumeTimer = null;
+    _stallTimer?.cancel();
+    _rebufferInstabilityTimer?.cancel();
+    unawaited(_player.stop().catchError((_) {}));
+    await _suspendUpstreamOnStartError();
+    if (Platform.isIOS) {
+      unawaited(_pipController.clearNowPlaying());
+      if (fromNotificationAction || fromPipClose) {
+        unawaited(_bgNotifier.cancelBackgroundSessionNotifications());
+      }
+    }
+    unawaited(_bgNotifier.endBackgroundGraceTask());
+    final releaseMinutes = ref.read(backgroundIdleReleaseMinutesProvider);
+    final detail = fromPipClose
+        ? 'ピクチャ イン ピクチャを閉じたため、nasne との接続を解放しました。'
+        : (fromNotificationAction
+              ? '通知から視聴を終了し、nasne との接続を解放しました。'
+              : 'バックグラウンド一時停止が $releaseMinutes 分を超えたため、nasne との接続を自動解放しました。');
+    if (mounted) {
+      setState(() {
+        _interrupted = true;
+        _playingNow = false;
+        _buffering = false;
+        _interruptDetail = detail;
+      });
+    }
+  }
+
+  Future<void> _tryAutoIosPipThenFallbackPause() async {
+    await _togglePip(silentOnFailure: true);
+    if (!mounted || _inPipMode || _releasedByBackgroundIdle) return;
+    final lc = WidgetsBinding.instance.lifecycleState;
+    if (lc != AppLifecycleState.resumed) {
+      _enterBackgroundPausedState();
     }
   }
 
@@ -9254,7 +9569,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
-  Future<void> _togglePip() async {
+  Future<void> _togglePip({bool silentOnFailure = false}) async {
     if (!_pipSupported || !mounted || _iosPipStarting) return;
     if (_inPipMode) {
       final exited = await _pipController.exitPip();
@@ -9317,10 +9632,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             await _reattachIosVideoOutput();
           }
           if (!mounted) return;
-          _showHudMessage(
-            Icons.picture_in_picture_alt,
-            'ピクチャ イン ピクチャを開始できませんでした',
-          );
+          if (!silentOnFailure) {
+            _showHudMessage(
+              Icons.picture_in_picture_alt,
+              'ピクチャ イン ピクチャを開始できませんでした',
+            );
+          }
           return;
         }
         setState(() => _inPipMode = true);
@@ -9339,10 +9656,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           await _reattachIosVideoOutput();
         }
         if (!mounted) return;
-        _showHudMessage(
-          Icons.picture_in_picture_alt,
-          'ピクチャ イン ピクチャを開始できませんでした',
-        );
+        if (!silentOnFailure) {
+          _showHudMessage(
+            Icons.picture_in_picture_alt,
+            'ピクチャ イン ピクチャを開始できませんでした',
+          );
+        }
       } finally {
         _iosPipStarting = false;
       }
@@ -9355,10 +9674,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     );
     if (!mounted) return;
     if (!entered) {
-      _showHudMessage(
-        Icons.picture_in_picture_alt,
-        'ピクチャ イン ピクチャを開始できませんでした',
-      );
+      if (!silentOnFailure) {
+        _showHudMessage(
+          Icons.picture_in_picture_alt,
+          'ピクチャ イン ピクチャを開始できませんでした',
+        );
+      }
       return;
     }
     if (_uiMode.isDesktop) {
@@ -9900,7 +10221,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     LiveChannelSwitchEntry entry,
     EpgEvent? nextEvent,
   ) {
-    _closeMiniEpg();
     final handler = widget.onShowMiniEpgNextProgramDetail;
     if (nextEvent == null || handler == null) {
       _showHudMessage(Icons.info_outline, 'この番組の詳細情報はまだありません');
@@ -10050,6 +10370,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _userPaused = false;
+    _pausedByBackground = false;
+    _releasedByBackgroundIdle = false;
+    _backgroundPausedAt = null;
+    _backgroundIdleReleaseTimer?.cancel();
+    _backgroundIdleReleaseTimer = null;
     if (_osdBufferToppingUp) {
       _osdBufferToppingUp = false;
       _preBufferingEnforcedPause = false;
@@ -10062,6 +10387,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     _userPaused = false;
+    _pausedByBackground = false;
+    _releasedByBackgroundIdle = false;
+    _backgroundPausedAt = null;
+    _backgroundIdleReleaseTimer?.cancel();
+    _backgroundIdleReleaseTimer = null;
     if (_liveSeekDebounceTimer?.isActive == true ||
         _livePendingSeekDeltaSec != 0.0) {
       _liveSeekDebounceTimer?.cancel();
@@ -10099,6 +10429,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (!willPlay) {
         _bufferingSincePlaying = false;
         _stallTimer?.cancel();
+      } else {
+        _pausedByBackground = false;
+        _releasedByBackgroundIdle = false;
+        _backgroundPausedAt = null;
+        _backgroundIdleReleaseTimer?.cancel();
+        _backgroundIdleReleaseTimer = null;
       }
       unawaited(_player.playOrPause());
       _showSeekHud(
@@ -11793,6 +12129,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (widget.live) {
         _setLivePlaybackPaused(false);
       } else {
+        _userPaused = false;
+        _pausedByBackground = false;
+        _releasedByBackgroundIdle = false;
+        _backgroundPausedAt = null;
+        _backgroundIdleReleaseTimer?.cancel();
+        _backgroundIdleReleaseTimer = null;
         unawaited(_player.play());
         _showSeekHud(Icons.play_arrow, '再生');
       }
@@ -11826,6 +12168,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   @override
   Widget build(BuildContext context) {
     final uiMode = ref.watch(uiControlModeProvider);
+    ref.watch(autoPipOnBackgroundProvider);
     _syncAutoPipState();
     final mediaSize = MediaQuery.sizeOf(context);
     final mediaPadding = MediaQuery.paddingOf(context);
@@ -12455,6 +12798,32 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                             horizontalInset: touchHorizontalInset,
                           ),
                         if (_seekHudVisible && !_osdOpen) _buildSeekHud(),
+                        if (shouldShowPausedCenterIndicator(
+                          initialPlaybackStarted: _initialPlaybackStarted,
+                          playingNow: _playingNow,
+                          userPaused: _userPaused,
+                          pausedByBackground: _pausedByBackground,
+                          osdOpen: _osdOpen,
+                          detailOpen: _detailOpen,
+                          interrupted: _interrupted,
+                          hasError: _error != null,
+                          switchingChannel: _switchingChannel,
+                          preBuffering: _isPreBuffering,
+                          osdBufferToppingUp: _osdBufferToppingUp,
+                          inPipMode: _inPipMode,
+                          miniEpgOpen: _miniEpgOpen,
+                        ))
+                          PlayerPausedCenterIndicator(
+                            compact: isCompactTouchLandscape,
+                            uiMode: uiMode,
+                            onResume: () {
+                              if (widget.live) {
+                                _setLivePlaybackPaused(false);
+                              } else {
+                                _togglePlayPauseWithHud();
+                              }
+                            },
+                          ),
                         if (!uiMode.isTv &&
                             _osdOpen &&
                             !_detailOpen &&
@@ -13124,6 +13493,32 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   ),
                 ),
               ],
+              if (shouldShowPausedCenterIndicator(
+                initialPlaybackStarted: _initialPlaybackStarted,
+                playingNow: _playingNow,
+                userPaused: _userPaused,
+                pausedByBackground: _pausedByBackground,
+                osdOpen: _touchPortraitOverlayOpen,
+                detailOpen: _detailOpen,
+                interrupted: _interrupted,
+                hasError: _error != null,
+                switchingChannel: _switchingChannel,
+                preBuffering: _isPreBuffering,
+                osdBufferToppingUp: _osdBufferToppingUp,
+                inPipMode: _inPipMode,
+                miniEpgOpen: _miniEpgOpen,
+              ))
+                PlayerPausedCenterIndicator(
+                  compact: true,
+                  uiMode: _uiMode,
+                  onResume: () {
+                    if (widget.live) {
+                      _setLivePlaybackPaused(false);
+                    } else {
+                      _togglePlayPauseWithHud();
+                    }
+                  },
+                ),
               if (_interrupted && !_conflictHandled && !_switchingChannel)
                 _buildInterruptionBanner(),
               if (_showChaseSuggestionBanner &&
@@ -15293,9 +15688,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         : (uiMode.isDesktop
               ? '電波復帰を待っています…（クリックで今すぐ再開）'
               : '電波復帰を待っています…（タップで今すぐ再開）');
-    final countdownText = !_autoResumeDisabled && _autoResumeCountdown > 0
-        ? 'あと $_autoResumeCountdown 秒で自動再接続します…（$_autoResumeAttempts回目）'
-        : resumeHint;
+    final releasedIdle = _releasedByBackgroundIdle;
+    final countdownText = releasedIdle
+        ? '「今すぐ再開」を押すと nasne に再接続して再開できます'
+        : (!_autoResumeDisabled && _autoResumeCountdown > 0
+              ? 'あと $_autoResumeCountdown 秒で自動再接続します…（$_autoResumeAttempts回目）'
+              : resumeHint);
     return Positioned(
       left: 0,
       right: 0,
@@ -15305,7 +15703,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
         child: Row(
           children: [
-            const Icon(Icons.wifi_off, color: Colors.amberAccent),
+            Icon(
+              releasedIdle ? Icons.link_off : Icons.wifi_off,
+              color: Colors.amberAccent,
+            ),
             const SizedBox(width: 12),
             Expanded(
               child: Column(
@@ -15313,7 +15714,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    widget.live ? '視聴が中断されました' : '再生が中断されました',
+                    releasedIdle
+                        ? '接続を解放しました'
+                        : (widget.live ? '視聴が中断されました' : '再生が中断されました'),
                     style: const TextStyle(
                       color: Colors.white,
                       fontWeight: FontWeight.bold,
