@@ -45,11 +45,27 @@ class ResolvedLiveSwitchProgram {
     required this.programTitle,
     this.broadcastTimeRange,
     required this.isStale,
+    this.progressFraction,
   });
 
   final String programTitle;
   final String? broadcastTimeRange;
   final bool isStale;
+  final double? progressFraction;
+}
+
+/// Computes elapsed progress fraction in `[0.0, 1.0]` for `[start, end]` at
+/// [now], returning `null` when schedule times are missing or invalid.
+double? computeBroadcastProgressFraction({
+  required DateTime? start,
+  required DateTime? end,
+  required DateTime now,
+}) {
+  if (start == null || end == null || !end.isAfter(start)) return null;
+  final totalMs = end.difference(start).inMilliseconds;
+  if (totalMs <= 0) return null;
+  final elapsedMs = now.difference(start).inMilliseconds;
+  return (elapsedMs / totalMs).clamp(0.0, 1.0).toDouble();
 }
 
 /// Sorts a copy of [guideEvents] chronologically by start instant.
@@ -89,14 +105,25 @@ ResolvedLiveSwitchProgram resolveLiveSwitchEntryProgram({
       broadcastTimeRange:
           '${formatTimeJst(currentEv.start)}–${formatTimeJst(currentEv.end)}',
       isStale: false,
+      progressFraction: computeBroadcastProgressFraction(
+        start: currentEv.start,
+        end: currentEv.end,
+        now: now,
+      ),
     );
   }
 
+  final start = entry.channel.programStart;
   final end = entry.channel.programEnd;
   return ResolvedLiveSwitchProgram(
     programTitle: entry.programTitle,
     broadcastTimeRange: entry.broadcastTimeRange,
     isStale: end == null || !end.isAfter(now),
+    progressFraction: computeBroadcastProgressFraction(
+      start: start,
+      end: end,
+      now: now,
+    ),
   );
 }
 

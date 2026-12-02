@@ -22,13 +22,21 @@ enum TitleSortOrder {
 class TitleListFilter {
   const TitleListFilter({
     this.query = '',
+    this.searchTitle = true,
+    this.searchDescription = true,
     this.channelKey,
     this.genre,
     this.unwatchedOnly = false,
   });
 
-  /// Title substring to match (case-insensitive); empty matches all.
+  /// Substring to match (case-insensitive); empty matches all.
   final String query;
+
+  /// Search within [RecordedTitle.title].
+  final bool searchTitle;
+
+  /// Search within [RecordedTitle.description] and [RecordedTitle.longDescription].
+  final bool searchDescription;
 
   /// Channel grouping key (see [titleChannelKey]); null = all.
   final String? channelKey;
@@ -44,6 +52,54 @@ class TitleListFilter {
       channelKey != null ||
       genre != null ||
       unwatchedOnly;
+}
+
+/// Checks whether [title] matches normalized lowercase [query] according to
+/// [searchTitle] and [searchDescription] flags.
+bool titleMatchesQuery(
+  RecordedTitle title,
+  String query, {
+  bool searchTitle = true,
+  bool searchDescription = true,
+}) {
+  final q = query.trim().toLowerCase();
+  if (q.isEmpty) return true;
+  final effectiveTitle = searchTitle || !searchDescription;
+  if (effectiveTitle && title.title.toLowerCase().contains(q)) {
+    return true;
+  }
+  if (searchDescription) {
+    final desc = title.description;
+    if (desc != null && desc.toLowerCase().contains(q)) return true;
+    final longDesc = title.longDescription;
+    if (longDesc != null && longDesc.toLowerCase().contains(q)) return true;
+  }
+  return false;
+}
+
+/// Extracts a concise single-line snippet around the first case-insensitive
+/// match of [query] in [title.description] or [title.longDescription], or `null`
+/// if neither contains [query].
+String? extractTitleDetailSearchSnippet(
+  RecordedTitle title,
+  String query, {
+  int radius = 36,
+}) {
+  final q = query.trim();
+  if (q.isEmpty) return null;
+  final qLower = q.toLowerCase();
+  for (final raw in [title.description, title.longDescription]) {
+    if (raw == null || raw.isEmpty) continue;
+    final flat = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final idx = flat.toLowerCase().indexOf(qLower);
+    if (idx < 0) continue;
+    final start = (idx - radius).clamp(0, flat.length);
+    final end = (idx + q.length + radius).clamp(0, flat.length);
+    final prefix = start > 0 ? '…' : '';
+    final suffix = end < flat.length ? '…' : '';
+    return '$prefix${flat.substring(start, end)}$suffix';
+  }
+  return null;
 }
 
 /// The channel a title is grouped and filtered by: the DIDL
@@ -83,7 +139,12 @@ List<RecordedTitle> applyTitleListView(
   final query = filter.query.trim().toLowerCase();
   final result = [
     for (final t in titles)
-      if ((query.isEmpty || t.title.toLowerCase().contains(query)) &&
+      if (titleMatchesQuery(
+            t,
+            query,
+            searchTitle: filter.searchTitle,
+            searchDescription: filter.searchDescription,
+          ) &&
           (filter.channelKey == null ||
               titleChannelKey(t) == filter.channelKey) &&
           (filter.genre == null || t.genre == filter.genre) &&

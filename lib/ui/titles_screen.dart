@@ -1249,6 +1249,32 @@ class _TitlesScreenState extends ConsumerState<TitlesScreen> {
           actions: [
             if (reg != null && activeDlna == null && !inSelection)
               IconButton(
+                key: const ValueKey('titles_group_toggle_button'),
+                icon: Icon(
+                  ref.watch(groupTitlesProvider)
+                      ? Icons.folder
+                      : Icons.folder_outlined,
+                ),
+                style: ref.watch(groupTitlesProvider)
+                    ? IconButton.styleFrom(
+                        backgroundColor: Theme.of(
+                          context,
+                        ).colorScheme.primaryContainer,
+                        foregroundColor: Theme.of(
+                          context,
+                        ).colorScheme.onPrimaryContainer,
+                      )
+                    : null,
+                tooltip: ref.watch(groupTitlesProvider)
+                    ? '番組まとめ: ON'
+                    : '番組まとめ: OFF',
+                onPressed: () {
+                  final next = !ref.read(groupTitlesProvider);
+                  ref.read(groupTitlesProvider.notifier).set(next);
+                },
+              ),
+            if (reg != null && activeDlna == null && !inSelection)
+              IconButton(
                 key: const ValueKey('titles_multi_select_button'),
                 icon: const Icon(Icons.checklist),
                 tooltip: '複数選択して削除',
@@ -1313,6 +1339,8 @@ class _TitleList extends ConsumerStatefulWidget {
 class _TitleListState extends ConsumerState<_TitleList> {
   final _searchController = TextEditingController();
   String _query = '';
+  bool _searchTitle = true;
+  bool _searchDescription = true;
   TitleSortOrder _sort = TitleSortOrder.recordedNewest;
   String? _channelKey;
   String? _genre;
@@ -1330,6 +1358,8 @@ class _TitleListState extends ConsumerState<_TitleList> {
     setState(() {
       _searchController.clear();
       _query = '';
+      _searchTitle = true;
+      _searchDescription = true;
       _channelKey = null;
       _genre = null;
       _unwatchedOnly = false;
@@ -1450,6 +1480,8 @@ class _TitleListState extends ConsumerState<_TitleList> {
         : null;
     final filter = TitleListFilter(
       query: _query,
+      searchTitle: _searchTitle,
+      searchDescription: _searchDescription,
       channelKey: channelKey,
       genre: genre,
       unwatchedOnly: _unwatchedOnly,
@@ -1487,10 +1519,49 @@ class _TitleListState extends ConsumerState<_TitleList> {
           child: FireTvTextInputField(
             controller: _searchController,
             prefixIcon: Icons.search,
-            hintText: 'タイトルで検索',
-            dialogTitle: 'タイトルで検索',
+            hintText: 'タイトル・番組詳細で検索',
+            dialogTitle: 'タイトル・番組詳細で検索',
             showClearButton: true,
             onChanged: (value) => setState(() => _query = value),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  '検索対象:',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                FilterChip(
+                  key: const ValueKey('titles_search_scope_title'),
+                  label: const Text('タイトル'),
+                  visualDensity: VisualDensity.compact,
+                  selected: _searchTitle,
+                  onSelected: (value) {
+                    if (!value && !_searchDescription) return;
+                    setState(() => _searchTitle = value);
+                  },
+                ),
+                FilterChip(
+                  key: const ValueKey('titles_search_scope_description'),
+                  label: const Text('番組詳細'),
+                  visualDensity: VisualDensity.compact,
+                  selected: _searchDescription,
+                  onSelected: (value) {
+                    if (!value && !_searchTitle) return;
+                    setState(() => _searchDescription = value);
+                  },
+                ),
+              ],
+            ),
           ),
         ),
         Padding(
@@ -1551,13 +1622,6 @@ class _TitleListState extends ConsumerState<_TitleList> {
                   label: const Text('未視聴のみ'),
                   selected: _unwatchedOnly,
                   onSelected: (value) => setState(() => _unwatchedOnly = value),
-                ),
-                FilterChip(
-                  label: const Text('番組まとめ'),
-                  selected: ref.watch(groupTitlesProvider),
-                  onSelected: (value) {
-                    ref.read(groupTitlesProvider.notifier).set(value);
-                  },
                 ),
                 if (hasAnyFilter) ...[
                   TextButton(
@@ -1829,15 +1893,52 @@ class _TitleListState extends ConsumerState<_TitleList> {
                       maxLines: 2,
                       darkSurface:
                           Theme.of(context).brightness == Brightness.dark,
+                      highlightQuery: filter.searchTitle ? filter.query : null,
                     ),
                   ),
-                  subtitle: Text(
-                    '${t.scheduledStart != null ? formatDateTimeJst(t.scheduledStart!) : ''}'
-                    '${t.scheduledDurationSeconds != null ? ' (${formatDurationSeconds(t.scheduledDurationSeconds!)})' : ''}'
-                    '${t.channelName != null ? ' ${t.channelName}' : ''}'
-                    '$ownerSuffix'
-                    '${widget.selectionMode && !deletable ? (t.recordingFlag ? ' · 録画中（選択不可）' : ' · 保護中（選択不可）') : ''}',
-                  ),
+                  subtitle: () {
+                    final baseMeta =
+                        '${t.scheduledStart != null ? formatDateTimeJst(t.scheduledStart!) : ''}'
+                        '${t.scheduledDurationSeconds != null ? ' (${formatDurationSeconds(t.scheduledDurationSeconds!)})' : ''}'
+                        '${t.channelName != null ? ' ${t.channelName}' : ''}'
+                        '$ownerSuffix'
+                        '${widget.selectionMode && !deletable ? (t.recordingFlag ? ' · 録画中（選択不可）' : ' · 保護中（選択不可）') : ''}';
+                    final detailSnippet =
+                        filter.searchDescription && filter.query.trim().isNotEmpty
+                        ? extractTitleDetailSearchSnippet(t, filter.query)
+                        : null;
+                    if (detailSnippet == null) return Text(baseMeta);
+                    final theme = Theme.of(context);
+                    final isDark = theme.brightness == Brightness.dark;
+                    final snippetStyle = theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    );
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(baseMeta),
+                        const SizedBox(height: 2),
+                        Text.rich(
+                          TextSpan(
+                            children: buildHighlightedTextSpans(
+                              detailSnippet,
+                              filter.query,
+                              baseStyle: snippetStyle,
+                              highlightBg: isDark
+                                  ? const Color(
+                                      0xFFFFD54F,
+                                    ).withValues(alpha: 0.38)
+                                  : const Color(0xFFFFF176),
+                              highlightFg: isDark ? Colors.white : Colors.black,
+                            ),
+                          ),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    );
+                  }(),
                   trailing: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -2307,9 +2408,10 @@ class TitleDetailPage extends ConsumerWidget {
 
 /// The title detail optimized for Fire TV D-pad navigation:
 /// 1/4-width thumbnail + 3/4-width title & key metadata on top,
-/// action buttons immediately underneath, and long programme text
-/// truncated so buttons never scroll off-screen. Defaults to the
-/// saved playback quality setting and allows per-visit override.
+/// action buttons immediately underneath, and a scrollable full
+/// programme detail section below (supporting D-pad scrolling).
+/// Defaults to the saved playback quality setting and allows per-visit
+/// override.
 class TitleDetailView extends ConsumerStatefulWidget {
   const TitleDetailView({
     super.key,
@@ -2356,6 +2458,7 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
   /// disabled meanwhile: a second flip would be built from the
   /// same listed document as the first, and the two updates
   /// have no order between them worth having.
+  final _scrollController = ScrollController();
   bool _protectBusy = false;
   bool _stopBusy = false;
 
@@ -2363,12 +2466,35 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
   RecordedTitle get title => widget.title;
 
   @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  @override
   void didUpdateWidget(covariant TitleDetailView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.title.id != widget.title.id ||
         oldWidget.reg.host != widget.reg.host) {
       _useMobileChoice = null;
+      if (_scrollController.hasClients) {
+        _scrollController.jumpTo(0);
+      }
     }
+  }
+
+  void _scrollDetailBy(double delta) {
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    final target = (pos.pixels + delta).clamp(
+      pos.minScrollExtent,
+      pos.maxScrollExtent,
+    );
+    _scrollController.animateTo(
+      target.toDouble(),
+      duration: const Duration(milliseconds: 140),
+      curve: Curves.easeOut,
+    );
   }
 
   Future<void> _stopRecording() async {
@@ -2429,7 +2555,12 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
       channelText,
       if (t.recordingFlag) '録画中',
     ];
+    final fullDetailBody = formatProgramDetailBody(
+      description: t.description,
+      longDescription: t.longDescription,
+    );
     return ListView(
+      controller: _scrollController,
       padding: const EdgeInsets.all(16),
       children: [
         Row(
@@ -2544,13 +2675,42 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
           const SizedBox(height: 8),
           const Text('録画の再生には資格情報のインポートが必要です。'),
         ],
-        if (t.description != null && t.description!.isNotEmpty) ...[
-          const SizedBox(height: 12),
+        if (fullDetailBody != null && fullDetailBody.trim().isNotEmpty) ...[
+          const SizedBox(height: 16),
+          const Divider(),
+          const SizedBox(height: 8),
           Text(
-            t.description!,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: Theme.of(context).textTheme.bodySmall,
+            '番組詳細',
+            style: Theme.of(context).textTheme.titleSmall?.copyWith(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Focus(
+            onKeyEvent: (_, event) {
+              if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+                return KeyEventResult.ignored;
+              }
+              if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+                _scrollDetailBy(120);
+                return KeyEventResult.handled;
+              }
+              if (event.logicalKey == LogicalKeyboardKey.arrowUp &&
+                  _scrollController.hasClients &&
+                  _scrollController.position.pixels > 0) {
+                _scrollDetailBy(-120);
+                return KeyEventResult.handled;
+              }
+              return KeyEventResult.ignored;
+            },
+            child: Text(
+              key: const ValueKey('title_detail_program_body'),
+              fullDetailBody,
+              style: Theme.of(
+                context,
+              ).textTheme.bodyMedium?.copyWith(height: 1.5),
+            ),
           ),
         ],
       ],

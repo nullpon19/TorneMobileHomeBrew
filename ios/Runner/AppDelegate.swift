@@ -307,6 +307,16 @@ private final class SampleBufferVideoView: UIView {
     isUserInteractionEnabled = false
     sampleBufferDisplayLayer.videoGravity = .resizeAspect
     sampleBufferDisplayLayer.backgroundColor = UIColor.black.cgColor
+    var timebase: CMTimebase?
+    if CMTimebaseCreateWithSourceClock(
+      allocator: kCFAllocatorDefault,
+      sourceClock: CMClockGetHostTimeClock(),
+      timebaseOut: &timebase
+    ) == noErr, let tb = timebase {
+      CMTimebaseSetTime(tb, time: CMClockGetTime(CMClockGetHostTimeClock()))
+      CMTimebaseSetRate(tb, rate: 1.0)
+      sampleBufferDisplayLayer.controlTimebase = tb
+    }
   }
 
   required init?(coder: NSCoder) {
@@ -385,6 +395,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
   private var renderHeight: Int32 = 360
 
   private var hostView: SampleBufferVideoView?
+  private var displayLayer: AVSampleBufferDisplayLayer?
   private var pipController: AVPictureInPictureController?
   private var pipPossibleTimer: Timer?
   private var pendingStartResult: FlutterResult?
@@ -622,6 +633,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     renderHeight = h
     pixelBufferPool = pool
     hostView = videoView
+    displayLayer = videoView.sampleBufferDisplayLayer
     pipController = controller
     stateLock.unlock()
 
@@ -781,7 +793,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     let pool = pixelBufferPool
     let w = renderWidth
     let h = renderHeight
-    let layer = hostView?.sampleBufferDisplayLayer
+    let layer = displayLayer
     stateLock.unlock()
 
     guard !shuttingDown, let ctx = ctx, let pool = pool,
@@ -861,12 +873,6 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
       kCVImageBufferTransferFunction_ITU_R_709_2,
       .shouldPropagate
     )
-    CVBufferSetAttachment(
-      pixelBuffer,
-      kCVImageBufferYCbCrMatrixKey,
-      kCVImageBufferYCbCrMatrix_ITU_R_709_2,
-      .shouldPropagate
-    )
 
     var formatDesc: CMVideoFormatDescription?
     guard CMVideoFormatDescriptionCreateForImageBuffer(
@@ -875,9 +881,11 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
       formatDescriptionOut: &formatDesc
     ) == noErr, let validDesc = formatDesc else { return }
 
+    let pts = layer.controlTimebase.map { CMTimebaseGetTime($0) }
+      ?? CMClockGetTime(CMClockGetHostTimeClock())
     var timing = CMSampleTimingInfo(
-      duration: CMTime(value: 1, timescale: 30),
-      presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+      duration: .invalid,
+      presentationTimeStamp: pts,
       decodeTimeStamp: .invalid
     )
     var sampleBufferOut: CMSampleBuffer?
@@ -942,6 +950,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     pixelBufferPool = nil
     let view = hostView
     hostView = nil
+    displayLayer = nil
     let controller = pipController
     pipController = nil
     stateLock.unlock()
@@ -1017,9 +1026,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
   func pictureInPictureControllerTimeRangeForPlayback(
     _ pictureInPictureController: AVPictureInPictureController
   ) -> CMTimeRange {
-    isLiveState
-      ? CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
-      : CMTimeRange(start: .zero, duration: .positiveInfinity)
+    CMTimeRange(start: .zero, duration: .positiveInfinity)
   }
 
   func pictureInPictureControllerIsPlaybackPaused(

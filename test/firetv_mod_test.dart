@@ -281,15 +281,18 @@ void main() {
       final thumbBox = tester.getSize(find.byType(AspectRatio));
       final titleRect = tester.getRect(find.text('とても長いタイトルのテスト番組です'));
       final playRect = tester.getRect(find.text('再生'));
-      final descRect = tester.getRect(find.text('短い概要テキスト'));
+      final detailFinder = find.byKey(const ValueKey('title_detail_program_body'));
+      final detailRect = tester.getRect(detailFinder);
 
       // 1/4 thumbnail (~228px on 960px width minus padding/gap) vs 3/4 title.
       expect(thumbBox.width, lessThan(260));
       expect(titleRect.left, greaterThan(thumbBox.width));
-      // Play button stays visible above description, longDescription is omitted.
-      expect(playRect.bottom, lessThan(descRect.top));
+      // Play button stays visible above scrollable full programme detail.
+      expect(playRect.bottom, lessThan(detailRect.top));
       expect(playRect.bottom, lessThan(540));
-      expect(find.text('省略されるべき非常に長い詳細テキスト'), findsNothing);
+      final detailText = tester.widget<Text>(detailFinder).data ?? '';
+      expect(detailText, contains('短い概要テキスト'));
+      expect(detailText, contains('省略されるべき非常に長い詳細テキスト'));
     });
   });
 
@@ -1352,8 +1355,10 @@ void main() {
       expect(find.text('デ'), findsNWidgets(2));
       expect(find.text('字'), findsNWidgets(2));
 
-      // Toggle grouping OFF via FilterChip and verify persistence.
-      await tester.tap(find.text('番組まとめ'));
+      // Toggle grouping OFF via AppBar folder icon button and verify persistence.
+      await tester.tap(
+        find.byKey(const ValueKey('titles_group_toggle_button')),
+      );
       await tester.pumpAndSettle();
       expect(find.text('全 2 本'), findsNothing);
       expect(

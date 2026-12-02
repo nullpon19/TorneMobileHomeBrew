@@ -214,6 +214,47 @@ class EpgInlineTitleBadge extends StatelessWidget {
   }
 }
 
+/// Builds [TextSpan] segments for [text] highlighting every case-insensitive
+/// match of [query] with [highlightBg] / [highlightFg].
+List<InlineSpan> buildHighlightedTextSpans(
+  String text,
+  String? query, {
+  TextStyle? baseStyle,
+  required Color highlightBg,
+  required Color highlightFg,
+}) {
+  final q = query?.trim() ?? '';
+  if (q.isEmpty || text.isEmpty) {
+    return [TextSpan(text: text, style: baseStyle)];
+  }
+  final lowerText = text.toLowerCase();
+  final lowerQ = q.toLowerCase();
+  final spans = <InlineSpan>[];
+  var cursor = 0;
+  while (cursor < text.length) {
+    final idx = lowerText.indexOf(lowerQ, cursor);
+    if (idx < 0) {
+      spans.add(TextSpan(text: text.substring(cursor), style: baseStyle));
+      break;
+    }
+    if (idx > cursor) {
+      spans.add(TextSpan(text: text.substring(cursor, idx), style: baseStyle));
+    }
+    spans.add(
+      TextSpan(
+        text: text.substring(idx, idx + q.length),
+        style: (baseStyle ?? const TextStyle()).copyWith(
+          backgroundColor: highlightBg,
+          color: highlightFg,
+          fontWeight: FontWeight.bold,
+        ),
+      ),
+    );
+    cursor = idx + q.length;
+  }
+  return spans;
+}
+
 class EpgFormattedTitleText extends StatelessWidget {
   const EpgFormattedTitleText({
     super.key,
@@ -223,6 +264,7 @@ class EpgFormattedTitleText extends StatelessWidget {
     this.inverted = false,
     this.compact = false,
     this.badgeScale = 1.0,
+    this.highlightQuery,
   });
 
   final ParsedBroadcastTitle parsed;
@@ -231,10 +273,12 @@ class EpgFormattedTitleText extends StatelessWidget {
   final bool inverted;
   final bool compact;
   final double badgeScale;
+  final String? highlightQuery;
 
   @override
   Widget build(BuildContext context) {
-    if (parsed.inlineBadges.isEmpty) {
+    final hasQuery = (highlightQuery?.trim().isNotEmpty ?? false);
+    if (parsed.inlineBadges.isEmpty && !hasQuery) {
       return Text(
         parsed.cleanTitle,
         style: style,
@@ -242,6 +286,11 @@ class EpgFormattedTitleText extends StatelessWidget {
         overflow: TextOverflow.ellipsis,
       );
     }
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final highlightBg = isDark
+        ? const Color(0xFFFFD54F).withValues(alpha: 0.38)
+        : const Color(0xFFFFF176);
+    final highlightFg = isDark ? Colors.white : Colors.black;
     return Text.rich(
       TextSpan(
         style: style,
@@ -259,7 +308,16 @@ class EpgFormattedTitleText extends StatelessWidget {
                 ),
               ),
             ),
-          TextSpan(text: parsed.cleanTitle),
+          if (hasQuery)
+            ...buildHighlightedTextSpans(
+              parsed.cleanTitle,
+              highlightQuery,
+              baseStyle: style,
+              highlightBg: highlightBg,
+              highlightFg: highlightFg,
+            )
+          else
+            TextSpan(text: parsed.cleanTitle),
         ],
       ),
       maxLines: maxLines,
@@ -281,6 +339,7 @@ class BroadcastTitleLine extends StatelessWidget {
     this.inverted = false,
     this.badgeScale = 1.05,
     this.maxAttributeBadges = 5,
+    this.highlightQuery,
   });
 
   final String rawTitle;
@@ -290,6 +349,7 @@ class BroadcastTitleLine extends StatelessWidget {
   final bool inverted;
   final double badgeScale;
   final int maxAttributeBadges;
+  final String? highlightQuery;
 
   @override
   Widget build(BuildContext context) {
@@ -305,6 +365,7 @@ class BroadcastTitleLine extends StatelessWidget {
         maxLines: maxLines,
         inverted: inverted,
         badgeScale: inlineScale,
+        highlightQuery: highlightQuery,
       );
     }
     return Row(
@@ -319,6 +380,7 @@ class BroadcastTitleLine extends StatelessWidget {
             maxLines: maxLines,
             inverted: inverted,
             badgeScale: inlineScale,
+            highlightQuery: highlightQuery,
           ),
         ),
         const SizedBox(width: 6),

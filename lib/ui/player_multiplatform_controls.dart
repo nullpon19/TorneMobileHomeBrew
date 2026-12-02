@@ -271,12 +271,15 @@ class PlayerVolumeControl extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        IconButton(
+        VideoOverlayIconButton(
           key: const ValueKey('player_mute_button'),
-          icon: Icon(icon, color: Colors.white, size: 22),
-          tooltip: muted ? 'ミュート解除' : 'ミュート',
+          icon: icon,
+          tooltip: muted ? 'ミュート中 (ON)' : 'ミュート (OFF)',
+          active: muted,
+          activeColor: const Color(0xFFD32F2F),
+          size: 36,
+          iconSize: 19,
           onPressed: onToggleMute,
-          visualDensity: VisualDensity.compact,
         ),
         SizedBox(
           width: sliderWidth,
@@ -381,6 +384,121 @@ class _EdgeHitStrip extends StatelessWidget {
   }
 }
 
+/// Translucent circular/rounded overlay icon button with crisp visual ON/OFF
+/// state for touch video surface controls (back, subtitles, audio, Jikkyo, PiP).
+class VideoOverlayIconButton extends StatelessWidget {
+  const VideoOverlayIconButton({
+    super.key,
+    required this.icon,
+    required this.tooltip,
+    required this.onPressed,
+    this.active = false,
+    this.activeColor = const Color(0xFF1E88E5),
+    this.size = 38.0,
+    this.iconSize = 20.0,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback onPressed;
+  final bool active;
+  final Color activeColor;
+  final double size;
+  final double iconSize;
+
+  @override
+  Widget build(BuildContext context) {
+    final bgColor = active
+        ? activeColor.withValues(alpha: 0.92)
+        : Colors.black.withValues(alpha: 0.56);
+    final borderColor = active
+        ? Colors.white.withValues(alpha: 0.90)
+        : Colors.white.withValues(alpha: 0.24);
+    final fgColor = active ? Colors.white : Colors.white70;
+    return Material(
+      color: bgColor,
+      shape: CircleBorder(side: BorderSide(color: borderColor, width: 1.2)),
+      clipBehavior: Clip.antiAlias,
+      child: SizedBox(
+        width: size,
+        height: size,
+        child: IconButton(
+          padding: EdgeInsets.zero,
+          iconSize: iconSize,
+          icon: Icon(icon, color: fgColor),
+          tooltip: tooltip,
+          onPressed: onPressed,
+        ),
+      ),
+    );
+  }
+}
+
+/// Top-right quick toggle bar shown inside the phone portrait video overlay:
+/// `[字幕] [音声] [実況]`, hiding tracks the current stream does not carry.
+class TouchPortraitTopRightOverlayBar extends StatelessWidget {
+  const TouchPortraitTopRightOverlayBar({
+    super.key,
+    required this.showSubtitles,
+    required this.subtitlesOn,
+    required this.onToggleSubtitles,
+    required this.showAudio,
+    required this.subAudioSelected,
+    required this.audioTooltip,
+    required this.onCycleAudio,
+    required this.jikkyoOn,
+    required this.onToggleJikkyo,
+  });
+
+  final bool showSubtitles;
+  final bool subtitlesOn;
+  final VoidCallback onToggleSubtitles;
+  final bool showAudio;
+  final bool subAudioSelected;
+  final String audioTooltip;
+  final VoidCallback onCycleAudio;
+  final bool jikkyoOn;
+  final VoidCallback onToggleJikkyo;
+
+  @override
+  Widget build(BuildContext context) {
+    final children = <Widget>[
+      if (showSubtitles)
+        VideoOverlayIconButton(
+          key: const ValueKey('touch_overlay_subtitle_button'),
+          icon: subtitlesOn ? Icons.closed_caption : Icons.closed_caption_off,
+          tooltip: subtitlesOn ? '字幕: ON' : '字幕: OFF',
+          active: subtitlesOn,
+          onPressed: onToggleSubtitles,
+        ),
+      if (showAudio)
+        VideoOverlayIconButton(
+          key: const ValueKey('touch_overlay_audio_button'),
+          icon: subAudioSelected ? Icons.record_voice_over : Icons.audiotrack,
+          tooltip: '音声: $audioTooltip',
+          active: subAudioSelected,
+          onPressed: onCycleAudio,
+        ),
+      VideoOverlayIconButton(
+        key: const ValueKey('touch_overlay_jikkyo_button'),
+        icon: jikkyoOn ? Icons.chat_bubble : Icons.chat_bubble_outline,
+        tooltip: jikkyoOn ? '実況: ON' : '実況: OFF',
+        active: jikkyoOn,
+        onPressed: onToggleJikkyo,
+      ),
+    ];
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < children.length; i++) ...[
+          if (i > 0) const SizedBox(width: 8),
+          children[i],
+        ],
+      ],
+    );
+  }
+}
+
 /// Bottom overlay control bar shown inside the touch split video area on tap:
 /// volume/mute on the left, optional PinP + fullscreen on the right.
 class TouchPortraitBottomOverlayBar extends StatelessWidget {
@@ -390,6 +508,7 @@ class TouchPortraitBottomOverlayBar extends StatelessWidget {
     required this.muted,
     required this.sliderWidth,
     required this.showPip,
+    this.pipActive = false,
     required this.onInteract,
     required this.onToggleMute,
     required this.onVolumeChanged,
@@ -401,6 +520,7 @@ class TouchPortraitBottomOverlayBar extends StatelessWidget {
   final bool muted;
   final double sliderWidth;
   final bool showPip;
+  final bool pipActive;
   final VoidCallback onInteract;
   final VoidCallback onToggleMute;
   final ValueChanged<double> onVolumeChanged;
@@ -437,27 +557,25 @@ class TouchPortraitBottomOverlayBar extends StatelessWidget {
               },
             ),
             const Spacer(),
-            if (showPip)
-              IconButton(
+            if (showPip) ...[
+              VideoOverlayIconButton(
                 key: const ValueKey('player_pip_icon_button'),
-                icon: const Icon(
-                  Icons.picture_in_picture_alt,
-                  color: Colors.white,
-                  size: 22,
-                ),
-                tooltip: 'PinP',
-                visualDensity: VisualDensity.compact,
+                icon: Icons.picture_in_picture_alt,
+                tooltip: pipActive ? 'PinP: ON' : 'PinP',
+                active: pipActive,
+                size: 36,
+                iconSize: 19,
                 onPressed: onTogglePip,
               ),
-            IconButton(
+              const SizedBox(width: 6),
+            ],
+            VideoOverlayIconButton(
               key: const ValueKey('touch_portrait_fullscreen_overlay_button'),
-              icon: const Icon(
-                Icons.fullscreen,
-                color: Colors.white,
-                size: 24,
-              ),
+              icon: Icons.fullscreen,
               tooltip: '全画面',
-              visualDensity: VisualDensity.compact,
+              active: false,
+              size: 36,
+              iconSize: 21,
               onPressed: onEnterFullscreen,
             ),
           ],

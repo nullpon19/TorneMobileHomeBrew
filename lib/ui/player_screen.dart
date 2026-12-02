@@ -808,6 +808,7 @@ class LiveChannelSwitchPreviewCard extends StatelessWidget {
     final parsedProgramTitle = programTitle != null
         ? parseBroadcastTitleBadges(programTitle)
         : null;
+    final progressFraction = resolvedProgram?.progressFraction;
     final attrBadges = parsedProgramTitle == null
         ? const <String>[]
         : parsedProgramTitle.attributeBadges.take(5).toList(growable: false);
@@ -843,20 +844,90 @@ class LiveChannelSwitchPreviewCard extends StatelessWidget {
                           child: GestureDetector(
                             onTap: visible ? onTap : onPeekTap,
                             child: Container(
-                          key: cardKey,
-                          padding: innerPadding,
-                          decoration: BoxDecoration(
-                            color: bgColor,
-                            borderRadius: cardRadius,
-                            boxShadow: [
-                              BoxShadow(
-                                color: shadowColor,
-                                blurRadius: 16,
-                                offset: const Offset(0, 6),
+                              key: cardKey,
+                              decoration: BoxDecoration(
+                                color: progressFraction == null ? bgColor : null,
+                                borderRadius: cardRadius,
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: shadowColor,
+                                    blurRadius: 16,
+                                    offset: const Offset(0, 6),
+                                  ),
+                                ],
                               ),
-                            ],
-                          ),
-                          child: Column(
+                              child: ClipRRect(
+                                borderRadius: cardRadius,
+                                child: Stack(
+                                  children: [
+                                    if (progressFraction != null)
+                                      Positioned.fill(
+                                        child: LayoutBuilder(
+                                          builder: (context, constraints) {
+                                            final h = constraints.maxHeight;
+                                            final p = progressFraction
+                                                .clamp(0.0, 1.0)
+                                                .toDouble();
+                                            final elapsedH = h * p;
+                                            final elapsedColor = isDark
+                                                ? const Color(0x9E0D1117)
+                                                : const Color(0xCFE8ECF4);
+                                            final remainingBase = isDark
+                                                ? const Color(0xEB152036)
+                                                : const Color(0xFAFFFFFF);
+                                            final remainingColor = Color.alphaBlend(
+                                              accentColor.withValues(
+                                                alpha: isDark ? 0.14 : 0.10,
+                                              ),
+                                              remainingBase,
+                                            );
+                                            final lineColor = accentColor
+                                                .withValues(
+                                                  alpha: isDark ? 0.55 : 0.35,
+                                                );
+                                            return Stack(
+                                              key: ValueKey(
+                                                isNext
+                                                    ? 'live_channel_preview_next_progress'
+                                                    : 'live_channel_preview_previous_progress',
+                                              ),
+                                              children: [
+                                                Positioned(
+                                                  top: 0,
+                                                  left: 0,
+                                                  right: 0,
+                                                  height: elapsedH,
+                                                  child: ColoredBox(
+                                                    color: elapsedColor,
+                                                  ),
+                                                ),
+                                                Positioned(
+                                                  top: elapsedH,
+                                                  left: 0,
+                                                  right: 0,
+                                                  bottom: 0,
+                                                  child: ColoredBox(
+                                                    color: remainingColor,
+                                                  ),
+                                                ),
+                                                if (p > 0.01 && p < 0.99)
+                                                  Positioned(
+                                                    top: elapsedH,
+                                                    left: 0,
+                                                    right: 0,
+                                                    height: 1,
+                                                    child: ColoredBox(
+                                                      color: lineColor,
+                                                    ),
+                                                  ),
+                                              ],
+                                            );
+                                          },
+                                        ),
+                                      ),
+                                    Padding(
+                                      padding: innerPadding,
+                                      child: Column(
                             mainAxisSize: MainAxisSize.min,
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
@@ -1006,18 +1077,22 @@ class LiveChannelSwitchPreviewCard extends StatelessWidget {
                                 ),
                             ],
                           ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
                         ),
                       ),
                     ),
-                    ),
-                    ),
-            ),
-            ),
+                  ),
+                ),
+              ),
             ),
           ),
         ),
-      ),
-    );
+      );
   }
 }
 
@@ -8732,12 +8807,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             _hwdecMode == VideoHwdecMode.software ? 'no' : 'auto-copy',
           );
         }
+        setState(() => _iosVideoOutputDetached = true);
+        await WidgetsBinding.instance.endOfFrame;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        if (!mounted) return;
         await _mediaKitVideoChannel.invokeMethod<void>(
           'VideoOutputManager.Dispose',
           {'handle': handle.toString()},
         );
-        if (!mounted) return;
-        setState(() => _iosVideoOutputDetached = true);
         final entered = await _pipController.enterPip(
           aspectWidth: 16,
           aspectHeight: 9,
@@ -11869,6 +11946,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final mediaSize = MediaQuery.sizeOf(context);
     final isLandscape = mediaSize.width >= mediaSize.height;
     final isSideBySide = mediaSize.width >= 760 && isLandscape;
+    final isPhonePortrait = !isLandscape && mediaSize.shortestSide < 600;
     final compactPanelWidth = isSideBySide || mediaSize.width < 600;
     final videoSurface = iosPipActive
         ? Container(
@@ -12046,6 +12124,34 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                     ),
                   ),
                 ),
+                if (isPhonePortrait)
+                  Positioned(
+                    top: 8,
+                    right: 8,
+                    child: TouchPortraitTopRightOverlayBar(
+                      key: const ValueKey('touch_portrait_top_right_overlay_bar'),
+                      showSubtitles: canToggleSubtitles(
+                        _realSubtitleTracks.length,
+                      ),
+                      subtitlesOn: _subtitlesOn,
+                      onToggleSubtitles: () {
+                        _toggleSubtitles();
+                        _resetTouchPortraitOverlayTimer();
+                      },
+                      showAudio: canSwitchAudio(_realAudioTracks.length),
+                      subAudioSelected: _selectedAudioIndex > 0,
+                      audioTooltip: audioTrackLabel(_selectedAudioIndex),
+                      onCycleAudio: () {
+                        _cycleAudioTrack();
+                        _resetTouchPortraitOverlayTimer();
+                      },
+                      jikkyoOn: _jikkyoOn,
+                      onToggleJikkyo: () {
+                        _toggleJikkyo();
+                        _resetTouchPortraitOverlayTimer();
+                      },
+                    ),
+                  ),
                 PlayerCenterTransportOverlay(
                   visible: true,
                   compact: true,
@@ -12087,6 +12193,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                     muted: ref.watch(playerMutedProvider),
                     sliderWidth: constraints.maxWidth < 400 ? 84.0 : 108.0,
                     showPip: _pipSupported,
+                    pipActive: _inPipMode,
                     onInteract: _resetTouchPortraitOverlayTimer,
                     onToggleMute: _togglePlayerMute,
                     onVolumeChanged: _setPlayerVolume,
@@ -12114,7 +12221,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         ),
       ),
     );
-    final osdPanel = _buildTouchSplitPanel(compactWidth: compactPanelWidth);
+    final osdPanel = _buildTouchSplitPanel(
+      compactWidth: compactPanelWidth,
+      hideTopRightMappedButtons: isPhonePortrait,
+    );
     return SafeArea(
       child: isSideBySide
           ? Row(
@@ -12143,7 +12253,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     );
   }
 
-  Widget _buildTouchSplitPanel({required bool compactWidth}) {
+  Widget _buildTouchSplitPanel({
+    required bool compactWidth,
+    bool hideTopRightMappedButtons = false,
+  }) {
     final activeChannel = widget.live ? _activeLiveChannel : null;
     final liveStatus = widget.live
         ? liveStatusPresentation(
@@ -12227,6 +12340,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                 includeDetailButton: false,
                 includeTransportButtons: false,
                 includePipButton: false,
+                includeAudioButton: !hideTopRightMappedButtons,
+                includeSubtitleButton: !hideTopRightMappedButtons,
+                includeJikkyoToggleButton: !hideTopRightMappedButtons,
               ),
             ),
             if (portraitDetail != null) ...[
@@ -13356,6 +13472,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     required bool includeDetailButton,
     bool includeTransportButtons = true,
     bool includePipButton = true,
+    bool includeAudioButton = true,
+    bool includeSubtitleButton = true,
+    bool includeJikkyoToggleButton = true,
     bool compact = false,
   }) {
     void onInteraction() {
@@ -13469,14 +13588,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           compact: compact,
           onPressed: _cyclePlaybackRate,
         ),
-      if (canSwitchAudio(_realAudioTracks.length))
+      if (includeAudioButton && canSwitchAudio(_realAudioTracks.length))
         _osdButton(
           icon: Icons.audiotrack,
           label: audioTrackLabel(_selectedAudioIndex),
           compact: compact,
           onPressed: _cycleAudioTrack,
         ),
-      if (canToggleSubtitles(_realSubtitleTracks.length))
+      if (includeSubtitleButton &&
+          canToggleSubtitles(_realSubtitleTracks.length))
         _osdButton(
           icon: _subtitlesOn
               ? Icons.closed_caption
@@ -13488,15 +13608,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             onInteraction();
           },
         ),
-      _osdButton(
-        icon: _jikkyoOn ? Icons.chat_bubble : Icons.chat_bubble_outline,
-        label: _jikkyoOn ? '実況 ON' : '実況 OFF',
-        compact: compact,
-        onPressed: () {
-          _toggleJikkyo();
-          onInteraction();
-        },
-      ),
+      if (includeJikkyoToggleButton)
+        _osdButton(
+          icon: _jikkyoOn ? Icons.chat_bubble : Icons.chat_bubble_outline,
+          label: _jikkyoOn ? '実況 ON' : '実況 OFF',
+          compact: compact,
+          onPressed: () {
+            _toggleJikkyo();
+            onInteraction();
+          },
+        ),
       if (_jikkyoOn)
         _osdButton(
           icon: Icons.tune,

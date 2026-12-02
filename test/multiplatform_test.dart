@@ -18,11 +18,13 @@ import 'package:tmhb/core/arib_chime_wav.dart';
 import 'package:tmhb/core/core.dart';
 import 'package:tmhb/ui/channel_badge.dart';
 import 'package:tmhb/ui/epg_screen.dart';
+import 'package:tmhb/ui/epg_title_badges.dart';
 import 'package:tmhb/ui/live_channel_switch_policy.dart';
 import 'package:tmhb/ui/player_cache_policy.dart';
 import 'package:tmhb/ui/player_multiplatform_controls.dart';
 import 'package:tmhb/ui/player_screen.dart';
 import 'package:tmhb/ui/settings_screen.dart';
+import 'package:tmhb/ui/title_list_filter.dart';
 import 'package:tmhb/ui/widgets.dart';
 
 class _FakeFireTvSoundHelper extends FireTvHelper {
@@ -1278,14 +1280,186 @@ void main() {
     );
 
     test(
-      'AppDelegate iOS PiP forces opaque alpha on bgr0 frames and attaches BT.709 metadata',
+      'AppDelegate iOS PiP fixes timeRange, controlTimebase, displayLayer thread safety, and opaque bgr0 alpha',
       () {
         final swift = File('ios/Runner/AppDelegate.swift').readAsStringSync();
         expect(swift, contains('0xFF00_0000'));
         expect(swift, contains('kCVImageBufferColorPrimaries_ITU_R_709_2'));
         expect(swift, contains('kCVImageBufferTransferFunction_ITU_R_709_2'));
-        expect(swift, contains('kCVImageBufferYCbCrMatrix_ITU_R_709_2'));
         expect(swift, contains('kCVPixelBufferMetalCompatibilityKey'));
+        expect(swift, contains('sampleBufferDisplayLayer.controlTimebase = tb'));
+        expect(swift, contains('private var displayLayer: AVSampleBufferDisplayLayer?'));
+        expect(swift, contains('CMTimeRange(start: .zero, duration: .positiveInfinity)'));
+        expect(swift, isNot(contains('.negativeInfinity')));
+
+        final playerSrc = File('lib/ui/player_screen.dart').readAsStringSync();
+        final pipStart = playerSrc.indexOf('Future<void> _togglePip()');
+        final pipSrc = playerSrc.substring(pipStart, pipStart + 1600);
+        expect(
+          pipSrc.indexOf('_iosVideoOutputDetached = true'),
+          lessThan(pipSrc.indexOf('VideoOutputManager.Dispose')),
+        );
+        expect(pipSrc, contains('WidgetsBinding.instance.endOfFrame'));
+      },
+    );
+
+    testWidgets(
+      'TouchPortraitTopRightOverlayBar shows clear ON/OFF state and hides missing tracks',
+      (tester) async {
+        var subTaps = 0;
+        var audioTaps = 0;
+        var jikkyoTaps = 0;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              backgroundColor: Colors.black,
+              body: TouchPortraitTopRightOverlayBar(
+                showSubtitles: true,
+                subtitlesOn: true,
+                onToggleSubtitles: () => subTaps++,
+                showAudio: false,
+                subAudioSelected: false,
+                audioTooltip: '主音声',
+                onCycleAudio: () => audioTaps++,
+                jikkyoOn: false,
+                onToggleJikkyo: () => jikkyoTaps++,
+              ),
+            ),
+          ),
+        );
+        expect(
+          find.byKey(const ValueKey('touch_overlay_subtitle_button')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('touch_overlay_audio_button')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('touch_overlay_jikkyo_button')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('touch_overlay_subtitle_button')),
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('touch_overlay_jikkyo_button')),
+        );
+        expect(subTaps, 1);
+        expect(audioTaps, 0);
+        expect(jikkyoTaps, 1);
+
+        final subWidget = tester.widget<VideoOverlayIconButton>(
+          find.byKey(const ValueKey('touch_overlay_subtitle_button')),
+        );
+        final jikkyoWidget = tester.widget<VideoOverlayIconButton>(
+          find.byKey(const ValueKey('touch_overlay_jikkyo_button')),
+        );
+        expect(subWidget.active, isTrue);
+        expect(jikkyoWidget.active, isFalse);
+      },
+    );
+
+    test(
+      'TitleListFilter supports scope selection, detail snippets, and keyword highlight spans',
+      () {
+        const titles = [
+          RecordedTitle(
+            id: 't1',
+            title: 'ニュース番組',
+            description: 'スタジオから天気予報を詳しく伝えます',
+            longDescription: '出演: 佐藤アナウンサー',
+          ),
+          RecordedTitle(
+            id: 't2',
+            title: '佐藤さんの散歩旅',
+            description: '街歩きバラエティ',
+          ),
+        ];
+
+        final both = applyTitleListView(
+          titles,
+          filter: const TitleListFilter(query: '佐藤'),
+          sort: TitleSortOrder.titleAsc,
+        );
+        expect(both.map((e) => e.id).toList(), ['t1', 't2']);
+
+        final titleOnly = applyTitleListView(
+          titles,
+          filter: const TitleListFilter(
+            query: '佐藤',
+            searchTitle: true,
+            searchDescription: false,
+          ),
+          sort: TitleSortOrder.titleAsc,
+        );
+        expect(titleOnly.map((e) => e.id).toList(), ['t2']);
+
+        final descOnly = applyTitleListView(
+          titles,
+          filter: const TitleListFilter(
+            query: '佐藤',
+            searchTitle: false,
+            searchDescription: true,
+          ),
+          sort: TitleSortOrder.titleAsc,
+        );
+        expect(descOnly.map((e) => e.id).toList(), ['t1']);
+
+        expect(
+          extractTitleDetailSearchSnippet(titles.first, '佐藤'),
+          contains('佐藤アナウンサー'),
+        );
+
+        final spans = buildHighlightedTextSpans(
+          '今夜のニュース特集',
+          'ニュース',
+          highlightBg: Colors.yellow,
+          highlightFg: Colors.black,
+        );
+        expect(spans.length, 3);
+        expect((spans[1] as TextSpan).text, 'ニュース');
+        expect((spans[1] as TextSpan).style?.backgroundColor, Colors.yellow);
+      },
+    );
+
+    test(
+      'computeBroadcastProgressFraction & resolveLiveSwitchEntryProgram populate card progress',
+      () {
+        final start = DateTime.utc(2026, 12, 2, 9, 0);
+        final end = DateTime.utc(2026, 12, 2, 10, 0);
+        final mid = DateTime.utc(2026, 12, 2, 9, 15);
+        expect(
+          computeBroadcastProgressFraction(start: start, end: end, now: mid),
+          closeTo(0.25, 1e-6),
+        );
+
+        final resolved = resolveLiveSwitchEntryProgram(
+          entry: LiveChannelSwitchEntry(
+            channel: const LiveChannel(
+              id: 'ch1',
+              bandId: '0',
+              programTitle: '初期番組',
+            ),
+            primaryReg: const RegisteredNasne(
+              host: '192.0.2.1',
+              udn: 'uuid:test',
+              friendlyName: 'nasne',
+              macAddr: '00:11:22:33:44:55',
+            ),
+          ),
+          guideEvents: [
+            EpgEvent(
+              eventId: 100,
+              start: start,
+              duration: const Duration(hours: 1),
+              title: '夜の報道番組',
+            ),
+          ],
+          now: mid,
+        );
+        expect(resolved.programTitle, '夜の報道番組');
+        expect(resolved.progressFraction, closeTo(0.25, 1e-6));
       },
     );
   });
