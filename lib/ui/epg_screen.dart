@@ -853,6 +853,40 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
     super.dispose();
   }
 
+  Future<void> _refreshEpgBand(List<RegisteredNasne> activeRegs) async {
+    for (final r in activeRegs) {
+      ref.invalidate(schedulesProvider(r));
+      if (_selectedBand == terrestrialBroadcastingType) {
+        ref.invalidate(channelsProvider(r));
+        ref.invalidate(epgGuideProvider(r));
+        unawaited(
+          invalidateChannelLogosWithCacheReset(
+            ref,
+            r,
+            broadcastingType: terrestrialBroadcastingType,
+          ),
+        );
+      } else {
+        ref.invalidate(bsChannelsProvider(r));
+        ref.invalidate(bsEpgGuideProvider(r));
+        unawaited(
+          invalidateChannelLogosWithCacheReset(
+            ref,
+            r,
+            broadcastingType: bsBroadcastingType,
+          ),
+        );
+      }
+    }
+    await Future.wait([
+      for (final r in activeRegs)
+        (_selectedBand == bsBroadcastingType
+                ? ref.read(bsEpgGuideProvider(r).future)
+                : ref.read(epgGuideProvider(r).future))
+            .then<void>((_) {}, onError: (_) {}),
+    ]);
+  }
+
   RegisteredNasne? _resolveActiveEpgReg(
     List<RegisteredNasne> regs,
     RegisteredNasne? selected,
@@ -1275,32 +1309,7 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
                     IconButton(
                       icon: const Icon(Icons.refresh),
                       tooltip: '更新',
-                      onPressed: () {
-                        for (final r in activeRegs) {
-                          ref.invalidate(schedulesProvider(r));
-                          if (_selectedBand == terrestrialBroadcastingType) {
-                            ref.invalidate(channelsProvider(r));
-                            ref.invalidate(epgGuideProvider(r));
-                            unawaited(
-                              invalidateChannelLogosWithCacheReset(
-                                ref,
-                                r,
-                                broadcastingType: terrestrialBroadcastingType,
-                              ),
-                            );
-                          } else {
-                            ref.invalidate(bsChannelsProvider(r));
-                            ref.invalidate(bsEpgGuideProvider(r));
-                            unawaited(
-                              invalidateChannelLogosWithCacheReset(
-                                ref,
-                                r,
-                                broadcastingType: bsBroadcastingType,
-                              ),
-                            );
-                          }
-                        }
-                      },
+                      onPressed: () => unawaited(_refreshEpgBand(activeRegs)),
                     ),
                   ],
                 ),
@@ -1479,6 +1488,7 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
                 onZoomUpdate: _handleZoomUpdate,
                 onResetZoom: _resetZoom,
                 pendingFocusTileKey: _pendingFocusTileKey,
+                onRefresh: () => _refreshEpgBand(activeRegs),
                 onPendingFocusClaimed: () {
                   if (mounted && _pendingFocusTileKey != null) {
                     setState(() => _pendingFocusTileKey = null);
@@ -1523,6 +1533,7 @@ class _GuideView extends StatelessWidget {
     this.showZoomBadge = false,
     required this.onZoomUpdate,
     required this.onResetZoom,
+    this.onRefresh,
     this.pendingFocusTileKey,
     this.onPendingFocusClaimed,
   });
@@ -1561,6 +1572,7 @@ class _GuideView extends StatelessWidget {
   final bool showZoomBadge;
   final void Function(double newZoom, Offset localFocalPoint) onZoomUpdate;
   final VoidCallback onResetZoom;
+  final Future<void> Function()? onRefresh;
   final String? pendingFocusTileKey;
   final VoidCallback? onPendingFocusClaimed;
 
@@ -1769,6 +1781,7 @@ class _GuideView extends StatelessWidget {
                                       channelWidth: channelWidth,
                                       metrics: metrics,
                                       pendingFocusTileKey: pendingFocusTileKey,
+                                      onRefresh: onRefresh,
                                       onPendingFocusClaimed:
                                           onPendingFocusClaimed,
                                     ),
@@ -2107,6 +2120,7 @@ class _DayGrid extends StatelessWidget {
     required this.controller,
     required this.channelWidth,
     required this.metrics,
+    this.onRefresh,
     this.pendingFocusTileKey,
     this.onPendingFocusClaimed,
   });
@@ -2123,6 +2137,7 @@ class _DayGrid extends StatelessWidget {
   final ScrollController controller;
   final double channelWidth;
   final EpgZoomMetrics metrics;
+  final Future<void> Function()? onRefresh;
   final String? pendingFocusTileKey;
   final VoidCallback? onPendingFocusClaimed;
 
@@ -2130,7 +2145,8 @@ class _DayGrid extends StatelessWidget {
   Widget build(BuildContext context) {
     final pxPerMinute = metrics.pxPerMinute;
     final dayHeight = 24 * 60 * pxPerMinute;
-    return SingleChildScrollView(
+    final scrollChild = SingleChildScrollView(
+      physics: onRefresh != null ? const AlwaysScrollableScrollPhysics() : null,
       controller: controller,
       child: SizedBox(
         height: dayHeight,
@@ -2204,6 +2220,13 @@ class _DayGrid extends StatelessWidget {
           ],
         ),
       ),
+    );
+    if (onRefresh == null) return scrollChild;
+    return RefreshIndicator(
+      onRefresh: onRefresh!,
+      notificationPredicate: (n) =>
+          n.metrics.axis == Axis.vertical && n.depth == 0,
+      child: scrollChild,
     );
   }
 }

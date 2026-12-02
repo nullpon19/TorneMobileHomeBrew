@@ -1284,12 +1284,8 @@ class _TitlesScreenState extends ConsumerState<TitlesScreen> {
               IconButton(
                 icon: const Icon(Icons.refresh),
                 tooltip: '更新',
-                onPressed: () {
-                  for (final r in activeRegs) {
-                    ref.invalidate(titlesProvider(r));
-                    ref.invalidate(titleCountsProvider(r));
-                  }
-                },
+                onPressed: () =>
+                    unawaited(_refreshTitlesTabProviders(ref, activeRegs)),
               ),
           ],
         ),
@@ -1297,6 +1293,20 @@ class _TitlesScreenState extends ConsumerState<TitlesScreen> {
       ),
     );
   }
+}
+
+Future<void> _refreshTitlesTabProviders(
+  WidgetRef ref,
+  List<RegisteredNasne> activeRegs,
+) async {
+  for (final r in activeRegs) {
+    ref.invalidate(titlesProvider(r));
+    ref.invalidate(titleCountsProvider(r));
+  }
+  await Future.wait([
+    for (final r in activeRegs)
+      ref.read(titlesProvider(r).future).then<void>((_) {}, onError: (_) {}),
+  ]);
 }
 
 class _TitleList extends ConsumerStatefulWidget {
@@ -1816,8 +1826,12 @@ class _TitleListState extends ConsumerState<_TitleList> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final twoPane = constraints.maxWidth >= twoPaneBreakpoint;
-        final listView = ListView.builder(
-          itemCount: entries.length,
+        final listView = RefreshIndicator(
+          onRefresh: () =>
+              _refreshTitlesTabProviders(ref, widget.activeRegs),
+          child: ListView.builder(
+            physics: const AlwaysScrollableScrollPhysics(),
+            itemCount: entries.length,
           itemBuilder: (context, i) {
             final entry = entries[i];
             switch (entry) {
@@ -1985,6 +1999,7 @@ class _TitleListState extends ConsumerState<_TitleList> {
                 );
             }
           },
+          ),
         );
         final Widget listSection = widget.selectionMode
             ? Column(

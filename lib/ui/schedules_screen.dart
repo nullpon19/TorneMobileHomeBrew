@@ -268,6 +268,22 @@ class _SchedulesScreenState extends ConsumerState<SchedulesScreen> {
   }
 }
 
+Future<void> _refreshSchedulesTabProviders(
+  WidgetRef ref,
+  List<RegisteredNasne> regs,
+) async {
+  for (final r in regs) {
+    ref.invalidate(schedulesProvider(r));
+    ref.invalidate(recNgProvider(r));
+  }
+  await Future.wait([
+    for (final r in regs)
+      ref.read(schedulesProvider(r).future).then<void>((_) {}, onError: (_) {}),
+    for (final r in regs)
+      ref.read(recNgProvider(r).future).then<void>((_) {}, onError: (_) {}),
+  ]);
+}
+
 class _ScheduleList extends ConsumerWidget {
   const _ScheduleList({
     required this.reg,
@@ -321,30 +337,34 @@ class _ScheduleList extends ConsumerWidget {
         return LayoutBuilder(
           builder: (context, constraints) {
             final twoPane = constraints.maxWidth >= twoPaneBreakpoint;
-            final listView = ListView.builder(
-              itemCount: list.length,
-              itemBuilder: (context, i) {
-                final s = list[i];
-                final owned = OwnedRecordSchedule(reg: reg, schedule: s);
-                return ListTile(
-                  selected: owned.compositeKey == selectedKey,
-                  leading: const Icon(Icons.event_note_outlined),
-                  title: Text(
-                    '${formatDateTimeWithWeekdayJst(s.start)} '
-                    '${channelDisplayName(channels, s.channel)}',
-                  ),
-                  subtitle: Text(
-                    '${formatTimeJst(s.start)}〜${formatTimeJst(s.end)}'
-                    ' (${formatDurationSeconds(s.durationSeconds)})'
-                    ' 画質 ${qualityModeLabel(s.desiredQualityMode)}'
-                    '${s.title != null ? ' ${s.title}' : ''}',
-                  ),
-                  trailing: s.priorityFlag != 0
-                      ? const Icon(Icons.priority_high, size: 18)
-                      : null,
-                  onTap: () => onSelect(owned, false, twoPane),
-                );
-              },
+            final listView = RefreshIndicator(
+              onRefresh: () => _refreshSchedulesTabProviders(ref, [reg]),
+              child: ListView.builder(
+                physics: const AlwaysScrollableScrollPhysics(),
+                itemCount: list.length,
+                itemBuilder: (context, i) {
+                  final s = list[i];
+                  final owned = OwnedRecordSchedule(reg: reg, schedule: s);
+                  return ListTile(
+                    selected: owned.compositeKey == selectedKey,
+                    leading: const Icon(Icons.event_note_outlined),
+                    title: Text(
+                      '${formatDateTimeWithWeekdayJst(s.start)} '
+                      '${channelDisplayName(channels, s.channel)}',
+                    ),
+                    subtitle: Text(
+                      '${formatTimeJst(s.start)}〜${formatTimeJst(s.end)}'
+                      ' (${formatDurationSeconds(s.durationSeconds)})'
+                      ' 画質 ${qualityModeLabel(s.desiredQualityMode)}'
+                      '${s.title != null ? ' ${s.title}' : ''}',
+                    ),
+                    trailing: s.priorityFlag != 0
+                        ? const Icon(Icons.priority_high, size: 18)
+                        : null,
+                    onTap: () => onSelect(owned, false, twoPane),
+                  );
+                },
+              ),
             );
             if (!twoPane) return listView;
             RecordSchedule? selected;
@@ -442,8 +462,11 @@ class _ScheduleList extends ConsumerWidget {
                 ),
               ),
             Expanded(
-              child: ListView.builder(
-                itemCount: merged.length,
+              child: RefreshIndicator(
+                onRefresh: () => _refreshSchedulesTabProviders(ref, activeRegs),
+                child: ListView.builder(
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  itemCount: merged.length,
                 itemBuilder: (context, i) {
                   final owned = merged[i];
                   final s = owned.schedule;
@@ -469,6 +492,7 @@ class _ScheduleList extends ConsumerWidget {
                     onTap: () => onSelect(owned, true, twoPane),
                   );
                 },
+                ),
               ),
             ),
           ],
@@ -758,8 +782,11 @@ class _RecNgList extends ConsumerWidget {
                 ),
               ),
             Expanded(
-              child: ListView.builder(
-                itemCount: items.length,
+              child: RefreshIndicator(
+                onRefresh: () => _refreshSchedulesTabProviders(ref, activeRegs),
+                child: ListView.builder(
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  itemCount: items.length,
                 itemBuilder: (context, i) {
                   final owned = items[i];
                   final item = owned.item;
@@ -798,6 +825,7 @@ class _RecNgList extends ConsumerWidget {
                     onTap: () => onSelect(owned, isMultiNasne, twoPane),
                   );
                 },
+                ),
               ),
             ),
           ],

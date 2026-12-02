@@ -21,6 +21,7 @@ import 'package:tmhb/ui/epg_screen.dart';
 import 'package:tmhb/ui/epg_title_badges.dart';
 import 'package:tmhb/ui/live_channel_switch_policy.dart';
 import 'package:tmhb/ui/live_mini_epg_strip.dart';
+import 'package:tmhb/ui/live_screen.dart';
 import 'package:tmhb/ui/multi_nasne_policy.dart';
 import 'package:tmhb/ui/player_cache_policy.dart';
 import 'package:tmhb/ui/player_multiplatform_controls.dart';
@@ -1611,6 +1612,8 @@ void main() {
         var slot = LiveMiniEpgSlot.now;
         int? tappedFocus;
         LiveChannelSwitchEntry? selectedChannel;
+        LiveChannelSwitchEntry? selectedNextEntry;
+        EpgEvent? selectedNextEvent;
         var closed = 0;
 
         await tester.pumpWidget(
@@ -1630,6 +1633,10 @@ void main() {
                     onSelectSlot: (next) => setState(() => slot = next),
                     onFocusIndexChanged: (idx) => tappedFocus = idx,
                     onSelectChannel: (entry) => selectedChannel = entry,
+                    onSelectNextProgram: (entry, ev) {
+                      selectedNextEntry = entry;
+                      selectedNextEvent = ev;
+                    },
                     onClose: () => closed++,
                   ),
                 ),
@@ -1647,6 +1654,14 @@ void main() {
         expect(find.text('現在の地デジ番組'), findsOneWidget);
         expect(find.text('現在のＢＳ番組'), findsOneWidget);
 
+        await tester.tap(
+          find.byKey(ValueKey('live_mini_epg_card_${liveServiceKey(chBs)}')),
+        );
+        await tester.pump();
+        expect(tappedFocus, 1);
+        expect(selectedChannel?.channel.serviceId, 101);
+
+        selectedChannel = null;
         await tester.tap(find.byKey(const ValueKey('live_mini_epg_slot_next')));
         await tester.pump();
         expect(slot, LiveMiniEpgSlot.next);
@@ -1657,8 +1672,9 @@ void main() {
           find.byKey(ValueKey('live_mini_epg_card_${liveServiceKey(chBs)}')),
         );
         await tester.pump();
-        expect(tappedFocus, 1);
-        expect(selectedChannel?.channel.serviceId, 101);
+        expect(selectedChannel, isNull);
+        expect(selectedNextEntry?.channel.serviceId, 101);
+        expect(selectedNextEvent?.title, '次のＢＳ番組');
 
         await tester.tap(find.byKey(const ValueKey('live_mini_epg_close_button')));
         expect(closed, 1);
@@ -2113,6 +2129,263 @@ void main() {
         await tester.pump();
         expect(find.text('cached channel list'), findsOneWidget);
         expect(find.text('再試行'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'LiveMiniEpgStrip next slot opens detail callback instead of channel switch and paints green remaining color',
+      (tester) async {
+        tester.view.physicalSize = const Size(800, 480);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        const reg = RegisteredNasne(
+          host: '192.0.2.1',
+          udn: 'uuid:test',
+          friendlyName: 'nasne',
+          macAddr: '00:11:22:33:44:55',
+        );
+        final now = DateTime.utc(2026, 12, 2, 13, 15); // 22:15 JST
+        final ch0 = LiveChannel(
+          id: 'ch_0',
+          bandId: '0/video/LiveTuner/DTTB',
+          networkId: 1,
+          transportStreamId: 1,
+          serviceId: 101,
+          channelName: 'NHK総合1',
+          programTitle: '今の番組0',
+          programStart: now.subtract(const Duration(minutes: 15)),
+          programEnd: now.add(const Duration(minutes: 45)),
+        );
+        final ch1 = LiveChannel(
+          id: 'ch_1',
+          bandId: '0/video/LiveTuner/DTTB',
+          networkId: 1,
+          transportStreamId: 2,
+          serviceId: 102,
+          channelName: '日本テレビ1',
+          programTitle: '今の番組1',
+          programStart: now.subtract(const Duration(minutes: 15)),
+          programEnd: now.add(const Duration(minutes: 45)),
+        );
+        final nextEvent1 = EpgEvent(
+          eventId: 5002,
+          start: now.add(const Duration(minutes: 45)),
+          duration: const Duration(minutes: 30),
+          title: '次の予約対象番組',
+        );
+        final snap = LiveMiniEpgSnapshot(
+          entries: [
+            LiveChannelSwitchEntry(channel: ch0, primaryReg: reg),
+            LiveChannelSwitchEntry(channel: ch1, primaryReg: reg),
+          ],
+          guideEventsByServiceKey: {
+            liveServiceKey(ch1): [nextEvent1],
+          },
+          channelNumbers: {
+            liveServiceKey(ch0): '011',
+            liveServiceKey(ch1): '041',
+          },
+        );
+        LiveChannelSwitchEntry? switched;
+        LiveChannelSwitchEntry? detailTarget;
+        EpgEvent? detailEvent;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Align(
+                alignment: Alignment.bottomCenter,
+                child: LiveMiniEpgStrip(
+                  snapshot: snap,
+                  currentServiceKey: liveServiceKey(ch0),
+                  focusedIndex: 0,
+                  slot: LiveMiniEpgSlot.next,
+                  now: now,
+                  isTvMode: false,
+                  onSelectSlot: (_) {},
+                  onFocusIndexChanged: (_) {},
+                  onSelectChannel: (e) => switched = e,
+                  onSelectNextProgram: (entry, nextEvent) {
+                    detailTarget = entry;
+                    detailEvent = nextEvent;
+                  },
+                  onClose: () {},
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('次の予約対象番組'), findsOneWidget);
+        final greenBoxes = find.byWidgetPredicate(
+          (w) => w is ColoredBox && w.color == const Color(0xFF557A2D),
+        );
+        expect(greenBoxes, findsOneWidget);
+
+        await tester.tap(find.text('次の予約対象番組'));
+        await tester.pumpAndSettle();
+        expect(switched, isNull);
+        expect(detailTarget?.channel.id, 'ch_1');
+        expect(detailEvent?.eventId, 5002);
+      },
+    );
+
+    testWidgets(
+      'LiveChannelDetailView shows full scrollable programme description without ellipsis',
+      (tester) async {
+        const reg = RegisteredNasne(
+          host: '192.0.2.1',
+          udn: 'uuid:test',
+          friendlyName: 'nasne',
+          macAddr: '00:11:22:33:44:55',
+        );
+        final now = DateTime.now();
+        final ch = LiveChannel(
+          id: 'ch_1',
+          bandId: '0/video/LiveTuner/DTTB',
+          networkId: 1,
+          transportStreamId: 1,
+          serviceId: 101,
+          channelName: 'NHK総合1',
+          programTitle: '特集番組テスト',
+          programStart: now.subtract(const Duration(minutes: 10)),
+          programEnd: now.add(const Duration(minutes: 50)),
+        );
+        const longTail = '【末尾確認マーカー】最後まで省略されずに表示される。';
+        final longBody =
+            '1行目の詳細テキスト。\n2行目の詳細テキスト。\n3行目の詳細テキスト。\n4行目の詳細テキスト。\n$longTail';
+        final guideEvent = EpgEvent(
+          eventId: 901,
+          start: now.subtract(const Duration(minutes: 10)),
+          duration: const Duration(hours: 1),
+          title: '特集番組テスト',
+          description: longBody,
+        );
+        const serviceChannel = Channel(
+          broadcastingType: terrestrialBroadcastingType,
+          networkId: 1,
+          transportStreamId: 1,
+          serviceId: 101,
+          serviceType: 1,
+          channelNumber: 11,
+          serviceName: 'NHK総合1',
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              epgGuideProvider(reg).overrideWith(
+                (ref) async => EpgGuide(
+                  broadcastingType: terrestrialBroadcastingType,
+                  fetchedAt: now,
+                  services: [
+                    EpgServiceGuide(
+                      channel: serviceChannel,
+                      events: [guideEvent],
+                    ),
+                  ],
+                ),
+              ),
+              channelsProvider(reg).overrideWith((ref) async => [serviceChannel]),
+              channelLogosProvider(
+                reg,
+              ).overrideWith((ref) async => const <int, List<int>>{}),
+              schedulesProvider(reg).overrideWith((ref) async => const []),
+            ],
+            child: MaterialApp(
+              home: Scaffold(
+                body: LiveChannelDetailView(reg: reg, channel: ch),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final textFinder = find.byWidgetPredicate(
+          (w) => w is Text && (w.data?.contains(longTail) ?? false),
+        );
+        expect(textFinder, findsOneWidget);
+        final textWidget = tester.widget<Text>(textFinder);
+        expect(textWidget.maxLines, isNull);
+      },
+    );
+
+    testWidgets(
+      'formatLiveSwitchingTimeRange and LiveSwitchingChannelOverlay render torne-style switching info',
+      (tester) async {
+        final start = DateTime.utc(2026, 12, 2, 8, 48); // 17:48 JST
+        final end = DateTime.utc(2026, 12, 2, 9, 30); // 18:30 JST
+        expect(
+          formatLiveSwitchingTimeRange(start: start, end: end),
+          '17:48-18:30 (00時間42分)',
+        );
+        expect(
+          formatLiveSwitchingTimeRange(fallbackTimeRange: '23:45–00:15'),
+          '23:45-00:15 (00時間30分)',
+        );
+
+        final overlay = LiveSwitchingChannelOverlay(
+          key: const ValueKey('live_switching_channel_overlay'),
+          meta: LiveSwitchingChannelMeta(
+            channelName: 'ＡＫＴ秋田テレビ１',
+            channelNumber: '081',
+            programTitle: 'Live News あきた[字]',
+            timeRangeWithDuration: formatLiveSwitchingTimeRange(
+              start: start,
+              end: end,
+            ),
+          ),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(backgroundColor: Colors.black, body: overlay),
+          ),
+        );
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey('live_switching_channel_overlay')),
+          findsOneWidget,
+        );
+        expect(find.text('081'), findsOneWidget);
+        expect(find.text('ＡＫＴ秋田テレビ１'), findsOneWidget);
+        expect(find.text('Live News あきた'), findsOneWidget);
+        expect(find.text('17:48-18:30 (00時間42分)'), findsOneWidget);
+      },
+    );
+
+    test(
+      'RefreshIndicator, compact 2-row buttons, and windows_only workflow dispatch are wired',
+      () {
+        for (final path in const [
+          'lib/ui/live_screen.dart',
+          'lib/ui/schedules_screen.dart',
+          'lib/ui/titles_screen.dart',
+          'lib/ui/epg_screen.dart',
+        ]) {
+          final src = File(path).readAsStringSync();
+          expect(src, contains('RefreshIndicator('));
+          expect(src, contains('AlwaysScrollableScrollPhysics'));
+        }
+
+        final playerSrc = File('lib/ui/player_screen.dart').readAsStringSync();
+        expect(playerSrc, contains('_buildCompactTwoColumnButtonGrid'));
+        expect(playerSrc, contains('touch_split_compact_button_grid'));
+        expect(playerSrc, contains('LiveSwitchingChannelOverlay'));
+
+        final workflowSrc = File(
+          '.github/workflows/multiplatform-build.yml',
+        ).readAsStringSync();
+        expect(workflowSrc, contains('windows_only'));
+        expect(
+          workflowSrc,
+          contains(
+            "if: github.event_name != 'workflow_dispatch' || inputs.targets != 'windows_only'",
+          ),
+        );
       },
     );
   });

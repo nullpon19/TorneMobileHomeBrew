@@ -28,6 +28,7 @@ import '../app/state.dart';
 import '../core/core.dart';
 import 'channel_badge.dart';
 import 'epg_genre.dart';
+import 'epg_screen.dart' show findMatchingOwnedSchedule, showEpgEventDetail;
 import 'epg_subchannel_visibility.dart';
 import 'epg_title_badges.dart';
 import 'error_messages.dart';
@@ -42,6 +43,28 @@ import 'player_screen.dart';
 import 'recording_stop_action.dart';
 import 'schedules_screen.dart' show twoPaneBreakpoint;
 import 'widgets.dart';
+
+Future<void> _refreshLiveScreenProviders(
+  WidgetRef ref,
+  List<RegisteredNasne> activeRegs,
+) async {
+  for (final r in activeRegs) {
+    ref.invalidate(liveChannelsProvider(r));
+    ref.invalidate(schedulesProvider(r));
+    ref.invalidate(channelsProvider(r));
+    ref.invalidate(bsChannelsProvider(r));
+    ref.invalidate(csChannelsProvider(r));
+    ref.invalidate(epgGuideProvider(r));
+    ref.invalidate(bsEpgGuideProvider(r));
+    unawaited(invalidateChannelLogosWithCacheReset(ref, r));
+  }
+  await Future.wait([
+    for (final r in activeRegs)
+      ref
+          .read(liveChannelsProvider(r).future)
+          .then<void>((_) {}, onError: (_) {}),
+  ]);
+}
 
 class LiveScreen extends ConsumerStatefulWidget {
   const LiveScreen({super.key});
@@ -201,18 +224,8 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
             IconButton(
               icon: const Icon(Icons.refresh),
               tooltip: '更新',
-              onPressed: () {
-                for (final r in activeRegs) {
-                  ref.invalidate(liveChannelsProvider(r));
-                  ref.invalidate(schedulesProvider(r));
-                  ref.invalidate(channelsProvider(r));
-                  ref.invalidate(bsChannelsProvider(r));
-                  ref.invalidate(csChannelsProvider(r));
-                  ref.invalidate(epgGuideProvider(r));
-                  ref.invalidate(bsEpgGuideProvider(r));
-                  unawaited(invalidateChannelLogosWithCacheReset(ref, r));
-                }
-              },
+              onPressed: () =>
+                  unawaited(_refreshLiveScreenProviders(ref, activeRegs)),
             ),
         ],
       ),
@@ -740,25 +753,30 @@ class _LiveListState extends ConsumerState<_LiveList>
           return LayoutBuilder(
             builder: (context, constraints) {
               final twoPane = constraints.maxWidth >= twoPaneBreakpoint;
-              final listView = ListView(
-                children: [
-                  for (final row in rows)
-                    _LiveChannelListTile(
-                      channel: row.channel,
-                      display: row.display,
-                      selected: row.channel.id == widget.selectedId,
-                      isRecording: row.isRecording,
-                      channelNumber: row.channelNumber,
-                      logoBytes: row.logoBytes,
-                      onTap: () => widget.onSelect(
-                        row.channel.id,
-                        widget.reg,
-                        row.channel,
-                        null,
-                        twoPane,
+              final listView = RefreshIndicator(
+                onRefresh: () =>
+                    _refreshLiveScreenProviders(ref, widget.activeRegs),
+                child: ListView(
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  children: [
+                    for (final row in rows)
+                      _LiveChannelListTile(
+                        channel: row.channel,
+                        display: row.display,
+                        selected: row.channel.id == widget.selectedId,
+                        isRecording: row.isRecording,
+                        channelNumber: row.channelNumber,
+                        logoBytes: row.logoBytes,
+                        onTap: () => widget.onSelect(
+                          row.channel.id,
+                          widget.reg,
+                          row.channel,
+                          null,
+                          twoPane,
+                        ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               );
               final content = Column(
                 children: [
@@ -948,25 +966,30 @@ class _LiveListState extends ConsumerState<_LiveList>
     return LayoutBuilder(
       builder: (context, constraints) {
         final twoPane = constraints.maxWidth >= twoPaneBreakpoint;
-        final listView = ListView(
-          children: [
-            for (final row in mergedRows)
-              _LiveChannelListTile(
-                channel: row.merged.primary,
-                display: row.display,
-                selected: row.merged.serviceKey == widget.selectedId,
-                isRecording: row.isRecording,
-                channelNumber: row.channelNumber,
-                logoBytes: row.logoBytes,
-                onTap: () => widget.onSelect(
-                  row.merged.serviceKey,
-                  row.merged.primaryReg,
-                  row.merged.primary,
-                  row.merged.candidates,
-                  twoPane,
+        final listView = RefreshIndicator(
+          onRefresh: () =>
+              _refreshLiveScreenProviders(ref, widget.activeRegs),
+          child: ListView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            children: [
+              for (final row in mergedRows)
+                _LiveChannelListTile(
+                  channel: row.merged.primary,
+                  display: row.display,
+                  selected: row.merged.serviceKey == widget.selectedId,
+                  isRecording: row.isRecording,
+                  channelNumber: row.channelNumber,
+                  logoBytes: row.logoBytes,
+                  onTap: () => widget.onSelect(
+                    row.merged.serviceKey,
+                    row.merged.primaryReg,
+                    row.merged.primary,
+                    row.merged.candidates,
+                    twoPane,
+                  ),
                 ),
-              ),
-          ],
+            ],
+          ),
         );
         final content = Column(
           children: [
@@ -1782,6 +1805,10 @@ class _LiveChannelDetailViewState extends ConsumerState<LiveChannelDetailView> {
     final logoBytes = resolveLiveChannelLogoBytes(ch, bandLogos);
     final start = display.programStart;
     final end = display.programEnd;
+    final detailBody = formatProgramDetailBody(
+      description: display.shortDescription,
+      longDescription: display.longDescription,
+    );
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -1859,24 +1886,21 @@ class _LiveChannelDetailViewState extends ConsumerState<LiveChannelDetailView> {
               ),
           ],
         ),
-        if (display.shortDescription != null &&
-            display.shortDescription!.isNotEmpty) ...[
-          const SizedBox(height: 12),
+        if (detailBody != null && detailBody.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          const Divider(),
+          const SizedBox(height: 8),
           Text(
-            display.shortDescription!,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: Theme.of(context).textTheme.bodySmall,
+            '番組詳細',
+            style: Theme.of(context).textTheme.labelMedium?.copyWith(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+              fontWeight: FontWeight.w700,
+            ),
           ),
-        ],
-        if (display.longDescription != null &&
-            display.longDescription!.isNotEmpty) ...[
           const SizedBox(height: 6),
           Text(
-            display.longDescription!,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: Theme.of(context).textTheme.bodySmall,
+            detailBody,
+            style: Theme.of(context).textTheme.bodyMedium?.copyWith(height: 1.5),
           ),
         ],
       ],
@@ -2682,6 +2706,53 @@ Widget _buildLivePlayerScreen({
       multiNasneRegs: multiNasneRegs,
       currentBandFallback: liveSwitchChannels,
     ),
+    onShowMiniEpgNextProgramDetail: (playerContext, entry, nextEvent) {
+      final cachedChannels = _allCachedChannelsForContainer(
+        container,
+        entry.primaryReg,
+      );
+      final resolvedChannel =
+          findMatchingChannelForLive(entry.channel, cachedChannels) ??
+          Channel(
+            broadcastingType:
+                broadcastingTypeForLiveBandId(entry.channel.bandId) ??
+                terrestrialBroadcastingType,
+            networkId: entry.channel.networkId ?? 0,
+            transportStreamId: entry.channel.transportStreamId ?? 0,
+            serviceId: entry.channel.serviceId ?? 0,
+            serviceType: 1,
+            channelNumber: entry.channel.channelNr ?? 0,
+            serviceName: entry.displayChannelName,
+          );
+      final searchRegs = multiNasneRegs.isNotEmpty
+          ? multiNasneRegs
+          : <RegisteredNasne>[entry.primaryReg];
+      final ownedSchedules = <OwnedRecordSchedule>[
+        for (final r in searchRegs)
+          for (final s
+              in container.read(schedulesProvider(r)).value ??
+                  const <RecordSchedule>[])
+            OwnedRecordSchedule(reg: r, schedule: s),
+      ];
+      final matchedOwned = findMatchingOwnedSchedule(
+        ownedSchedules,
+        resolvedChannel,
+        nextEvent,
+      );
+      showEpgEventDetail(
+        playerContext,
+        reg: entry.primaryReg,
+        channel: resolvedChannel,
+        channelName: entry.displayChannelName,
+        event: nextEvent,
+        existingSchedule: matchedOwned?.schedule,
+        existingScheduleReg: matchedOwned?.reg,
+        reservedNasneName:
+            multiNasneRegs.length > 1 && matchedOwned != null
+            ? nasneDisplayLabel(matchedOwned.reg)
+            : null,
+      );
+    },
     loadLiveChannelMetadata: () async {
       List<Channel> channels = const [];
       Map<int, List<int>> rawLogos = const {};

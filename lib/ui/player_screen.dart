@@ -1188,6 +1188,187 @@ class LiveChannelSwitchPreviewCard extends StatelessWidget {
   }
 }
 
+String _formatDurationHoursMinutes(Duration duration) {
+  final totalMinutes = duration.inMinutes.clamp(0, 99 * 60 + 59);
+  final hours = (totalMinutes ~/ 60).toString().padLeft(2, '0');
+  final minutes = (totalMinutes % 60).toString().padLeft(2, '0');
+  return '($hours時間$minutes分)';
+}
+
+/// Formats `HH:mm-HH:mm (HH時間MM分)` for the torne-style channel switching
+/// interstitial from explicit [start]/[end] timestamps or a `HH:mm–HH:mm` label.
+String? formatLiveSwitchingTimeRange({
+  DateTime? start,
+  DateTime? end,
+  String? fallbackTimeRange,
+}) {
+  if (start != null && end != null && end.isAfter(start)) {
+    final range = '${formatTimeJst(start)}-${formatTimeJst(end)}';
+    return '$range ${_formatDurationHoursMinutes(end.difference(start))}';
+  }
+  final raw = fallbackTimeRange?.trim();
+  if (raw == null || raw.isEmpty) return null;
+  final match = RegExp(
+    r'(\d{1,2}):(\d{2})\s*[-–〜~]\s*(\d{1,2}):(\d{2})',
+  ).firstMatch(raw);
+  if (match == null) return raw;
+  final sh = int.parse(match.group(1)!).clamp(0, 23);
+  final sm = int.parse(match.group(2)!).clamp(0, 59);
+  final eh = int.parse(match.group(3)!).clamp(0, 23);
+  final em = int.parse(match.group(4)!).clamp(0, 59);
+  final startMin = sh * 60 + sm;
+  var endMin = eh * 60 + em;
+  if (endMin <= startMin) endMin += 24 * 60;
+  final shStr = sh.toString().padLeft(2, '0');
+  final smStr = sm.toString().padLeft(2, '0');
+  final ehStr = eh.toString().padLeft(2, '0');
+  final emStr = em.toString().padLeft(2, '0');
+  return '$shStr:$smStr-$ehStr:$emStr '
+      '${_formatDurationHoursMinutes(Duration(minutes: endMin - startMin))}';
+}
+
+/// Snapshot metadata shown on [LiveSwitchingChannelOverlay] while switching channels.
+@immutable
+class LiveSwitchingChannelMeta {
+  const LiveSwitchingChannelMeta({
+    required this.channelName,
+    this.channelNumber,
+    this.channelLogoBytes,
+    this.programTitle,
+    this.timeRangeWithDuration,
+  });
+
+  final String channelName;
+  final String? channelNumber;
+  final Uint8List? channelLogoBytes;
+  final String? programTitle;
+  final String? timeRangeWithDuration;
+}
+
+/// Centered torne-style black channel switching screen showing logo plate,
+/// 3-digit channel number, channel name, programme title, and broadcast duration.
+class LiveSwitchingChannelOverlay extends StatelessWidget {
+  const LiveSwitchingChannelOverlay({super.key, required this.meta});
+
+  final LiveSwitchingChannelMeta meta;
+
+  @override
+  Widget build(BuildContext context) {
+    final compact = MediaQuery.sizeOf(context).width < 520;
+    final hasLogo =
+        meta.channelLogoBytes != null && meta.channelLogoBytes!.isNotEmpty;
+    final hasNumber =
+        meta.channelNumber != null && meta.channelNumber!.trim().isNotEmpty;
+    final hasTitle =
+        meta.programTitle != null && meta.programTitle!.trim().isNotEmpty;
+    final hasTime =
+        meta.timeRangeWithDuration != null &&
+        meta.timeRangeWithDuration!.trim().isNotEmpty;
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 560),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  if (hasLogo) ...[
+                    Container(
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(3),
+                      ),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 3,
+                        vertical: 1.5,
+                      ),
+                      child: SizedBox(
+                        width: 28,
+                        height: 18,
+                        child: Image.memory(
+                          meta.channelLogoBytes!,
+                          fit: BoxFit.contain,
+                          gaplessPlayback: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                  if (hasNumber) ...[
+                    Text(
+                      meta.channelNumber!.trim(),
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                  Flexible(
+                    child: Text(
+                      meta.channelName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (hasTitle) ...[
+                const SizedBox(height: 14),
+                BroadcastTitleLine(
+                  rawTitle: meta.programTitle!,
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: compact ? 18 : 21,
+                    fontWeight: FontWeight.w600,
+                    height: 1.3,
+                  ),
+                  maxLines: 2,
+                  darkSurface: true,
+                  textAlign: TextAlign.center,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                ),
+              ],
+              if (hasTime) ...[
+                const SizedBox(height: 10),
+                Text(
+                  meta.timeRangeWithDuration!,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: Colors.white70,
+                    fontSize: 13,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
+              const SizedBox(height: 20),
+              const SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: Colors.white54,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// High-contrast button style for [PlayerOsdButtonBar] items so D-pad focus is
 /// immediately visible over video playback.
 ButtonStyle osdButtonStyle() {
@@ -3182,6 +3363,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.loadLiveChannelMetadata,
     this.initialAllBandsMiniEpg,
     this.loadAllBandsMiniEpg,
+    this.onShowMiniEpgNextProgramDetail,
     this.onSwitchLiveChannel,
     this.onCheckRecordingConflict,
     this.onStartLiveAntennaMonitor,
@@ -3466,6 +3648,13 @@ class PlayerScreen extends ConsumerStatefulWidget {
   )?
   onPlayNextEpisode;
 
+  final void Function(
+    BuildContext playerContext,
+    LiveChannelSwitchEntry entry,
+    EpgEvent nextEvent,
+  )?
+  onShowMiniEpgNextProgramDetail;
+
   /// Injectable clock for testing same-channel recording notices.
   final DateTime Function()? nowProvider;
 
@@ -3562,6 +3751,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool _userPaused = false;
   bool _reanchorLiveEpochAfterReconnect = false;
   String? _switchingChannelLabel;
+  LiveSwitchingChannelMeta? _switchingChannelMeta;
   Timer? _liveConflictPollTimer;
   DateTime? _livePausedAt;
   bool _liveDelayedByPause = false;
@@ -5170,6 +5360,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     setState(() {
       _switchingChannel = true;
       _switchingChannelLabel = '次の番組（録画タイムシフト）';
+      _switchingChannelMeta = null;
       _error = null;
       _completed = false;
     });
@@ -5235,6 +5426,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _startingNextEpisode = true;
     _suppressResumeReportOnDispose = true;
     _switchingChannelLabel = widget.nextEpisodeTitle ?? '次のエピソード';
+    _switchingChannelMeta = null;
 
     var sessionStopped = false;
     Future<void> stopCurrentSession() async {
@@ -9704,6 +9896,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     unawaited(_executeLiveChannelSwitch(target));
   }
 
+  void _selectMiniEpgNextProgram(
+    LiveChannelSwitchEntry entry,
+    EpgEvent? nextEvent,
+  ) {
+    _closeMiniEpg();
+    final handler = widget.onShowMiniEpgNextProgramDetail;
+    if (nextEvent == null || handler == null) {
+      _showHudMessage(Icons.info_outline, 'この番組の詳細情報はまだありません');
+      return;
+    }
+    handler(context, entry, nextEvent);
+  }
+
   bool get _shouldRenderMiniEpgStrip =>
       _miniEpgOpen ||
       _miniEpgAnimController.status != AnimationStatus.dismissed;
@@ -9757,6 +9962,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         }
       },
       onSelectChannel: _selectMiniEpgChannel,
+      onSelectNextProgram: _selectMiniEpgNextProgram,
       onClose: () => _closeMiniEpg(),
     );
   }
@@ -10315,6 +10521,26 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _switchInFlight = true;
     _dismissChannelPreview();
     _switchingChannelLabel = target.displayChannelName;
+    final resolvedSwitchProgram = resolveLiveSwitchEntryProgram(
+      entry: target,
+      guideEvents: _guideEventsForChannel(target.channel),
+      now: DateTime.now(),
+    );
+    final targetKey = liveServiceKey(target.channel);
+    _switchingChannelMeta = LiveSwitchingChannelMeta(
+      channelName: target.displayChannelName,
+      channelNumber: _liveChannelNumbers[targetKey],
+      channelLogoBytes: _liveChannelLogos[targetKey],
+      programTitle: resolvedSwitchProgram.programTitle,
+      timeRangeWithDuration: formatLiveSwitchingTimeRange(
+        start:
+            resolvedSwitchProgram.event?.start ?? target.channel.programStart,
+        end: resolvedSwitchProgram.event?.end ?? target.channel.programEnd,
+        fallbackTimeRange:
+            resolvedSwitchProgram.broadcastTimeRange ??
+            target.broadcastTimeRange,
+      ),
+    );
 
     var sessionStopped = false;
     Future<void> stopCurrentSession() async {
@@ -10331,6 +10557,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
       if (nextPlayer == null) {
         _switchingChannelLabel = null;
+        _switchingChannelMeta = null;
         return;
       }
       try {
@@ -10343,13 +10570,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _diag(DiagCategory.playback, 'player: live channel switch failed: $e');
       if (!mounted) return;
       if (sessionStopped) {
-        setState(() => _switchingChannel = false);
+        setState(() {
+          _switchingChannel = false;
+          _switchingChannelMeta = null;
+        });
         _setStartError(
           '${target.displayChannelName} への切り替えに失敗しました。',
           allowAfterConflict: true,
         );
       } else {
         _switchingChannelLabel = null;
+        _switchingChannelMeta = null;
         _showCustomCornerNotice('チャンネルを切り替えできませんでした');
       }
     } finally {
@@ -10373,6 +10604,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         ? _effectiveRecordedPosition
         : (widget.initialStart ?? Duration.zero);
     _switchingChannelLabel = nextUseMobile ? 'モバイル画質' : '元画質';
+    _switchingChannelMeta = null;
 
     var sessionStopped = false;
     Future<void> stopCurrentSession() async {
@@ -10439,6 +10671,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _closeOsd();
     _switchingChannelLabel =
         enableChase ? '録画タイムシフト' : '通常Live';
+    _switchingChannelMeta = null;
     _ringLog('chase_toggle', {'enable': enableChase});
 
     var sessionStopped = false;
@@ -11185,7 +11418,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           final entries = _effectiveMiniEpgSnapshot.entries;
           if (entries.isNotEmpty) {
             final idx = _miniEpgFocusedIndex.clamp(0, entries.length - 1);
-            _selectMiniEpgChannel(entries[idx]);
+            final entry = entries[idx];
+            if (_miniEpgSlot == LiveMiniEpgSlot.next) {
+              final key = liveServiceKey(entry.channel);
+              final events =
+                  _effectiveMiniEpgSnapshot.guideEventsByServiceKey[key] ??
+                  const <EpgEvent>[];
+              final nextResolved = resolveLiveNextProgram(
+                guideEvents: events,
+                now: _now(),
+                currentProgramEnd: entry.channel.programEnd,
+              );
+              _selectMiniEpgNextProgram(entry, nextResolved?.event);
+            } else {
+              _selectMiniEpgChannel(entry);
+            }
           } else {
             _closeMiniEpg();
           }
@@ -11722,19 +11969,27 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       child: Scaffold(
         backgroundColor: Colors.black,
         body: _switchingChannel
-            ? Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const CircularProgressIndicator(color: Colors.white),
-                    const SizedBox(height: 16),
-                    Text(
-                      '${_switchingChannelLabel ?? '録画中のチャンネル'}に切り替えています…',
-                      style: const TextStyle(color: Colors.white, fontSize: 16),
-                    ),
-                  ],
-                ),
-              )
+            ? (_switchingChannelMeta != null
+                  ? LiveSwitchingChannelOverlay(
+                      key: const ValueKey('live_switching_channel_overlay'),
+                      meta: _switchingChannelMeta!,
+                    )
+                  : Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const CircularProgressIndicator(color: Colors.white),
+                          const SizedBox(height: 16),
+                          Text(
+                            '${_switchingChannelLabel ?? '録画中のチャンネル'}に切り替えています…',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 16,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ))
             : _error != null
             ? Center(
                 child: SingleChildScrollView(
@@ -13027,19 +13282,24 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               _buildJikkyoOsdStatusRow(),
             ],
             const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: _buildOsdButtonsList(
-                tvMode: false,
-                includeCloseButton: false,
-                includeDetailButton: false,
-                includeTransportButtons: false,
-                includePipButton: false,
-                includeAudioButton: !hideTopRightMappedButtons,
-                includeSubtitleButton: !hideTopRightMappedButtons,
-                includeJikkyoToggleButton: !hideTopRightMappedButtons,
-              ),
+            Builder(
+              builder: (context) {
+                final splitButtons = _buildOsdButtonsList(
+                  tvMode: false,
+                  includeCloseButton: false,
+                  includeDetailButton: false,
+                  includeTransportButtons: false,
+                  includePipButton: false,
+                  includeAudioButton: !hideTopRightMappedButtons,
+                  includeSubtitleButton: !hideTopRightMappedButtons,
+                  includeJikkyoToggleButton: !hideTopRightMappedButtons,
+                  compact: compactWidth,
+                );
+                if (compactWidth) {
+                  return _buildCompactTwoColumnButtonGrid(splitButtons);
+                }
+                return Wrap(spacing: 8, runSpacing: 8, children: splitButtons);
+              },
             ),
             if (portraitDetail != null) ...[
               const SizedBox(height: 16),
@@ -13083,6 +13343,31 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildCompactTwoColumnButtonGrid(List<Widget> buttons) {
+    final rows = <Widget>[];
+    for (var i = 0; i < buttons.length; i += 2) {
+      if (i > 0) rows.add(const SizedBox(height: 8));
+      final left = buttons[i];
+      final right = i + 1 < buttons.length
+          ? buttons[i + 1]
+          : const SizedBox.shrink();
+      rows.add(
+        Row(
+          children: [
+            Expanded(child: left),
+            const SizedBox(width: 8),
+            Expanded(child: right),
+          ],
+        ),
+      );
+    }
+    return Column(
+      key: const ValueKey('touch_split_compact_button_grid'),
+      mainAxisSize: MainAxisSize.min,
+      children: rows,
     );
   }
 
@@ -14973,9 +15258,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final style = compact
         ? osdButtonStyle().copyWith(
             padding: const WidgetStatePropertyAll(
-              EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              EdgeInsets.symmetric(horizontal: 8, vertical: 6),
             ),
-            minimumSize: const WidgetStatePropertyAll(Size(0, 32)),
+            minimumSize: const WidgetStatePropertyAll(Size(0, 34)),
             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
           )
         : osdButtonStyle();
@@ -14988,6 +15273,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       icon: Icon(icon, size: compact ? 16 : 20),
       label: Text(
         label,
+        maxLines: compact ? 1 : null,
+        overflow: compact ? TextOverflow.ellipsis : null,
+        softWrap: compact ? false : null,
         style: compact ? const TextStyle(fontSize: 12) : null,
       ),
     );

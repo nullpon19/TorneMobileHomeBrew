@@ -61,6 +61,7 @@ class LiveMiniEpgStrip extends StatefulWidget {
     required this.onSelectSlot,
     required this.onFocusIndexChanged,
     required this.onSelectChannel,
+    this.onSelectNextProgram,
     required this.onClose,
   });
 
@@ -74,6 +75,8 @@ class LiveMiniEpgStrip extends StatefulWidget {
   final ValueChanged<LiveMiniEpgSlot> onSelectSlot;
   final ValueChanged<int> onFocusIndexChanged;
   final ValueChanged<LiveChannelSwitchEntry> onSelectChannel;
+  final void Function(LiveChannelSwitchEntry entry, EpgEvent? nextEvent)?
+  onSelectNextProgram;
   final VoidCallback onClose;
 
   @override
@@ -340,11 +343,13 @@ class _LiveMiniEpgStripState extends State<LiveMiniEpgStrip> {
                 ],
                 const Spacer(),
                 if (widget.isTvMode)
-                  const Flexible(
+                  Flexible(
                     child: Text(
-                      '◀▶ 選局  ▼ 次 / ▲ 今  決定 切替  戻る 閉じる',
+                      widget.slot == LiveMiniEpgSlot.next
+                          ? '◀▶ 選局  ▲ 今  決定 詳細・予約  戻る 閉じる'
+                          : '◀▶ 選局  ▼ 次 / ▲ 今  決定 切替  戻る 閉じる',
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
+                      style: const TextStyle(
                         color: Colors.white60,
                         fontSize: 11,
                       ),
@@ -441,7 +446,16 @@ class _LiveMiniEpgStripState extends State<LiveMiniEpgStrip> {
                                   : currentResolved.progressFraction,
                               onTap: () {
                                 widget.onFocusIndexChanged(index);
-                                widget.onSelectChannel(entry);
+                                if (isNextSlot) {
+                                  if (widget.onSelectNextProgram != null) {
+                                    widget.onSelectNextProgram!(
+                                      entry,
+                                      nextResolved?.event,
+                                    );
+                                  }
+                                } else {
+                                  widget.onSelectChannel(entry);
+                                }
                               },
                             ),
                           );
@@ -566,9 +580,15 @@ class _MiniEpgCardState extends State<_MiniEpgCard> {
     final dividerColor = isFocused
         ? const Color(0xFF4FC3F7)
         : const Color(0xFF9CCC65);
-    final uniformBgColor = isFocused
-        ? const Color(0xFF0277BD)
-        : (_hovered ? const Color(0xFF2D3340) : const Color(0xFF232832));
+    final hasNextProgramInfo =
+        widget.isNextSlot &&
+        widget.timeRange != null &&
+        widget.timeRange!.isNotEmpty;
+    final uniformBgColor = hasNextProgramInfo
+        ? remainingColor
+        : (isFocused
+              ? const Color(0xFF0277BD)
+              : (_hovered ? const Color(0xFF2D3340) : const Color(0xFF232832)));
     final bodyKey = ValueKey<String>(
       '${widget.isNextSlot ? 'next' : 'now'}|${widget.programTitle}|${widget.timeRange ?? ''}',
     );

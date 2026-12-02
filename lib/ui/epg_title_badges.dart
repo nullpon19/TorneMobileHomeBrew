@@ -261,6 +261,7 @@ class EpgFormattedTitleText extends StatelessWidget {
     required this.parsed,
     this.style,
     this.maxLines = 1,
+    this.textAlign,
     this.inverted = false,
     this.compact = false,
     this.badgeScale = 1.0,
@@ -270,6 +271,7 @@ class EpgFormattedTitleText extends StatelessWidget {
   final ParsedBroadcastTitle parsed;
   final TextStyle? style;
   final int maxLines;
+  final TextAlign? textAlign;
   final bool inverted;
   final bool compact;
   final double badgeScale;
@@ -283,6 +285,7 @@ class EpgFormattedTitleText extends StatelessWidget {
         parsed.cleanTitle,
         style: style,
         maxLines: maxLines,
+        textAlign: textAlign,
         overflow: TextOverflow.ellipsis,
       );
     }
@@ -321,6 +324,7 @@ class EpgFormattedTitleText extends StatelessWidget {
         ],
       ),
       maxLines: maxLines,
+      textAlign: textAlign,
       overflow: TextOverflow.ellipsis,
     );
   }
@@ -335,6 +339,8 @@ class BroadcastTitleLine extends StatelessWidget {
     required this.rawTitle,
     this.style,
     this.maxLines = 1,
+    this.textAlign,
+    this.mainAxisAlignment = MainAxisAlignment.start,
     this.darkSurface = false,
     this.inverted = false,
     this.badgeScale = 1.05,
@@ -345,6 +351,8 @@ class BroadcastTitleLine extends StatelessWidget {
   final String rawTitle;
   final TextStyle? style;
   final int maxLines;
+  final TextAlign? textAlign;
+  final MainAxisAlignment mainAxisAlignment;
   final bool darkSurface;
   final bool inverted;
   final double badgeScale;
@@ -363,12 +371,17 @@ class BroadcastTitleLine extends StatelessWidget {
         parsed: parsed,
         style: style,
         maxLines: maxLines,
+        textAlign: textAlign,
         inverted: inverted,
         badgeScale: inlineScale,
         highlightQuery: highlightQuery,
       );
     }
     return Row(
+      mainAxisAlignment: mainAxisAlignment,
+      mainAxisSize: mainAxisAlignment == MainAxisAlignment.center
+          ? MainAxisSize.min
+          : MainAxisSize.max,
       crossAxisAlignment: maxLines == 1
           ? CrossAxisAlignment.center
           : CrossAxisAlignment.start,
@@ -378,6 +391,7 @@ class BroadcastTitleLine extends StatelessWidget {
             parsed: parsed,
             style: style,
             maxLines: maxLines,
+            textAlign: textAlign,
             inverted: inverted,
             badgeScale: inlineScale,
             highlightQuery: highlightQuery,

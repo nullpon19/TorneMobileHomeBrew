@@ -46,12 +46,14 @@ class ResolvedLiveSwitchProgram {
     this.broadcastTimeRange,
     required this.isStale,
     this.progressFraction,
+    this.event,
   });
 
   final String programTitle;
   final String? broadcastTimeRange;
   final bool isStale;
   final double? progressFraction;
+  final EpgEvent? event;
 }
 
 /// Computes elapsed progress fraction in `[0.0, 1.0]` for `[start, end]` at
@@ -110,6 +112,7 @@ ResolvedLiveSwitchProgram resolveLiveSwitchEntryProgram({
         end: currentEv.end,
         now: now,
       ),
+      event: currentEv,
     );
   }
 
@@ -150,6 +153,7 @@ ResolvedLiveSwitchProgram? resolveLiveNextProgram({
               '${formatTimeJst(ev.start)}–${formatTimeJst(ev.end)}',
           isStale: false,
           progressFraction: 0.0,
+          event: ev,
         );
       }
       if (fallbackAfterCurrent == null && ev.start.isAfter(currentEv.start)) {
@@ -163,6 +167,7 @@ ResolvedLiveSwitchProgram? resolveLiveNextProgram({
               '${formatTimeJst(ev.start)}–${formatTimeJst(ev.end)}',
           isStale: false,
           progressFraction: 0.0,
+          event: ev,
         );
       }
     } else if (ev.start.isAfter(now)) {
@@ -172,6 +177,7 @@ ResolvedLiveSwitchProgram? resolveLiveNextProgram({
             '${formatTimeJst(ev.start)}–${formatTimeJst(ev.end)}',
         isStale: false,
         progressFraction: 0.0,
+        event: ev,
       );
     }
   }
@@ -183,6 +189,7 @@ ResolvedLiveSwitchProgram? resolveLiveNextProgram({
         '${formatTimeJst(fallback.start)}–${formatTimeJst(fallback.end)}',
     isStale: false,
     progressFraction: 0.0,
+    event: fallback,
   );
 }
 

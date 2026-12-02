@@ -4,12 +4,22 @@ on:
   push:
     branches: [multiplatform]
   workflow_dispatch:
+    inputs:
+      targets:
+        description: 'Build targets (all or windows_only)'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - windows_only
 
 permissions:
   contents: write
 
 jobs:
   android:
+    if: github.event_name != 'workflow_dispatch' || inputs.targets != 'windows_only'
     name: Android / Fire TV APK
     runs-on: ubuntu-latest
     outputs:
@@ -59,6 +69,7 @@ jobs:
           if-no-files-found: error
 
   apple:
+    if: github.event_name != 'workflow_dispatch' || inputs.targets != 'windows_only'
     name: Apple (iOS / iPadOS & macOS)
     runs-on: macos-15
     steps:
@@ -161,6 +172,7 @@ jobs:
           if-no-files-found: error
 
   release:
+    if: github.event_name != 'workflow_dispatch' || inputs.targets != 'windows_only'
     name: Rolling Prerelease (multiplatform-dev)
     needs: [android, apple, windows]
     runs-on: ubuntu-latest
