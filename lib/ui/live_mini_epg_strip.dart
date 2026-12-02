@@ -1,8 +1,8 @@
 /// torne-style horizontal all-channel Now/Next mini-EPG strip for live TV.
 library;
 
-import 'dart:typed_data';
-
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app/bs_epg_providers.dart';
@@ -82,10 +82,97 @@ class LiveMiniEpgStrip extends StatefulWidget {
 
 class _LiveMiniEpgStripState extends State<LiveMiniEpgStrip> {
   final ScrollController _scrollController = ScrollController();
+  double _wheelAccumDy = 0.0;
+  Duration? _lastWheelEventAt;
+  Duration? _lastSlotSwitchAt;
+  double _verticalDragDy = 0.0;
+  bool _verticalSwipeHandled = false;
 
   double get _cardWidth => widget.compact ? 148.0 : 164.0;
   double get _cardSpacing => 8.0;
   double get _itemExtent => _cardWidth + _cardSpacing;
+
+  void _switchSlot(LiveMiniEpgSlot nextSlot) {
+    if (widget.slot != nextSlot) {
+      widget.onSelectSlot(nextSlot);
+    }
+  }
+
+  void _handlePointerSignal(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent) return;
+    final dx = event.scrollDelta.dx;
+    final dy = event.scrollDelta.dy;
+    final shiftPressed = HardwareKeyboard.instance.isShiftPressed;
+
+    if ((shiftPressed && dy != 0) || dx.abs() > dy.abs()) {
+      final delta = dx.abs() >= dy.abs() ? dx : dy;
+      if (delta != 0 && _scrollController.hasClients) {
+        final pos = _scrollController.position;
+        final target = (_scrollController.offset + delta)
+            .clamp(pos.minScrollExtent, pos.maxScrollExtent)
+            .toDouble();
+        _scrollController.jumpTo(target);
+      }
+      return;
+    }
+
+    if (dy == 0) return;
+    final ts = event.timeStamp;
+    if (_lastSlotSwitchAt != null &&
+        ts >= _lastSlotSwitchAt! &&
+        ts - _lastSlotSwitchAt! < const Duration(milliseconds: 220)) {
+      _wheelAccumDy = 0.0;
+      _lastWheelEventAt = ts;
+      return;
+    }
+    if (_lastWheelEventAt != null &&
+        ts >= _lastWheelEventAt! &&
+        ts - _lastWheelEventAt! > const Duration(milliseconds: 300)) {
+      _wheelAccumDy = 0.0;
+    }
+    if (_wheelAccumDy != 0 && _wheelAccumDy.sign != dy.sign) {
+      _wheelAccumDy = 0.0;
+    }
+    _lastWheelEventAt = ts;
+    _wheelAccumDy += dy;
+
+    if (_wheelAccumDy >= 24.0) {
+      _wheelAccumDy = 0.0;
+      _lastSlotSwitchAt = ts;
+      _switchSlot(LiveMiniEpgSlot.next);
+    } else if (_wheelAccumDy <= -24.0) {
+      _wheelAccumDy = 0.0;
+      _lastSlotSwitchAt = ts;
+      _switchSlot(LiveMiniEpgSlot.now);
+    }
+  }
+
+  void _handleVerticalDragStart(DragStartDetails details) {
+    _verticalDragDy = 0.0;
+    _verticalSwipeHandled = false;
+  }
+
+  void _handleVerticalDragUpdate(DragUpdateDetails details) {
+    if (_verticalSwipeHandled) return;
+    _verticalDragDy += details.delta.dy;
+    if (_verticalDragDy <= -24.0) {
+      _verticalSwipeHandled = true;
+      _switchSlot(LiveMiniEpgSlot.next);
+    } else if (_verticalDragDy >= 24.0) {
+      _verticalSwipeHandled = true;
+      _switchSlot(LiveMiniEpgSlot.now);
+    }
+  }
+
+  void _handleVerticalDragEnd(DragEndDetails details) {
+    if (_verticalSwipeHandled) return;
+    final vy = details.primaryVelocity ?? 0.0;
+    if (vy < -200.0) {
+      _switchSlot(LiveMiniEpgSlot.next);
+    } else if (vy > 200.0) {
+      _switchSlot(LiveMiniEpgSlot.now);
+    }
+  }
 
   @override
   void initState() {
@@ -96,8 +183,7 @@ class _LiveMiniEpgStripState extends State<LiveMiniEpgStrip> {
   @override
   void didUpdateWidget(covariant LiveMiniEpgStrip oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.focusedIndex != widget.focusedIndex ||
-        oldWidget.snapshot.entries.length != widget.snapshot.entries.length) {
+    if (oldWidget.focusedIndex != widget.focusedIndex) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _ensureFocusedVisible());
     }
   }
@@ -140,10 +226,19 @@ class _LiveMiniEpgStripState extends State<LiveMiniEpgStrip> {
     final focusedBandLabel = focusedIdx >= 0
         ? liveBandShortLabel(entries[focusedIdx].channel.bandId)
         : '';
-    return Material(
-      key: const ValueKey('live_mini_epg_strip'),
-      color: const Color(0xEC0C1018),
-      child: Container(
+    return MouseRegion(
+      opaque: true,
+      child: Listener(
+        onPointerSignal: _handlePointerSignal,
+        child: GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onVerticalDragStart: _handleVerticalDragStart,
+          onVerticalDragUpdate: _handleVerticalDragUpdate,
+          onVerticalDragEnd: _handleVerticalDragEnd,
+          child: Material(
+            key: const ValueKey('live_mini_epg_strip'),
+            color: const Color(0xEC0C1018),
+            child: Container(
         decoration: const BoxDecoration(
           border: Border(
             top: BorderSide(color: Colors.white24, width: 1),
@@ -247,7 +342,7 @@ class _LiveMiniEpgStripState extends State<LiveMiniEpgStrip> {
                 if (widget.isTvMode)
                   const Flexible(
                     child: Text(
-                      '◀▶ 選局  ▲▼ 今/次  決定 切替  戻る 閉じる',
+                      '◀▶ 選局  ▼ 次 / ▲ 今  決定 切替  戻る 閉じる',
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         color: Colors.white60,
@@ -277,74 +372,89 @@ class _LiveMiniEpgStripState extends State<LiveMiniEpgStrip> {
                         style: TextStyle(color: Colors.white70, fontSize: 12),
                       ),
                     )
-                  : ListView.builder(
-                      controller: _scrollController,
-                      scrollDirection: Axis.horizontal,
-                      itemCount: entries.length,
-                      itemBuilder: (context, index) {
-                        final entry = entries[index];
-                        final serviceKey = liveServiceKey(entry.channel);
-                        final events =
-                            widget.snapshot.guideEventsByServiceKey[serviceKey] ??
-                            const <EpgEvent>[];
-                        final isCurrentChannel =
-                            widget.currentServiceKey == serviceKey;
-                        final isFocused = index == focusedIdx;
-                        final isNextSlot = widget.slot == LiveMiniEpgSlot.next;
-                        final currentResolved = resolveLiveSwitchEntryProgram(
-                          entry: entry,
-                          guideEvents: events,
-                          now: widget.now,
-                        );
-                        final nextResolved = isNextSlot
-                            ? resolveLiveNextProgram(
-                                guideEvents: events,
-                                now: widget.now,
-                                currentProgramEnd: entry.channel.programEnd,
-                              )
-                            : null;
-                        final bandTag = liveBandShortLabel(entry.channel.bandId);
-                        return Padding(
-                          padding: EdgeInsets.only(
-                            right: index == entries.length - 1 ? 0 : _cardSpacing,
-                          ),
-                          child: _MiniEpgCard(
-                            key: ValueKey('live_mini_epg_card_$serviceKey'),
-                            width: _cardWidth,
-                            compact: widget.compact,
+                  : ScrollConfiguration(
+                      behavior: ScrollConfiguration.of(context).copyWith(
+                        dragDevices: const <PointerDeviceKind>{
+                          PointerDeviceKind.touch,
+                          PointerDeviceKind.mouse,
+                          PointerDeviceKind.trackpad,
+                          PointerDeviceKind.stylus,
+                          PointerDeviceKind.invertedStylus,
+                          PointerDeviceKind.unknown,
+                        },
+                      ),
+                      child: ListView.builder(
+                        controller: _scrollController,
+                        scrollDirection: Axis.horizontal,
+                        itemCount: entries.length,
+                        itemBuilder: (context, index) {
+                          final entry = entries[index];
+                          final serviceKey = liveServiceKey(entry.channel);
+                          final events =
+                              widget.snapshot.guideEventsByServiceKey[serviceKey] ??
+                              const <EpgEvent>[];
+                          final isCurrentChannel =
+                              widget.currentServiceKey == serviceKey;
+                          final isFocused = index == focusedIdx;
+                          final isNextSlot = widget.slot == LiveMiniEpgSlot.next;
+                          final currentResolved = resolveLiveSwitchEntryProgram(
                             entry: entry,
-                            bandTag: bandTag,
-                            channelNumber:
-                                widget.snapshot.channelNumbers[serviceKey],
-                            logoBytes: widget.snapshot.channelLogos[serviceKey],
-                            isCurrentChannel: isCurrentChannel,
-                            isFocused: isFocused,
-                            isNextSlot: isNextSlot,
-                            programTitle: isNextSlot
-                                ? (nextResolved?.programTitle ??
-                                      (events.isEmpty &&
-                                              widget.snapshot.loadingOtherBands
-                                          ? '読み込み中…'
-                                          : '番組情報なし'))
-                                : currentResolved.programTitle,
-                            timeRange: isNextSlot
-                                ? nextResolved?.broadcastTimeRange
-                                : currentResolved.broadcastTimeRange,
-                            progressFraction: isNextSlot
-                                ? null
-                                : currentResolved.progressFraction,
-                            onTap: () {
-                              widget.onFocusIndexChanged(index);
-                              widget.onSelectChannel(entry);
-                            },
-                          ),
-                        );
-                      },
+                            guideEvents: events,
+                            now: widget.now,
+                          );
+                          final nextResolved = isNextSlot
+                              ? resolveLiveNextProgram(
+                                  guideEvents: events,
+                                  now: widget.now,
+                                  currentProgramEnd: entry.channel.programEnd,
+                                )
+                              : null;
+                          final bandTag = liveBandShortLabel(entry.channel.bandId);
+                          return Padding(
+                            padding: EdgeInsets.only(
+                              right: index == entries.length - 1 ? 0 : _cardSpacing,
+                            ),
+                            child: _MiniEpgCard(
+                              key: ValueKey('live_mini_epg_card_$serviceKey'),
+                              width: _cardWidth,
+                              compact: widget.compact,
+                              entry: entry,
+                              bandTag: bandTag,
+                              channelNumber:
+                                  widget.snapshot.channelNumbers[serviceKey],
+                              logoBytes: widget.snapshot.channelLogos[serviceKey],
+                              isCurrentChannel: isCurrentChannel,
+                              isFocused: isFocused,
+                              isNextSlot: isNextSlot,
+                              programTitle: isNextSlot
+                                  ? (nextResolved?.programTitle ??
+                                        (events.isEmpty &&
+                                                widget.snapshot.loadingOtherBands
+                                            ? '読み込み中…'
+                                            : '番組情報なし'))
+                                  : currentResolved.programTitle,
+                              timeRange: isNextSlot
+                                  ? nextResolved?.broadcastTimeRange
+                                  : currentResolved.broadcastTimeRange,
+                              progressFraction: isNextSlot
+                                  ? null
+                                  : currentResolved.progressFraction,
+                              onTap: () {
+                                widget.onFocusIndexChanged(index);
+                                widget.onSelectChannel(entry);
+                              },
+                            ),
+                          );
+                        },
+                      ),
                     ),
             ),
           ],
         ),
       ),
+    ),
+    ),
+    ),
     );
   }
 }
@@ -390,7 +500,7 @@ class _SlotPill extends StatelessWidget {
   }
 }
 
-class _MiniEpgCard extends StatelessWidget {
+class _MiniEpgCard extends StatefulWidget {
   const _MiniEpgCard({
     super.key,
     required this.width,
@@ -423,40 +533,54 @@ class _MiniEpgCard extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_MiniEpgCard> createState() => _MiniEpgCardState();
+}
+
+class _MiniEpgCardState extends State<_MiniEpgCard> {
+  bool _hovered = false;
+
+  @override
   Widget build(BuildContext context) {
+    final isFocused = widget.isFocused;
+    final isCurrentChannel = widget.isCurrentChannel;
+    final highlighted = isFocused || _hovered;
     final borderRadius = BorderRadius.circular(8);
     final elapsedColor = isFocused
         ? const Color(0xFF1A4B63)
-        : const Color(0xFF2B313B);
+        : (_hovered ? const Color(0xFF343B47) : const Color(0xFF2B313B));
     final remainingColor = isFocused
         ? const Color(0xFF0288D1)
-        : const Color(0xFF557A2D);
+        : (_hovered ? const Color(0xFF648F36) : const Color(0xFF557A2D));
     final dividerColor = isFocused
         ? const Color(0xFF4FC3F7)
         : const Color(0xFF9CCC65);
     final uniformBgColor = isFocused
         ? const Color(0xFF0277BD)
-        : const Color(0xFF232832);
+        : (_hovered ? const Color(0xFF2D3340) : const Color(0xFF232832));
     return SizedBox(
-      width: width,
+      width: widget.width,
       child: GestureDetector(
-        onTap: onTap,
+        onTap: widget.onTap,
         child: MouseRegion(
           cursor: SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
           child: Container(
             decoration: BoxDecoration(
               borderRadius: borderRadius,
               border: Border.all(
                 color: isFocused
                     ? Colors.cyanAccent
-                    : (isCurrentChannel
-                          ? Colors.lightBlueAccent.withValues(alpha: 0.55)
-                          : Colors.white24),
-                width: isFocused ? 2.0 : 1.0,
+                    : (_hovered
+                          ? Colors.lightBlueAccent
+                          : (isCurrentChannel
+                                ? Colors.lightBlueAccent.withValues(alpha: 0.55)
+                                : Colors.white24)),
+                width: highlighted ? 2.0 : 1.0,
               ),
             ),
             child: ClipRRect(
-              borderRadius: BorderRadius.circular(isFocused ? 6.0 : 7.0),
+              borderRadius: BorderRadius.circular(highlighted ? 6.0 : 7.0),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -470,18 +594,18 @@ class _MiniEpgCard extends StatelessWidget {
                     ),
                     child: Row(
                       children: [
-                        if (logoBytes != null) ...[
+                        if (widget.logoBytes != null) ...[
                           ChannelLogoPlate(
-                            bytes: logoBytes!,
+                            bytes: widget.logoBytes!,
                             width: 24,
                             height: 14,
                             darkSurface: true,
                           ),
                           const SizedBox(width: 4),
                         ],
-                        if (channelNumber != null) ...[
+                        if (widget.channelNumber != null) ...[
                           ChannelNumberBadge(
-                            label: channelNumber!,
+                            label: widget.channelNumber!,
                             darkSurface: true,
                             compact: true,
                           ),
@@ -489,20 +613,20 @@ class _MiniEpgCard extends StatelessWidget {
                         ],
                         Expanded(
                           child: Text(
-                            entry.displayChannelName,
+                            widget.entry.displayChannelName,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               color: Colors.white,
-                              fontSize: compact ? 10.5 : 11,
+                              fontSize: widget.compact ? 10.5 : 11,
                               fontWeight: FontWeight.w700,
                             ),
                           ),
                         ),
-                        if (bandTag.isNotEmpty) ...[
+                        if (widget.bandTag.isNotEmpty) ...[
                           const SizedBox(width: 3),
                           Text(
-                            bandTag,
+                            widget.bandTag,
                             style: const TextStyle(
                               color: Colors.white54,
                               fontSize: 9,
@@ -527,12 +651,12 @@ class _MiniEpgCard extends StatelessWidget {
                   Expanded(
                     child: Stack(
                       children: [
-                        if (progressFraction != null)
+                        if (widget.progressFraction != null)
                           Positioned.fill(
                             child: LayoutBuilder(
                               builder: (context, constraints) {
                                 final h = constraints.maxHeight;
-                                final p = progressFraction!
+                                final p = widget.progressFraction!
                                     .clamp(0.0, 1.0)
                                     .toDouble();
                                 final elapsedH = h * p;
@@ -576,14 +700,16 @@ class _MiniEpgCard extends StatelessWidget {
                             children: [
                               Expanded(
                                 child: BroadcastTitleLine(
-                                  rawTitle: programTitle,
+                                  rawTitle: widget.programTitle,
                                   maxLines: 3,
                                   darkSurface: true,
                                   style: TextStyle(
-                                    color: isNextSlot && timeRange == null
+                                    color:
+                                        widget.isNextSlot &&
+                                            widget.timeRange == null
                                         ? Colors.white60
                                         : Colors.white,
-                                    fontSize: compact ? 11 : 11.5,
+                                    fontSize: widget.compact ? 11 : 11.5,
                                     fontWeight: isFocused
                                         ? FontWeight.w700
                                         : FontWeight.w500,
@@ -591,9 +717,10 @@ class _MiniEpgCard extends StatelessWidget {
                                   ),
                                 ),
                               ),
-                              if (timeRange != null && timeRange!.isNotEmpty)
+                              if (widget.timeRange != null &&
+                                  widget.timeRange!.isNotEmpty)
                                 Text(
-                                  timeRange!,
+                                  widget.timeRange!,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(

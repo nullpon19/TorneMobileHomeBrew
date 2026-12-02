@@ -882,10 +882,6 @@ class LiveChannelSwitchPreviewCard extends StatelessWidget {
                                               ),
                                               remainingBase,
                                             );
-                                            final lineColor = accentColor
-                                                .withValues(
-                                                  alpha: isDark ? 0.55 : 0.35,
-                                                );
                                             return Stack(
                                               key: ValueKey(
                                                 isNext
@@ -911,16 +907,6 @@ class LiveChannelSwitchPreviewCard extends StatelessWidget {
                                                     color: remainingColor,
                                                   ),
                                                 ),
-                                                if (p > 0.01 && p < 0.99)
-                                                  Positioned(
-                                                    top: elapsedH,
-                                                    left: 0,
-                                                    right: 0,
-                                                    height: 1,
-                                                    child: ColoredBox(
-                                                      color: lineColor,
-                                                    ),
-                                                  ),
                                               ],
                                             );
                                           },
@@ -8960,7 +8946,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   void _onDesktopHover() {
-    if (!_uiMode.isDesktop || _detailOpen || _interrupted || _error != null) {
+    if (!_uiMode.isDesktop ||
+        _detailOpen ||
+        _miniEpgOpen ||
+        _interrupted ||
+        _error != null) {
       return;
     }
     if (!_osdOpen) {
@@ -10834,13 +10824,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         return KeyEventResult.handled;
       }
       if (event is KeyDownEvent) {
-        if (key == LogicalKeyboardKey.arrowUp ||
-            key == LogicalKeyboardKey.arrowDown) {
-          setState(() {
-            _miniEpgSlot = _miniEpgSlot == LiveMiniEpgSlot.now
-                ? LiveMiniEpgSlot.next
-                : LiveMiniEpgSlot.now;
-          });
+        if (key == LogicalKeyboardKey.arrowDown) {
+          if (_miniEpgSlot != LiveMiniEpgSlot.next) {
+            setState(() => _miniEpgSlot = LiveMiniEpgSlot.next);
+          }
+          return KeyEventResult.handled;
+        }
+        if (key == LogicalKeyboardKey.arrowUp) {
+          if (_miniEpgSlot != LiveMiniEpgSlot.now) {
+            setState(() => _miniEpgSlot = LiveMiniEpgSlot.now);
+          }
           return KeyEventResult.handled;
         }
         if (key == LogicalKeyboardKey.select ||
@@ -11688,7 +11681,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   onHover: uiMode.isDesktop ? (_) => _onDesktopHover() : null,
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
-                    onTap: _toggleOsd,
+                    onTap: _miniEpgOpen ? () => _closeMiniEpg() : _toggleOsd,
                     onDoubleTap: uiMode.isDesktop
                         ? () => unawaited(_toggleDesktopFullscreen())
                         : null,

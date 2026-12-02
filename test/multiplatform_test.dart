@@ -1675,6 +1675,126 @@ void main() {
         expect(liveSrc, contains('_loadAllBandsMiniEpgSnapshot'));
         expect(liveSrc, contains('initialAllBandsMiniEpg:'));
         expect(liveSrc, contains('loadAllBandsMiniEpg:'));
+
+        final hoverStart = playerSrc.indexOf('void _onDesktopHover()');
+        final hoverSnippet = playerSrc.substring(hoverStart, hoverStart + 180);
+        expect(hoverSnippet, contains('_miniEpgOpen'));
+
+        final cardStart = playerSrc.indexOf('class LiveChannelSwitchPreviewCard');
+        final cardEnd = playerSrc.indexOf('class ', cardStart + 40);
+        final cardSrc = playerSrc.substring(cardStart, cardEnd);
+        expect(cardSrc, isNot(contains('lineColor')));
+      },
+    );
+
+    testWidgets(
+      'LiveMiniEpgStrip supports touch vertical swipe, wheel Now/Next toggle, and horizontal scroll',
+      (tester) async {
+        tester.view.physicalSize = const Size(400, 300);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        const reg = RegisteredNasne(
+          host: '192.0.2.1',
+          udn: 'uuid:test',
+          friendlyName: 'nasne',
+          macAddr: '00:11:22:33:44:55',
+        );
+        final entries = [
+          for (var i = 0; i < 6; i++)
+            LiveChannelSwitchEntry(
+              channel: LiveChannel(
+                id: 'ch_$i',
+                bandId: '0/video/LiveTuner/DTTB',
+                networkId: 1,
+                transportStreamId: 1,
+                serviceId: 100 + i,
+                channelName: 'チャンネル$i',
+                programTitle: '番組$i',
+              ),
+              primaryReg: reg,
+            ),
+        ];
+        final snap = LiveMiniEpgSnapshot(entries: entries);
+        var slot = LiveMiniEpgSlot.now;
+
+        await tester.pumpWidget(
+          StatefulBuilder(
+            builder: (context, setState) => MaterialApp(
+              home: Scaffold(
+                backgroundColor: Colors.black,
+                body: Align(
+                  alignment: Alignment.bottomCenter,
+                  child: LiveMiniEpgStrip(
+                    snapshot: snap,
+                    currentServiceKey: liveServiceKey(entries.first.channel),
+                    focusedIndex: 0,
+                    slot: slot,
+                    now: DateTime.utc(2026, 12, 2, 9, 0),
+                    isTvMode: false,
+                    onSelectSlot: (next) => setState(() => slot = next),
+                    onFocusIndexChanged: (_) {},
+                    onSelectChannel: (_) {},
+                    onClose: () {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        final stripFinder = find.byKey(const ValueKey('live_mini_epg_strip'));
+        final center = tester.getCenter(stripFinder);
+
+        // Swipe up -> 次, swipe down -> 今.
+        await tester.drag(stripFinder, const Offset(0, -60));
+        await tester.pump();
+        expect(slot, LiveMiniEpgSlot.next);
+
+        await tester.drag(stripFinder, const Offset(0, 60));
+        await tester.pump();
+        expect(slot, LiveMiniEpgSlot.now);
+
+        // Desktop vertical scroll (+dy switches to 次; after cooldown -dy returns to 今).
+        await tester.sendEventToBinding(
+          PointerScrollEvent(
+            timeStamp: const Duration(milliseconds: 100),
+            position: center,
+            scrollDelta: const Offset(0, 40),
+          ),
+        );
+        await tester.pump();
+        expect(slot, LiveMiniEpgSlot.next);
+
+        await tester.sendEventToBinding(
+          PointerScrollEvent(
+            timeStamp: const Duration(milliseconds: 400),
+            position: center,
+            scrollDelta: const Offset(0, -40),
+          ),
+        );
+        await tester.pump();
+        expect(slot, LiveMiniEpgSlot.now);
+
+        // Horizontal scroll advances ListView offset.
+        final listViewFinder = find.byType(ListView);
+        final scrollableState = tester.state<ScrollableState>(
+          find.descendant(
+            of: listViewFinder,
+            matching: find.byType(Scrollable),
+          ),
+        );
+        expect(scrollableState.position.pixels, 0.0);
+        await tester.sendEventToBinding(
+          PointerScrollEvent(
+            timeStamp: const Duration(milliseconds: 700),
+            position: center,
+            scrollDelta: const Offset(80, 0),
+          ),
+        );
+        await tester.pump();
+        expect(scrollableState.position.pixels, greaterThan(0.0));
       },
     );
   });
