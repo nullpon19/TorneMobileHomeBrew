@@ -100,6 +100,7 @@ class PipController {
     int? mpvHandle,
     bool? isPlaying,
     bool? isLive,
+    String? hwdec,
   }) async {
     if (_isSupportedOverride == false ||
         (_isSupportedOverride == null && !_hasPlatformImplementation)) {
@@ -112,8 +113,25 @@ class PipController {
             'mpvHandle': ?mpvHandle,
             'isPlaying': ?isPlaying,
             'isLive': ?isLive,
+            'hwdec': ?hwdec,
           }) ??
           false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Reports whether the most recent iOS [enterPip] call failed because the
+  /// underlying mpv render context was still held by the previous renderer.
+  Future<bool> wasLastStartContextBusy() async {
+    if (_isSupportedOverride == false ||
+        (_isSupportedOverride == null && !_hasPlatformImplementation)) {
+      return false;
+    }
+    try {
+      return await _channel.invokeMethod<bool>('lastStartContextBusy') ?? false;
     } on MissingPluginException {
       return false;
     } on PlatformException {

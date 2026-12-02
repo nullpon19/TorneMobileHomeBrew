@@ -3658,6 +3658,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   Timer? _touchPortraitOverlayTimer;
   double _touchSwipeStartX = 0.0;
   double _touchSwipeDeltaX = 0.0;
+  double _touchSwipeDeltaY = 0.0;
   bool? _touchFullscreenOverride;
   bool? _lastPhysicalLandscape;
   bool? _lastAppliedImmersive;
@@ -8767,6 +8768,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         } else {
           await platform.setProperty('hwdec', 'auto-copy');
         }
+        await platform.setProperty('vid', 'auto');
       }
       await _mediaKitVideoChannel.invokeMethod<void>('VideoOutputManager.Create', {
         'handle': handle.toString(),
@@ -8804,30 +8806,48 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       try {
         final handle = await _player.handle;
         final platform = _player.platform;
+        final pipHwdec = _hwdecMode == VideoHwdecMode.software
+            ? 'no'
+            : 'auto-copy';
+        // Stop video decoding into TextureHW first (while keeping audio alive)
+        // so its Worker queue drains cleanly before VideoOutputManager.Dispose.
         if (platform is NativePlayer) {
-          await platform.setProperty(
-            'hwdec',
-            _hwdecMode == VideoHwdecMode.software ? 'no' : 'auto-copy',
-          );
+          await platform.setProperty('vid', 'no');
         }
         setState(() => _iosVideoOutputDetached = true);
         await WidgetsBinding.instance.endOfFrame;
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await Future<void>.delayed(const Duration(milliseconds: 120));
         if (!mounted) return;
         await _mediaKitVideoChannel.invokeMethod<void>(
           'VideoOutputManager.Dispose',
           {'handle': handle.toString()},
         );
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        if (!mounted) return;
         final entered = await _pipController.enterPip(
           aspectWidth: 16,
           aspectHeight: 9,
           mpvHandle: handle,
           isPlaying: _playingNow,
           isLive: widget.live,
+          hwdec: pipHwdec,
         );
         if (!mounted) return;
         if (!entered) {
-          await _reattachIosVideoOutput();
+          final contextBusy = await _pipController.wasLastStartContextBusy();
+          if (contextBusy) {
+            // The previous GL TextureHW still owns mpv_render_context; never
+            // call VideoOutputManager.Create again or MPVHelpers.checkError
+            // will terminate the app. Resume vid on the existing output.
+            if (platform is NativePlayer) {
+              await platform.setProperty('vid', 'auto');
+            }
+            if (mounted) {
+              setState(() => _iosVideoOutputDetached = false);
+            }
+          } else {
+            await _reattachIosVideoOutput();
+          }
           if (!mounted) return;
           _showHudMessage(
             Icons.picture_in_picture_alt,
@@ -8838,7 +8858,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         setState(() => _inPipMode = true);
       } catch (e) {
         _diag(DiagCategory.playback, 'player: iOS PiP start failed: $e');
-        await _reattachIosVideoOutput();
+        final contextBusy = await _pipController.wasLastStartContextBusy();
+        if (contextBusy) {
+          final platform = _player.platform;
+          if (platform is NativePlayer) {
+            await platform.setProperty('vid', 'auto');
+          }
+          if (mounted) {
+            setState(() => _iosVideoOutputDetached = false);
+          }
+        } else {
+          await _reattachIosVideoOutput();
+        }
         if (!mounted) return;
         _showHudMessage(
           Icons.picture_in_picture_alt,
@@ -11710,6 +11741,43 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                             if (dir != null) _handleTouchHorizontalSwipe(dir);
                           }
                         : null,
+                    onVerticalDragStart:
+                        uiMode.isTouch &&
+                            _canOpenMiniEpg &&
+                            !_miniEpgOpen &&
+                            !_detailOpen &&
+                            !_interrupted &&
+                            _error == null &&
+                            !_switchingChannel
+                        ? (_) => _touchSwipeDeltaY = 0.0
+                        : null,
+                    onVerticalDragUpdate:
+                        uiMode.isTouch &&
+                            _canOpenMiniEpg &&
+                            !_miniEpgOpen &&
+                            !_detailOpen &&
+                            !_interrupted &&
+                            _error == null &&
+                            !_switchingChannel
+                        ? (details) => _touchSwipeDeltaY += details.delta.dy
+                        : null,
+                    onVerticalDragEnd:
+                        uiMode.isTouch &&
+                            _canOpenMiniEpg &&
+                            !_miniEpgOpen &&
+                            !_detailOpen &&
+                            !_interrupted &&
+                            _error == null &&
+                            !_switchingChannel
+                        ? (details) {
+                            if (isTouchSwipeUpToOpenMiniEpg(
+                              dragDeltaY: _touchSwipeDeltaY,
+                              primaryVelocity: details.primaryVelocity,
+                            )) {
+                              _openMiniEpg();
+                            }
+                          }
+                        : null,
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
@@ -12266,7 +12334,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             child: LayoutBuilder(
         builder: (context, constraints) => GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: _toggleTouchPortraitOverlay,
+          onTap: _miniEpgOpen
+              ? () => _closeMiniEpg()
+              : _toggleTouchPortraitOverlay,
           onHorizontalDragStart: canSwipeChannels
               ? (details) {
                   _touchSwipeStartX = details.localPosition.dx;
@@ -12287,6 +12357,22 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                     viewportWidth: constraints.maxWidth,
                   );
                   if (dir != null) _handleTouchHorizontalSwipe(dir);
+                }
+              : null,
+          onVerticalDragStart: _canOpenMiniEpg && !_miniEpgOpen
+              ? (_) => _touchSwipeDeltaY = 0.0
+              : null,
+          onVerticalDragUpdate: _canOpenMiniEpg && !_miniEpgOpen
+              ? (details) => _touchSwipeDeltaY += details.delta.dy
+              : null,
+          onVerticalDragEnd: _canOpenMiniEpg && !_miniEpgOpen
+              ? (details) {
+                  if (isTouchSwipeUpToOpenMiniEpg(
+                    dragDeltaY: _touchSwipeDeltaY,
+                    primaryVelocity: details.primaryVelocity,
+                  )) {
+                    _openMiniEpg();
+                  }
                 }
               : null,
           child: Stack(
@@ -12489,10 +12575,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         ),
       ),
     );
-    final osdPanel = _buildTouchSplitPanel(
+    final rawOsdPanel = _buildTouchSplitPanel(
       compactWidth: compactPanelWidth,
       hideTopRightMappedButtons: isPhonePortrait,
     );
+    final osdPanel = _miniEpgOpen
+        ? GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => _closeMiniEpg(),
+            child: IgnorePointer(child: rawOsdPanel),
+          )
+        : rawOsdPanel;
     return SafeArea(
       child: isSideBySide
           ? Row(

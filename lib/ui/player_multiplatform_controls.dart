@@ -64,20 +64,45 @@ double? resolveLiveTimeshiftTargetSeconds({
 /// Two-step horizontal swipe action on touch live playback.
 enum TouchChannelSwipeAction { showPreview, switchChannel, dismissPreview }
 
+/// Edge zone fraction on each side within which horizontal swipes trigger
+/// channel switching on touch devices, keeping center swipes free.
+const double touchChannelSwipeEdgeFraction = 0.22;
+
 /// Resolves a horizontal touch swipe on the video surface to a channel switch
-/// direction (`previous` on right-ward swipe, `next` on left-ward swipe).
+/// direction (`previous` on right-ward swipe from the left edge, `next` on
+/// left-ward swipe from the right edge). Center-origin swipes are ignored.
 ChannelSwitchDirection? resolveTouchHorizontalSwipeDirection({
   required double dragDeltaX,
   double? primaryVelocity,
   required double startX,
   required double viewportWidth,
 }) {
-  final vel = primaryVelocity ?? 0.0;
-  final isRightSwipe = dragDeltaX > 42.0 || (dragDeltaX > 18.0 && vel > 320.0);
-  final isLeftSwipe = dragDeltaX < -42.0 || (dragDeltaX < -18.0 && vel < -320.0);
-  if (isRightSwipe) return ChannelSwitchDirection.previous;
-  if (isLeftSwipe) return ChannelSwitchDirection.next;
+  if (viewportWidth > 0) {
+    final edgeWidth = (viewportWidth * touchChannelSwipeEdgeFraction)
+        .clamp(48.0, 140.0)
+        .toDouble();
+    final vel = primaryVelocity ?? 0.0;
+    final isRightSwipe = dragDeltaX > 42.0 || (dragDeltaX > 18.0 && vel > 320.0);
+    final isLeftSwipe = dragDeltaX < -42.0 || (dragDeltaX < -18.0 && vel < -320.0);
+    if (isRightSwipe && startX <= edgeWidth) {
+      return ChannelSwitchDirection.previous;
+    }
+    if (isLeftSwipe && startX >= viewportWidth - edgeWidth) {
+      return ChannelSwitchDirection.next;
+    }
+    return null;
+  }
   return null;
+}
+
+/// Returns true when an upward touch swipe on the live video surface should
+/// open the torne-style all-channel mini-EPG strip.
+bool isTouchSwipeUpToOpenMiniEpg({
+  required double dragDeltaY,
+  double? primaryVelocity,
+}) {
+  final vel = primaryVelocity ?? 0.0;
+  return dragDeltaY <= -42.0 || (dragDeltaY <= -18.0 && vel < -320.0);
 }
 
 /// Maps a touch horizontal swipe [swipeDirection] against the currently open

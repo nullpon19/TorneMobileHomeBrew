@@ -805,15 +805,47 @@ void main() {
         ),
         TouchChannelSwipeAction.dismissPreview,
       );
-      // Center-origin swipe is also accepted.
+      // Center-origin horizontal swipes are ignored (narrow edge-only zones).
       expect(
         resolveTouchHorizontalSwipeDirection(
           dragDeltaX: -55,
           startX: 400,
           viewportWidth: 800,
         ),
+        isNull,
+      );
+      expect(
+        resolveTouchHorizontalSwipeDirection(
+          dragDeltaX: 55,
+          startX: 195,
+          viewportWidth: 390,
+        ),
+        isNull,
+      );
+      expect(
+        resolveTouchHorizontalSwipeDirection(
+          dragDeltaX: 55,
+          startX: 30,
+          viewportWidth: 390,
+        ),
+        ChannelSwitchDirection.previous,
+      );
+      expect(
+        resolveTouchHorizontalSwipeDirection(
+          dragDeltaX: -55,
+          startX: 360,
+          viewportWidth: 390,
+        ),
         ChannelSwitchDirection.next,
       );
+
+      expect(isTouchSwipeUpToOpenMiniEpg(dragDeltaY: -50), isTrue);
+      expect(
+        isTouchSwipeUpToOpenMiniEpg(dragDeltaY: -22, primaryVelocity: -400),
+        isTrue,
+      );
+      expect(isTouchSwipeUpToOpenMiniEpg(dragDeltaY: -15), isFalse);
+      expect(isTouchSwipeUpToOpenMiniEpg(dragDeltaY: 45), isFalse);
     });
 
     test('resolveRecordedChannelNumberLabel and logo resolve by id and name', () {
@@ -1293,15 +1325,25 @@ void main() {
         expect(swift, contains('private var displayLayer: AVSampleBufferDisplayLayer?'));
         expect(swift, contains('CMTimeRange(start: .zero, duration: .positiveInfinity)'));
         expect(swift, isNot(contains('.negativeInfinity')));
+        expect(swift, contains('mpv_set_property_string'));
+        expect(swift, contains('lastStartFailedBecauseContextBusy'));
+        expect(swift, contains('name: "vid", value: "auto"'));
 
         final playerSrc = File('lib/ui/player_screen.dart').readAsStringSync();
         final pipStart = playerSrc.indexOf('Future<void> _togglePip()');
-        final pipSrc = playerSrc.substring(pipStart, pipStart + 1600);
+        final pipSrc = playerSrc.substring(pipStart, pipStart + 2600);
+        final disposeIdx = pipSrc.indexOf("'VideoOutputManager.Dispose'");
+        expect(disposeIdx, greaterThan(0));
+        expect(
+          pipSrc.indexOf("setProperty('vid', 'no')"),
+          lessThan(disposeIdx),
+        );
         expect(
           pipSrc.indexOf('_iosVideoOutputDetached = true'),
-          lessThan(pipSrc.indexOf('VideoOutputManager.Dispose')),
+          lessThan(disposeIdx),
         );
         expect(pipSrc, contains('WidgetsBinding.instance.endOfFrame'));
+        expect(pipSrc, contains('wasLastStartContextBusy'));
       },
     );
 

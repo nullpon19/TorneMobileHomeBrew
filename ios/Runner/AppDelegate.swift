@@ -350,6 +350,11 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
   private typealias MpvRenderContextFreeFn = @convention(c) (
     OpaquePointer?
   ) -> Void
+  private typealias MpvSetPropertyStringFn = @convention(c) (
+    OpaquePointer?,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?
+  ) -> Int32
 
   private static let paramInvalid: Int32 = 0
   private static let paramApiType: Int32 = 1
@@ -379,6 +384,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
   private var mpvSetUpdateCallbackFn: MpvRenderContextSetUpdateCallbackFn?
   private var mpvRenderFn: MpvRenderContextRenderFn?
   private var mpvFreeFn: MpvRenderContextFreeFn?
+  private var mpvSetPropertyStringFn: MpvSetPropertyStringFn?
   private var mpvDlHandle: UnsafeMutableRawPointer?
 
   private let renderQueue = DispatchQueue(label: "com.markun.tmhb.iospip.render")
@@ -403,6 +409,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
   private var isPlayingState: Bool = true
   private var isLiveState: Bool = false
   private var restoringUI: Bool = false
+  private var lastStartFailedBecauseContextBusy: Bool = false
 
   func register(messenger: FlutterBinaryMessenger) {
     let channel = FlutterMethodChannel(
@@ -454,14 +461,18 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
       let handleVal = (args["mpvHandle"] as? NSNumber)?.int64Value ?? 0
       let playing = args["isPlaying"] as? Bool ?? true
       let live = args["isLive"] as? Bool ?? false
+      let hwdec = args["hwdec"] as? String ?? "auto-copy"
       startPip(
         mpvHandleValue: handleVal,
         aspectWidth: aspectW,
         aspectHeight: aspectH,
         isPlaying: playing,
         isLive: live,
+        hwdec: hwdec,
         result: result
       )
+    case "lastStartContextBusy":
+      result(lastStartFailedBecauseContextBusy)
     case "exitPip":
       stopPip(userRequested: true)
       result(true)
@@ -514,6 +525,10 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
       pUpdate, to: MpvRenderContextSetUpdateCallbackFn.self)
     mpvRenderFn = unsafeBitCast(pRender, to: MpvRenderContextRenderFn.self)
     mpvFreeFn = unsafeBitCast(pFree, to: MpvRenderContextFreeFn.self)
+    if let pSetPropStr = lookup("mpv_set_property_string") {
+      mpvSetPropertyStringFn = unsafeBitCast(
+        pSetPropStr, to: MpvSetPropertyStringFn.self)
+    }
     return true
   }
 
@@ -554,12 +569,26 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     return status == kCVReturnSuccess ? pool : nil
   }
 
+  private func setMpvStringProperty(
+    _ handlePtr: OpaquePointer,
+    name: String,
+    value: String
+  ) {
+    guard let setFn = mpvSetPropertyStringFn else { return }
+    name.withCString { nPtr in
+      value.withCString { vPtr in
+        _ = setFn(handlePtr, nPtr, vPtr)
+      }
+    }
+  }
+
   private func startPip(
     mpvHandleValue: Int64,
     aspectWidth: Int,
     aspectHeight: Int,
     isPlaying: Bool,
     isLive: Bool,
+    hwdec: String,
     result: @escaping FlutterResult
   ) {
     guard AVPictureInPictureController.isPictureInPictureSupported() else {
@@ -586,6 +615,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     isPlayingState = isPlaying
     isLiveState = isLive
     restoringUI = false
+    lastStartFailedBecauseContextBusy = false
     pendingStartResult = result
 
     do {
@@ -645,7 +675,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
       else { return }
 
       var createdCtx: OpaquePointer?
-      for attempt in 0..<20 {
+      for attempt in 0..<40 {
         self.stateLock.lock()
         let aborted = self.isShuttingDown || self.activeSessionToken != token
         self.stateLock.unlock()
@@ -664,7 +694,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
           createdCtx = validCtx
           break
         }
-        if attempt < 19 {
+        if attempt < 39 {
           Thread.sleep(forTimeInterval: 0.025)
         }
       }
@@ -672,6 +702,8 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
       guard let validCtx = createdCtx else {
         DispatchQueue.main.async { [weak self] in
           guard let self = self, self.activeSessionToken == token else { return }
+          self.lastStartFailedBecauseContextBusy = true
+          self.setMpvStringProperty(handlePtr, name: "vid", value: "auto")
           self.finishPendingStart(success: false)
           self.cleanupPipResources(emitStoppedEvent: false)
         }
@@ -700,11 +732,14 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
         Unmanaged.passUnretained(self).toOpaque()
       )
 
+      // Restore video track & apply safe hwdec now that the old GL renderer is gone.
+      self.setMpvStringProperty(handlePtr, name: "hwdec", value: hwdec)
+      self.setMpvStringProperty(handlePtr, name: "vid", value: "auto")
       self.scheduleRenderFrame()
 
       DispatchQueue.main.async { [weak self] in
         guard let self = self, self.activeSessionToken == token else { return }
-        self.pollUntilPipPossible(token: token, deadline: Date().addingTimeInterval(2.0))
+        self.pollUntilPipPossible(token: token, deadline: Date().addingTimeInterval(4.5))
       }
     }
   }
