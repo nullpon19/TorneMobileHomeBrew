@@ -19,6 +19,7 @@ import 'package:tmhb/core/core.dart';
 import 'package:tmhb/ui/channel_badge.dart';
 import 'package:tmhb/ui/epg_screen.dart';
 import 'package:tmhb/ui/live_channel_switch_policy.dart';
+import 'package:tmhb/ui/player_cache_policy.dart';
 import 'package:tmhb/ui/player_multiplatform_controls.dart';
 import 'package:tmhb/ui/player_screen.dart';
 import 'package:tmhb/ui/settings_screen.dart';
@@ -1220,6 +1221,71 @@ void main() {
         expect(closedInBg, 1);
 
         pip.setNativeCommandHandler();
+      },
+    );
+
+    test(
+      'resolveInitialVideoControllerHwdec selects auto-copy on iOS except software mode',
+      () {
+        expect(
+          resolveInitialVideoControllerHwdec(
+            isIos: true,
+            hwdecMode: VideoHwdecMode.auto,
+          ),
+          'auto-copy',
+        );
+        expect(
+          resolveInitialVideoControllerHwdec(
+            isIos: true,
+            hwdecMode: VideoHwdecMode.mpeg2Software,
+          ),
+          'auto-copy',
+        );
+        expect(
+          resolveInitialVideoControllerHwdec(
+            isIos: true,
+            hwdecMode: VideoHwdecMode.software,
+          ),
+          'no',
+        );
+        expect(
+          resolveInitialVideoControllerHwdec(
+            isIos: false,
+            hwdecMode: VideoHwdecMode.auto,
+          ),
+          isNull,
+        );
+      },
+    );
+
+    test(
+      'Player screen keeps split panel visible during iOS PiP and reattaches with auto-copy',
+      () {
+        final src = File('lib/ui/player_screen.dart').readAsStringSync();
+        expect(src, contains('bool iosPipActive = false'));
+        expect(
+          src,
+          contains('iosPipActive:\n                    Platform.isIOS'),
+        );
+        final reattachStart = src.indexOf('Future<void> _reattachIosVideoOutput()');
+        final toggleStart = src.indexOf('Future<void> _togglePip()');
+        expect(reattachStart, greaterThan(0));
+        expect(toggleStart, greaterThan(reattachStart));
+        final reattachSrc = src.substring(reattachStart, toggleStart);
+        expect(reattachSrc, contains("'auto-copy'"));
+        expect(reattachSrc, isNot(contains("'hwdec', 'auto'")));
+      },
+    );
+
+    test(
+      'AppDelegate iOS PiP forces opaque alpha on bgr0 frames and attaches BT.709 metadata',
+      () {
+        final swift = File('ios/Runner/AppDelegate.swift').readAsStringSync();
+        expect(swift, contains('0xFF00_0000'));
+        expect(swift, contains('kCVImageBufferColorPrimaries_ITU_R_709_2'));
+        expect(swift, contains('kCVImageBufferTransferFunction_ITU_R_709_2'));
+        expect(swift, contains('kCVImageBufferYCbCrMatrix_ITU_R_709_2'));
+        expect(swift, contains('kCVPixelBufferMetalCompatibilityKey'));
       },
     );
   });

@@ -224,6 +224,18 @@ const Color chasePlaybackAccentColor = Color(0xFF00796B);
 Color resolveSeekProgressBarColor({required bool isChasePlayback}) =>
     isChasePlayback ? chasePlaybackAccentColor : Colors.lightBlueAccent;
 
+/// Resolves initial [VideoControllerConfiguration.hwdec] for iOS so hardware
+/// VideoToolbox decoding stays CPU-copyable for mid-stream software PiP.
+@visibleForTesting
+String? resolveInitialVideoControllerHwdec({
+  required bool isIos,
+  required VideoHwdecMode hwdecMode,
+}) {
+  if (!isIos) return null;
+  if (hwdecMode == VideoHwdecMode.software) return 'no';
+  return 'auto-copy';
+}
+
 /// Returns the overlay spinner caption while waiting for initial video frames
 /// or recovering from mid-stream buffering, or `null` once ready/paused.
 String? playerLoadingLabel({
@@ -4280,12 +4292,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         ? Player(configuration: const PlayerConfiguration(async: false))
         : Player();
     unawaited(_applyPlayerVolume());
+    final iosInitialHwdec = resolveInitialVideoControllerHwdec(
+      isIos: Platform.isIOS,
+      hwdecMode: _hwdecMode,
+    );
     _videoController = _hwdecMode == VideoHwdecMode.software
         ? VideoController(
             _player,
             configuration: const VideoControllerConfiguration(
               enableHardwareAcceleration: false,
             ),
+          )
+        : iosInitialHwdec != null
+        ? VideoController(
+            _player,
+            configuration: VideoControllerConfiguration(hwdec: iosInitialHwdec),
           )
         : VideoController(_player);
     if (_useLegacySyncMpvInit) {
@@ -7737,15 +7758,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             );
           }
         }
-        if (_hwdecMode == VideoHwdecMode.mpeg2Software) {
-          await platform.setProperty('hwdec-codecs', mpeg2SoftwareHwdecCodecs);
-          _diag(
-            DiagCategory.playback,
-            'player: hwdec-codecs=$mpeg2SoftwareHwdecCodecs',
-          );
-        } else if (_hwdecMode == VideoHwdecMode.software) {
+        if (_hwdecMode == VideoHwdecMode.software) {
           await platform.setProperty('hwdec', 'no');
           _diag(DiagCategory.playback, 'player: hwdec=no (software)');
+        } else {
+          if (Platform.isIOS) {
+            await platform.setProperty('hwdec', 'auto-copy');
+            _diag(DiagCategory.playback, 'player: hwdec=auto-copy (iOS PiP)');
+          }
+          if (_hwdecMode == VideoHwdecMode.mpeg2Software) {
+            await platform.setProperty('hwdec-codecs', mpeg2SoftwareHwdecCodecs);
+            _diag(
+              DiagCategory.playback,
+              'player: hwdec-codecs=$mpeg2SoftwareHwdecCodecs',
+            );
+          }
         }
         await platform.setProperty('sid', _subtitlesOn ? 'auto' : 'no');
         await platform.setProperty('sub-ass', 'yes');
@@ -8654,13 +8681,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         if (_hwdecMode == VideoHwdecMode.software) {
           await platform.setProperty('hwdec', 'no');
         } else if (_hwdecMode == VideoHwdecMode.mpeg2Software) {
-          await platform.setProperty('hwdec', 'auto');
+          await platform.setProperty('hwdec', 'auto-copy');
           await platform.setProperty(
             'hwdec-codecs',
             mpeg2SoftwareHwdecCodecs,
           );
         } else {
-          await platform.setProperty('hwdec', 'auto');
+          await platform.setProperty('hwdec', 'auto-copy');
         }
       }
       await _mediaKitVideoChannel.invokeMethod<void>('VideoOutputManager.Create', {
@@ -8700,7 +8727,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         final handle = await _player.handle;
         final platform = _player.platform;
         if (platform is NativePlayer) {
-          await platform.setProperty('hwdec', 'auto-copy');
+          await platform.setProperty(
+            'hwdec',
+            _hwdecMode == VideoHwdecMode.software ? 'no' : 'auto-copy',
+          );
         }
         await _mediaKitVideoChannel.invokeMethod<void>(
           'VideoOutputManager.Dispose',
@@ -11311,12 +11341,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   ),
                 ),
               )
-            : (_inPipMode || (Platform.isIOS && _iosVideoOutputDetached))
+            : ((_inPipMode && !Platform.isIOS) ||
+                    (Platform.isIOS &&
+                        (_inPipMode || _iosVideoOutputDetached) &&
+                        !isTouchSplit))
             ? _buildPipLayout(uiMode)
             : isTouchSplit
             ? _buildTouchSplitLayout(
                 loadingLabel: loadingLabel,
                 canSwipeChannels: canTouchSwipeChannels,
+                iosPipActive:
+                    Platform.isIOS && (_inPipMode || _iosVideoOutputDetached),
               )
             : Focus(
                 focusNode: _rootFocusNode,
@@ -11829,14 +11864,66 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   Widget _buildTouchSplitLayout({
     required String? loadingLabel,
     required bool canSwipeChannels,
+    bool iosPipActive = false,
   }) {
     final mediaSize = MediaQuery.sizeOf(context);
     final isLandscape = mediaSize.width >= mediaSize.height;
     final isSideBySide = mediaSize.width >= 760 && isLandscape;
     final compactPanelWidth = isSideBySide || mediaSize.width < 600;
-    final videoSurface = Container(
-      color: Colors.black,
-      child: LayoutBuilder(
+    final videoSurface = iosPipActive
+        ? Container(
+            key: const ValueKey('player_pip_surface'),
+            color: Colors.black,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.picture_in_picture_alt,
+                        color: Colors.white70,
+                        size: 32,
+                      ),
+                      const SizedBox(height: 8),
+                      const Text(
+                        'ピクチャ イン ピクチャで再生中',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      FilledButton.icon(
+                        key: const ValueKey('player_pip_exit_button'),
+                        onPressed: () => unawaited(_togglePip()),
+                        icon: const Icon(Icons.open_in_full, size: 18),
+                        label: const Text('通常表示に戻す'),
+                      ),
+                    ],
+                  ),
+                ),
+                Positioned(
+                  top: 8,
+                  left: 8,
+                  child: CircleAvatar(
+                    backgroundColor: Colors.black54,
+                    child: IconButton(
+                      key: const ValueKey('touch_portrait_back_button'),
+                      icon: const Icon(Icons.arrow_back, color: Colors.white),
+                      tooltip: '戻る',
+                      onPressed: () => unawaited(_exitPlaybackCleanly()),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          )
+        : Container(
+            color: Colors.black,
+            child: LayoutBuilder(
         builder: (context, constraints) => GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: _toggleTouchPortraitOverlay,

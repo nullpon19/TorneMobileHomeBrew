@@ -307,16 +307,6 @@ private final class SampleBufferVideoView: UIView {
     isUserInteractionEnabled = false
     sampleBufferDisplayLayer.videoGravity = .resizeAspect
     sampleBufferDisplayLayer.backgroundColor = UIColor.black.cgColor
-    var timebase: CMTimebase?
-    if CMTimebaseCreateWithSourceClock(
-      allocator: kCFAllocatorDefault,
-      sourceClock: CMClockGetHostTimeClock(),
-      timebaseOut: &timebase
-    ) == noErr, let tb = timebase {
-      CMTimebaseSetTime(tb, time: CMClockGetTime(CMClockGetHostTimeClock()))
-      CMTimebaseSetRate(tb, rate: 1.0)
-      sampleBufferDisplayLayer.controlTimebase = tb
-    }
   }
 
   required init?(coder: NSCoder) {
@@ -385,6 +375,8 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
   private let stateLock = NSLock()
   private var isShuttingDown = false
   private var renderInFlight = false
+  private var needsAnotherRender = false
+  private var renderedFrameCount = 0
   private var hasEnqueuedFirstFrame = false
 
   private var renderContext: OpaquePointer?
@@ -543,6 +535,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
       kCVPixelBufferWidthKey: Int(width),
       kCVPixelBufferHeightKey: Int(height),
       kCVPixelBufferBytesPerRowAlignmentKey: 64,
+      kCVPixelBufferMetalCompatibilityKey: true,
       kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
     ] as CFDictionary
     var pool: CVPixelBufferPool?
@@ -622,6 +615,8 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     stateLock.lock()
     isShuttingDown = false
     renderInFlight = false
+    needsAnotherRender = false
+    renderedFrameCount = 0
     hasEnqueuedFirstFrame = false
     renderWidth = w
     renderHeight = h
@@ -745,11 +740,17 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
 
   private func scheduleRenderFrame() {
     stateLock.lock()
-    if isShuttingDown || renderInFlight || renderContext == nil {
+    if isShuttingDown || renderContext == nil {
+      stateLock.unlock()
+      return
+    }
+    if renderInFlight {
+      needsAnotherRender = true
       stateLock.unlock()
       return
     }
     renderInFlight = true
+    needsAnotherRender = false
     stateLock.unlock()
 
     renderQueue.async { [weak self] in
@@ -760,8 +761,18 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
   private func renderOneFrame() {
     defer {
       stateLock.lock()
-      renderInFlight = false
-      stateLock.unlock()
+      let again = !isShuttingDown && renderContext != nil && needsAnotherRender
+      if again {
+        renderInFlight = true
+        needsAnotherRender = false
+        stateLock.unlock()
+        renderQueue.async { [weak self] in
+          self?.renderOneFrame()
+        }
+      } else {
+        renderInFlight = false
+        stateLock.unlock()
+      }
     }
 
     stateLock.lock()
@@ -788,6 +799,8 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     var stride = CVPixelBufferGetBytesPerRow(pixelBuffer)
     var swSize: [Int32] = [w, h]
     var rc: Int32 = -1
+    var nonZeroRgb = 0
+    var samplePixel: UInt32 = 0
     if let baseAddr = baseAddr {
       let formatCStr = strdup("bgr0")
       rc = swSize.withUnsafeMutableBufferPointer { sizePtr in
@@ -810,10 +823,50 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
         }
       }
       free(formatCStr)
+      if rc >= 0 {
+        // libmpv "bgr0" leaves byte 3 uninitialized/zero; force opaque alpha
+        // for kCVPixelFormatType_32BGRA so AVSampleBufferDisplayLayer doesn't
+        // composite as 100% transparent over black.
+        let rowCount = Int(h)
+        let colCount = Int(w)
+        for y in 0..<rowCount {
+          let rowPtr = baseAddr.advanced(by: y * stride).assumingMemoryBound(
+            to: UInt32.self)
+          for x in 0..<colCount {
+            let px = rowPtr[x] | 0xFF00_0000
+            rowPtr[x] = px
+            if (px & 0x00FF_FFFF) != 0 {
+              nonZeroRgb += 1
+              if samplePixel == 0 {
+                samplePixel = px
+              }
+            }
+          }
+        }
+      }
     }
     CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
 
     guard rc >= 0 else { return }
+
+    CVBufferSetAttachment(
+      pixelBuffer,
+      kCVImageBufferColorPrimariesKey,
+      kCVImageBufferColorPrimaries_ITU_R_709_2,
+      .shouldPropagate
+    )
+    CVBufferSetAttachment(
+      pixelBuffer,
+      kCVImageBufferTransferFunctionKey,
+      kCVImageBufferTransferFunction_ITU_R_709_2,
+      .shouldPropagate
+    )
+    CVBufferSetAttachment(
+      pixelBuffer,
+      kCVImageBufferYCbCrMatrixKey,
+      kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+      .shouldPropagate
+    )
 
     var formatDesc: CMVideoFormatDescription?
     guard CMVideoFormatDescriptionCreateForImageBuffer(
@@ -823,7 +876,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     ) == noErr, let validDesc = formatDesc else { return }
 
     var timing = CMSampleTimingInfo(
-      duration: .invalid,
+      duration: CMTime(value: 1, timescale: 30),
       presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
       decodeTimeStamp: .invalid
     )
@@ -843,14 +896,21 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
       first[kCMSampleAttachmentKey_DisplayImmediately as NSString] = kCFBooleanTrue
     }
 
-    if layer.status == .failed {
+    if layer.status == .failed || layer.requiresFlushToResumeDecoding {
       layer.flush()
     }
     if layer.isReadyForMoreMediaData {
       layer.enqueue(sampleBuffer)
       stateLock.lock()
+      renderedFrameCount += 1
+      let frameNum = renderedFrameCount
       hasEnqueuedFirstFrame = true
       stateLock.unlock()
+      if frameNum <= 3 {
+        NSLog(
+          "IosPipHub frame #\(frameNum) rc=\(rc) \(w)x\(h) nonZeroRgb=\(nonZeroRgb) sample=0x\(String(samplePixel, radix: 16)) status=\(layer.status.rawValue)"
+        )
+      }
     }
   }
 
@@ -876,6 +936,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
 
     stateLock.lock()
     isShuttingDown = true
+    needsAnotherRender = false
     let ctx = renderContext
     renderContext = nil
     pixelBufferPool = nil
@@ -956,7 +1017,9 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
   func pictureInPictureControllerTimeRangeForPlayback(
     _ pictureInPictureController: AVPictureInPictureController
   ) -> CMTimeRange {
-    CMTimeRange(start: .zero, duration: .positiveInfinity)
+    isLiveState
+      ? CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
+      : CMTimeRange(start: .zero, duration: .positiveInfinity)
   }
 
   func pictureInPictureControllerIsPlaybackPaused(
