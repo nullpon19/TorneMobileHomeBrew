@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   android:
-    if: github.event_name != 'workflow_dispatch' || inputs.targets != 'windows_only'
+    if: (github.event_name != 'workflow_dispatch' || inputs.targets != 'windows_only') && !contains(github.event.head_commit.message, '[windows-only]')
     name: Android / Fire TV APK
     runs-on: ubuntu-latest
     outputs:
@@ -69,7 +69,7 @@ jobs:
           if-no-files-found: error
 
   apple:
-    if: github.event_name != 'workflow_dispatch' || inputs.targets != 'windows_only'
+    if: (github.event_name != 'workflow_dispatch' || inputs.targets != 'windows_only') && !contains(github.event.head_commit.message, '[windows-only]')
     name: Apple (iOS / iPadOS & macOS)
     runs-on: macos-15
     steps:
@@ -172,7 +172,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: github.event_name != 'workflow_dispatch' || inputs.targets != 'windows_only'
+    if: (github.event_name != 'workflow_dispatch' || inputs.targets != 'windows_only') && !contains(github.event.head_commit.message, '[windows-only]')
     name: Rolling Prerelease (multiplatform-dev)
     needs: [android, apple, windows]
     runs-on: ubuntu-latest

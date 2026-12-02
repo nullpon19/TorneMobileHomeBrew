@@ -2383,7 +2383,7 @@ void main() {
         expect(
           workflowSrc,
           contains(
-            "if: github.event_name != 'workflow_dispatch' || inputs.targets != 'windows_only'",
+            "if: (github.event_name != 'workflow_dispatch' || inputs.targets != 'windows_only') && !contains(github.event.head_commit.message, '[windows-only]')",
           ),
         );
       },
