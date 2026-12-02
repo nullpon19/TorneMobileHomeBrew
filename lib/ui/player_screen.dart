@@ -3547,11 +3547,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   UiControlMode get _uiMode =>
       mounted ? ref.read(uiControlModeProvider) : _initialUiMode;
 
+  static const MethodChannel _mediaKitVideoChannel = MethodChannel(
+    'com.alexmercerind/media_kit_video',
+  );
+
   bool _desktopFullscreen = false;
   bool _pipSupported = false;
   bool _inPipMode = false;
   bool _desktopPipHover = false;
   bool _lastAutoPipSent = false;
+  bool _iosVideoOutputDetached = false;
+  bool _pendingIosVideoOutputReattach = false;
+  bool _iosPipStarting = false;
   StreamSubscription<bool>? _pipSubscription;
   bool _pointerOverControls = false;
   ChannelSwitchDirection? _hoveredChannelEdge;
@@ -4437,6 +4444,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           }
           _maybeLatchInitialPlaybackStarted();
         }
+        if (Platform.isIOS && _inPipMode) {
+          unawaited(
+            _pipController.updatePlaybackState(
+              isPlaying: playing,
+              isLive: widget.live,
+            ),
+          );
+        }
         if (playing && !enforcedPauseNow && !_osdBufferToppingUp) {
           _maybeCancelStartWatchdog();
           if (!_buffering) {
@@ -5042,6 +5057,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        Platform.isIOS &&
+        _pendingIosVideoOutputReattach &&
+        !_inPipMode) {
+      _pendingIosVideoOutputReattach = false;
+      unawaited(_reattachIosVideoOutput());
+      return;
+    }
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
@@ -7980,6 +8003,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   Future<void> _stopAndDisposePlayer() async {
+    if (Platform.isIOS && (_inPipMode || _iosVideoOutputDetached)) {
+      try {
+        await _pipController.exitPip();
+      } catch (e) {
+        _diag(DiagCategory.playback, 'player: iOS PiP exit on leaving failed: $e');
+      }
+      _iosVideoOutputDetached = false;
+      _pendingIosVideoOutputReattach = false;
+    }
     try {
       await _player.stop();
     } catch (e) {
@@ -8160,6 +8192,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               unawaited(_desktopWindow.setFullscreen(false));
             }
             _lastAutoPipSent = false;
+            _pipController.setNativeCommandHandler();
             unawaited(_pipController.setAutoPipEnabled(false));
             if (_initialUiMode.isDesktop && _inPipMode) {
               unawaited(_pipController.exitPip());
@@ -8538,11 +8571,50 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (!mounted) return;
     setState(() => _pipSupported = supported);
     if (!supported) return;
+    if (Platform.isIOS) {
+      _pipController.setNativeCommandHandler(
+        onSetPlaying: (playing) {
+          if (!mounted) return;
+          if (playing != _playingNow) {
+            _togglePlayPauseWithHud();
+          }
+        },
+        onSkipByInterval: (deltaSeconds) {
+          if (!mounted || deltaSeconds == 0) return;
+          if (widget.live) {
+            _queueLiveRelativeSeek(deltaSeconds.toDouble());
+          } else {
+            _queueRelativeSeek(Duration(seconds: deltaSeconds));
+          }
+        },
+        onClosedInBackground: () {
+          if (!mounted) return;
+          if (_playingNow) {
+            if (widget.live) {
+              _setLivePlaybackPaused(true);
+            } else {
+              _userPaused = true;
+              _bufferingSincePlaying = false;
+              _stallTimer?.cancel();
+              unawaited(_player.pause());
+            }
+          }
+        },
+      );
+    }
     _syncAutoPipState();
     _pipSubscription = _pipController.onPipModeChanged.listen((inPip) {
       if (!mounted) return;
       if (_uiMode.isDesktop) {
         PlayerSessionFullscreenHandoff.desktopPip = inPip;
+      }
+      if (Platform.isIOS && !inPip && _iosVideoOutputDetached) {
+        final lifecycle = WidgetsBinding.instance.lifecycleState;
+        if (lifecycle == null || lifecycle == AppLifecycleState.resumed) {
+          unawaited(_reattachIosVideoOutput());
+        } else {
+          _pendingIosVideoOutputReattach = true;
+        }
       }
       setState(() {
         _inPipMode = inPip;
@@ -8571,8 +8643,44 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
+  Future<void> _reattachIosVideoOutput() async {
+    if (!Platform.isIOS || !_iosVideoOutputDetached || !mounted) return;
+    _iosVideoOutputDetached = false;
+    _pendingIosVideoOutputReattach = false;
+    try {
+      final handle = await _player.handle;
+      final platform = _player.platform;
+      if (platform is NativePlayer) {
+        if (_hwdecMode == VideoHwdecMode.software) {
+          await platform.setProperty('hwdec', 'no');
+        } else if (_hwdecMode == VideoHwdecMode.mpeg2Software) {
+          await platform.setProperty('hwdec', 'auto');
+          await platform.setProperty(
+            'hwdec-codecs',
+            mpeg2SoftwareHwdecCodecs,
+          );
+        } else {
+          await platform.setProperty('hwdec', 'auto');
+        }
+      }
+      await _mediaKitVideoChannel.invokeMethod<void>('VideoOutputManager.Create', {
+        'handle': handle.toString(),
+        'configuration': {
+          'width': 'null',
+          'height': 'null',
+          'enableHardwareAcceleration': _hwdecMode != VideoHwdecMode.software,
+        },
+      });
+    } catch (e) {
+      _diag(DiagCategory.playback, 'player: iOS VideoOutput reattach failed: $e');
+    }
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
   Future<void> _togglePip() async {
-    if (!_pipSupported || !mounted) return;
+    if (!_pipSupported || !mounted || _iosPipStarting) return;
     if (_inPipMode) {
       final exited = await _pipController.exitPip();
       if (!mounted) return;
@@ -8585,6 +8693,53 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _closeOsd();
     _dismissChannelPreview();
     _closeDetail();
+
+    if (Platform.isIOS) {
+      _iosPipStarting = true;
+      try {
+        final handle = await _player.handle;
+        final platform = _player.platform;
+        if (platform is NativePlayer) {
+          await platform.setProperty('hwdec', 'auto-copy');
+        }
+        await _mediaKitVideoChannel.invokeMethod<void>(
+          'VideoOutputManager.Dispose',
+          {'handle': handle.toString()},
+        );
+        if (!mounted) return;
+        setState(() => _iosVideoOutputDetached = true);
+        final entered = await _pipController.enterPip(
+          aspectWidth: 16,
+          aspectHeight: 9,
+          mpvHandle: handle,
+          isPlaying: _playingNow,
+          isLive: widget.live,
+        );
+        if (!mounted) return;
+        if (!entered) {
+          await _reattachIosVideoOutput();
+          if (!mounted) return;
+          _showHudMessage(
+            Icons.picture_in_picture_alt,
+            'ピクチャ イン ピクチャを開始できませんでした',
+          );
+          return;
+        }
+        setState(() => _inPipMode = true);
+      } catch (e) {
+        _diag(DiagCategory.playback, 'player: iOS PiP start failed: $e');
+        await _reattachIosVideoOutput();
+        if (!mounted) return;
+        _showHudMessage(
+          Icons.picture_in_picture_alt,
+          'ピクチャ イン ピクチャを開始できませんでした',
+        );
+      } finally {
+        _iosPipStarting = false;
+      }
+      return;
+    }
+
     final entered = await _pipController.enterPip(
       aspectWidth: 16,
       aspectHeight: 9,
@@ -11156,7 +11311,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   ),
                 ),
               )
-            : _inPipMode
+            : (_inPipMode || (Platform.isIOS && _iosVideoOutputDetached))
             ? _buildPipLayout(uiMode)
             : isTouchSplit
             ? _buildTouchSplitLayout(
@@ -11521,6 +11676,42 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   Widget _buildPipLayout(UiControlMode uiMode) {
+    if (Platform.isIOS && (_inPipMode || _iosVideoOutputDetached)) {
+      return SafeArea(
+        child: Container(
+          key: const ValueKey('player_pip_surface'),
+          color: Colors.black,
+          alignment: Alignment.center,
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.picture_in_picture_alt,
+                color: Colors.white70,
+                size: 48,
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                'ピクチャ イン ピクチャで再生中',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                key: const ValueKey('player_pip_exit_button'),
+                onPressed: () => unawaited(_togglePip()),
+                icon: const Icon(Icons.open_in_full),
+                label: const Text('通常表示に戻す'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
     final nasukaEnabled = ref.watch(homeAssistantProvider).enabled;
     final videoSurface = Stack(
       fit: StackFit.expand,
@@ -11800,18 +11991,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   },
                 ),
                 Positioned(
-                  right: 8,
-                  bottom: 8,
-                  child: CircleAvatar(
-                    backgroundColor: Colors.black54,
-                    child: IconButton(
-                      key: const ValueKey(
-                        'touch_portrait_fullscreen_overlay_button',
-                      ),
-                      icon: const Icon(Icons.fullscreen, color: Colors.white),
-                      tooltip: '全画面',
-                      onPressed: () => _toggleTouchFullscreen(false),
-                    ),
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: TouchPortraitBottomOverlayBar(
+                    key: const ValueKey('touch_portrait_bottom_overlay_bar'),
+                    volume: ref.watch(playerVolumeProvider),
+                    muted: ref.watch(playerMutedProvider),
+                    sliderWidth: constraints.maxWidth < 400 ? 84.0 : 108.0,
+                    showPip: _pipSupported,
+                    onInteract: _resetTouchPortraitOverlayTimer,
+                    onToggleMute: _togglePlayerMute,
+                    onVolumeChanged: _setPlayerVolume,
+                    onTogglePip: () => unawaited(_togglePip()),
+                    onEnterFullscreen: () => _toggleTouchFullscreen(false),
                   ),
                 ),
               ],
@@ -11873,8 +12066,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             isRewoundPlayback: _liveRewoundByUser,
           )
         : null;
-    final volume = ref.watch(playerVolumeProvider);
-    final muted = ref.watch(playerMutedProvider);
     final now = _now();
     final ResolvedProgramDetail? portraitDetail;
     if (!widget.live) {
@@ -11940,36 +12131,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               _buildJikkyoOsdStatusRow(),
             ],
             const SizedBox(height: 10),
-            Row(
-              children: [
-                PlayerVolumeControl(
-                  volume: volume,
-                  muted: muted,
-                  sliderWidth: compactWidth ? 96 : 110,
-                  onToggleMute: _togglePlayerMute,
-                  onVolumeChanged: _setPlayerVolume,
-                ),
-                const Spacer(),
-                if (_pipSupported) ...[
-                  OutlinedButton.icon(
-                    key: const ValueKey('player_pip_icon_button'),
-                    style: osdButtonStyle(),
-                    onPressed: () => unawaited(_togglePip()),
-                    icon: const Icon(Icons.picture_in_picture_alt, size: 20),
-                    label: const Text('PinP'),
-                  ),
-                  const SizedBox(width: 8),
-                ],
-                OutlinedButton.icon(
-                  key: const ValueKey('player_fullscreen_button'),
-                  style: osdButtonStyle(),
-                  onPressed: () => _toggleTouchFullscreen(false),
-                  icon: const Icon(Icons.fullscreen, size: 20),
-                  label: const Text('全画面'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
             Wrap(
               spacing: 8,
               runSpacing: 8,
@@ -11977,6 +12138,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                 tvMode: false,
                 includeCloseButton: false,
                 includeDetailButton: false,
+                includeTransportButtons: false,
                 includePipButton: false,
               ),
             ),

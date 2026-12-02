@@ -1,4 +1,8 @@
 import AVFoundation
+import AVKit
+import CoreMedia
+import CoreVideo
+import Darwin
 import Flutter
 import UIKit
 
@@ -36,6 +40,12 @@ import UIKit
       forPlugin: "AribSoundChannels")
     {
       AribSoundHub.shared.register(messenger: aribSoundRegistrar.messenger())
+    }
+    // Native iOS / iPadOS Picture-in-Picture bridge.
+    if let pipRegistrar = engineBridge.pluginRegistry.registrar(
+      forPlugin: "IosPipChannels")
+    {
+      IosPipHub.shared.register(messenger: pipRegistrar.messenger())
     }
   }
 }
@@ -278,5 +288,700 @@ final class AribSoundHub {
     }
     toneNode = nil
     toneEngine = nil
+  }
+}
+
+private final class SampleBufferVideoView: UIView {
+  override class var layerClass: AnyClass {
+    AVSampleBufferDisplayLayer.self
+  }
+
+  var sampleBufferDisplayLayer: AVSampleBufferDisplayLayer {
+    layer as! AVSampleBufferDisplayLayer
+  }
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    backgroundColor = .black
+    isOpaque = true
+    isUserInteractionEnabled = false
+    sampleBufferDisplayLayer.videoGravity = .resizeAspect
+    sampleBufferDisplayLayer.backgroundColor = UIColor.black.cgColor
+    var timebase: CMTimebase?
+    if CMTimebaseCreateWithSourceClock(
+      allocator: kCFAllocatorDefault,
+      sourceClock: CMClockGetHostTimeClock(),
+      timebaseOut: &timebase
+    ) == noErr, let tb = timebase {
+      CMTimebaseSetTime(tb, time: CMClockGetTime(CMClockGetHostTimeClock()))
+      CMTimebaseSetRate(tb, rate: 1.0)
+      sampleBufferDisplayLayer.controlTimebase = tb
+    }
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+}
+
+/// Bridges an active libmpv player handle to native iOS / iPadOS
+/// AVPictureInPictureController via software rendering into an
+/// AVSampleBufferDisplayLayer while Flutter's OpenGL ES VideoOutput is detached.
+final class IosPipHub: NSObject, FlutterStreamHandler,
+  AVPictureInPictureControllerDelegate,
+  AVPictureInPictureSampleBufferPlaybackDelegate
+{
+  static let shared = IosPipHub()
+
+  private typealias MpvRenderContextCreateFn = @convention(c) (
+    UnsafeMutablePointer<OpaquePointer?>?,
+    OpaquePointer?,
+    UnsafeMutableRawPointer?
+  ) -> Int32
+  private typealias MpvRenderContextSetUpdateCallbackFn = @convention(c) (
+    OpaquePointer?,
+    (@convention(c) (UnsafeMutableRawPointer?) -> Void)?,
+    UnsafeMutableRawPointer?
+  ) -> Void
+  private typealias MpvRenderContextRenderFn = @convention(c) (
+    OpaquePointer?,
+    UnsafeMutableRawPointer?
+  ) -> Int32
+  private typealias MpvRenderContextFreeFn = @convention(c) (
+    OpaquePointer?
+  ) -> Void
+
+  private static let paramInvalid: Int32 = 0
+  private static let paramApiType: Int32 = 1
+  private static let paramSwSize: Int32 = 17
+  private static let paramSwFormat: Int32 = 18
+  private static let paramSwStride: Int32 = 19
+  private static let paramSwPointer: Int32 = 20
+
+  private static func packMpvRenderParams(
+    _ items: [(Int32, UnsafeMutableRawPointer?)]
+  ) -> [UInt64] {
+    var words: [UInt64] = []
+    words.reserveCapacity((items.count + 1) * 2)
+    for (typeVal, ptr) in items {
+      words.append(UInt64(UInt32(bitPattern: typeVal)))
+      words.append(ptr.map { UInt64(UInt(bitPattern: $0)) } ?? 0)
+    }
+    words.append(0)
+    words.append(0)
+    return words
+  }
+
+  private var methodChannel: FlutterMethodChannel?
+  private var eventSink: FlutterEventSink?
+
+  private var mpvCreateFn: MpvRenderContextCreateFn?
+  private var mpvSetUpdateCallbackFn: MpvRenderContextSetUpdateCallbackFn?
+  private var mpvRenderFn: MpvRenderContextRenderFn?
+  private var mpvFreeFn: MpvRenderContextFreeFn?
+  private var mpvDlHandle: UnsafeMutableRawPointer?
+
+  private let renderQueue = DispatchQueue(label: "com.markun.tmhb.iospip.render")
+  private let stateLock = NSLock()
+  private var isShuttingDown = false
+  private var renderInFlight = false
+  private var hasEnqueuedFirstFrame = false
+
+  private var renderContext: OpaquePointer?
+  private var pixelBufferPool: CVPixelBufferPool?
+  private var renderWidth: Int32 = 640
+  private var renderHeight: Int32 = 360
+
+  private var hostView: SampleBufferVideoView?
+  private var pipController: AVPictureInPictureController?
+  private var pipPossibleTimer: Timer?
+  private var pendingStartResult: FlutterResult?
+  private var activeSessionToken: Int = 0
+  private var isPlayingState: Bool = true
+  private var isLiveState: Bool = false
+  private var restoringUI: Bool = false
+
+  func register(messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(
+      name: "com.markun.tmhb/pip", binaryMessenger: messenger)
+    methodChannel = channel
+    channel.setMethodCallHandler { [weak self] call, result in
+      self?.handleMethodCall(call, result: result)
+    }
+    let events = FlutterEventChannel(
+      name: "com.markun.tmhb/pip_events", binaryMessenger: messenger)
+    events.setStreamHandler(self)
+  }
+
+  func onListen(
+    withArguments arguments: Any?,
+    eventSink events: @escaping FlutterEventSink
+  ) -> FlutterError? {
+    eventSink = events
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    eventSink = nil
+    return nil
+  }
+
+  private func handleMethodCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "isSupported":
+      result(AVPictureInPictureController.isPictureInPictureSupported())
+    case "setAutoPipEnabled":
+      result(true)
+    case "updatePlaybackState":
+      let args = call.arguments as? [String: Any] ?? [:]
+      if let playing = args["isPlaying"] as? Bool {
+        isPlayingState = playing
+      }
+      if let live = args["isLive"] as? Bool {
+        isLiveState = live
+      }
+      DispatchQueue.main.async { [weak self] in
+        self?.pipController?.invalidatePlaybackState()
+      }
+      result(true)
+    case "enterPip":
+      let args = call.arguments as? [String: Any] ?? [:]
+      let aspectW = max(1, (args["aspectWidth"] as? NSNumber)?.intValue ?? 16)
+      let aspectH = max(1, (args["aspectHeight"] as? NSNumber)?.intValue ?? 9)
+      let handleVal = (args["mpvHandle"] as? NSNumber)?.int64Value ?? 0
+      let playing = args["isPlaying"] as? Bool ?? true
+      let live = args["isLive"] as? Bool ?? false
+      startPip(
+        mpvHandleValue: handleVal,
+        aspectWidth: aspectW,
+        aspectHeight: aspectH,
+        isPlaying: playing,
+        isLive: live,
+        result: result
+      )
+    case "exitPip":
+      stopPip(userRequested: true)
+      result(true)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func resolveMpvSymbols() -> Bool {
+    if mpvCreateFn != nil && mpvSetUpdateCallbackFn != nil
+      && mpvRenderFn != nil && mpvFreeFn != nil
+    {
+      return true
+    }
+
+    func lookup(_ name: String) -> UnsafeMutableRawPointer? {
+      if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), name) {
+        return sym
+      }
+      if mpvDlHandle == nil {
+        for candidate in [
+          "@rpath/Mpv.framework/Mpv",
+          "Mpv.framework/Mpv",
+        ] {
+          if let h = dlopen(candidate, RTLD_LAZY | RTLD_NOLOAD)
+            ?? dlopen(candidate, RTLD_LAZY)
+          {
+            mpvDlHandle = h
+            break
+          }
+        }
+      }
+      if let h = mpvDlHandle {
+        return dlsym(h, name)
+      }
+      return nil
+    }
+
+    guard
+      let pCreate = lookup("mpv_render_context_create"),
+      let pUpdate = lookup("mpv_render_context_set_update_callback"),
+      let pRender = lookup("mpv_render_context_render"),
+      let pFree = lookup("mpv_render_context_free")
+    else {
+      return false
+    }
+
+    mpvCreateFn = unsafeBitCast(pCreate, to: MpvRenderContextCreateFn.self)
+    mpvSetUpdateCallbackFn = unsafeBitCast(
+      pUpdate, to: MpvRenderContextSetUpdateCallbackFn.self)
+    mpvRenderFn = unsafeBitCast(pRender, to: MpvRenderContextRenderFn.self)
+    mpvFreeFn = unsafeBitCast(pFree, to: MpvRenderContextFreeFn.self)
+    return true
+  }
+
+  private static func activeRootView() -> UIView? {
+    let window = UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+      .flatMap { $0.windows }
+      .first { $0.isKeyWindow }
+      ?? UIApplication.shared.connectedScenes
+        .compactMap { $0 as? UIWindowScene }
+        .flatMap { $0.windows }
+        .first
+    return window?.rootViewController?.view
+  }
+
+  private func computeRenderDimensions(aspectW: Int, aspectH: Int) -> (Int32, Int32) {
+    let baseWidth = 640.0
+    let rawHeight = baseWidth * Double(aspectH) / Double(aspectW)
+    let w = max(160, Int(((baseWidth / 16.0).rounded()) * 16.0))
+    let h = max(120, Int(((rawHeight / 2.0).rounded()) * 2.0))
+    return (Int32(w), Int32(h))
+  }
+
+  private func createPixelBufferPool(width: Int32, height: Int32) -> CVPixelBufferPool? {
+    let poolAttrs = [
+      kCVPixelBufferPoolMinimumBufferCountKey: 3
+    ] as CFDictionary
+    let bufAttrs = [
+      kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+      kCVPixelBufferWidthKey: Int(width),
+      kCVPixelBufferHeightKey: Int(height),
+      kCVPixelBufferBytesPerRowAlignmentKey: 64,
+      kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+    ] as CFDictionary
+    var pool: CVPixelBufferPool?
+    let status = CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttrs, bufAttrs, &pool)
+    return status == kCVReturnSuccess ? pool : nil
+  }
+
+  private func startPip(
+    mpvHandleValue: Int64,
+    aspectWidth: Int,
+    aspectHeight: Int,
+    isPlaying: Bool,
+    isLive: Bool,
+    result: @escaping FlutterResult
+  ) {
+    guard AVPictureInPictureController.isPictureInPictureSupported() else {
+      result(false)
+      return
+    }
+    guard mpvHandleValue != 0,
+      let handlePtr = OpaquePointer(bitPattern: Int(mpvHandleValue)),
+      resolveMpvSymbols()
+    else {
+      result(false)
+      return
+    }
+    guard let rootView = IosPipHub.activeRootView() else {
+      result(false)
+      return
+    }
+
+    // Tear down any previous session before starting a fresh one.
+    cleanupPipResources(emitStoppedEvent: false)
+
+    activeSessionToken += 1
+    let token = activeSessionToken
+    isPlayingState = isPlaying
+    isLiveState = isLive
+    restoringUI = false
+    pendingStartResult = result
+
+    do {
+      let session = AVAudioSession.sharedInstance()
+      try session.setCategory(.playback, mode: .moviePlayback)
+      try session.setActive(true)
+    } catch {
+      pendingStartResult = nil
+      result(false)
+      return
+    }
+
+    let (w, h) = computeRenderDimensions(aspectW: aspectWidth, aspectH: aspectHeight)
+    guard let pool = createPixelBufferPool(width: w, height: h) else {
+      pendingStartResult = nil
+      result(false)
+      return
+    }
+
+    let videoView = SampleBufferVideoView(
+      frame: CGRect(
+        x: max(0.0, (rootView.bounds.width - 160.0) / 2.0),
+        y: 80.0,
+        width: 160.0,
+        height: 160.0 * CGFloat(aspectHeight) / CGFloat(aspectWidth)
+      )
+    )
+    rootView.insertSubview(videoView, at: 0)
+
+    let contentSource = AVPictureInPictureController.ContentSource(
+      sampleBufferDisplayLayer: videoView.sampleBufferDisplayLayer,
+      playbackDelegate: self
+    )
+    let controller = AVPictureInPictureController(contentSource: contentSource)
+    controller.delegate = self
+    controller.canStartPictureInPictureAutomaticallyFromInline = false
+
+    stateLock.lock()
+    isShuttingDown = false
+    renderInFlight = false
+    hasEnqueuedFirstFrame = false
+    renderWidth = w
+    renderHeight = h
+    pixelBufferPool = pool
+    hostView = videoView
+    pipController = controller
+    stateLock.unlock()
+
+    // Create libmpv software render context on a background queue with brief
+    // retries so media_kit_video's TextureHW disposal finishes cleanly first.
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let self = self, let createFn = self.mpvCreateFn,
+        let setCbFn = self.mpvSetUpdateCallbackFn
+      else { return }
+
+      var createdCtx: OpaquePointer?
+      for attempt in 0..<20 {
+        self.stateLock.lock()
+        let aborted = self.isShuttingDown || self.activeSessionToken != token
+        self.stateLock.unlock()
+        if aborted { return }
+
+        let apiType = strdup("sw")
+        var paramWords = IosPipHub.packMpvRenderParams([
+          (IosPipHub.paramApiType, apiType.map { UnsafeMutableRawPointer($0) }),
+        ])
+        var ctxOut: OpaquePointer?
+        let rc = paramWords.withUnsafeMutableBytes { buf in
+          createFn(&ctxOut, handlePtr, buf.baseAddress)
+        }
+        free(apiType)
+        if rc >= 0, let validCtx = ctxOut {
+          createdCtx = validCtx
+          break
+        }
+        if attempt < 19 {
+          Thread.sleep(forTimeInterval: 0.025)
+        }
+      }
+
+      guard let validCtx = createdCtx else {
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self, self.activeSessionToken == token else { return }
+          self.finishPendingStart(success: false)
+          self.cleanupPipResources(emitStoppedEvent: false)
+        }
+        return
+      }
+
+      self.stateLock.lock()
+      let stillActive = !self.isShuttingDown && self.activeSessionToken == token
+      if stillActive {
+        self.renderContext = validCtx
+      }
+      self.stateLock.unlock()
+
+      if !stillActive {
+        self.mpvFreeFn?(validCtx)
+        return
+      }
+
+      setCbFn(
+        validCtx,
+        { cbCtx in
+          guard let raw = cbCtx else { return }
+          let hub = Unmanaged<IosPipHub>.fromOpaque(raw).takeUnretainedValue()
+          hub.scheduleRenderFrame()
+        },
+        Unmanaged.passUnretained(self).toOpaque()
+      )
+
+      self.scheduleRenderFrame()
+
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self, self.activeSessionToken == token else { return }
+        self.pollUntilPipPossible(token: token, deadline: Date().addingTimeInterval(2.0))
+      }
+    }
+  }
+
+  private func pollUntilPipPossible(token: Int, deadline: Date) {
+    pipPossibleTimer?.invalidate()
+    pipPossibleTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) {
+      [weak self] timer in
+      guard let self = self else {
+        timer.invalidate()
+        return
+      }
+      if self.activeSessionToken != token || self.isShuttingDown {
+        timer.invalidate()
+        self.finishPendingStart(success: false)
+        return
+      }
+      self.stateLock.lock()
+      let hasFrame = self.hasEnqueuedFirstFrame
+      self.stateLock.unlock()
+
+      if hasFrame, let controller = self.pipController,
+        controller.isPictureInPicturePossible
+      {
+        timer.invalidate()
+        self.pipPossibleTimer = nil
+        controller.startPictureInPicture()
+        self.finishPendingStart(success: true)
+        return
+      }
+      if Date() >= deadline {
+        timer.invalidate()
+        self.pipPossibleTimer = nil
+        self.finishPendingStart(success: false)
+        self.cleanupPipResources(emitStoppedEvent: false)
+      }
+    }
+  }
+
+  private func finishPendingStart(success: Bool) {
+    guard let pending = pendingStartResult else { return }
+    pendingStartResult = nil
+    pending(success)
+  }
+
+  private func scheduleRenderFrame() {
+    stateLock.lock()
+    if isShuttingDown || renderInFlight || renderContext == nil {
+      stateLock.unlock()
+      return
+    }
+    renderInFlight = true
+    stateLock.unlock()
+
+    renderQueue.async { [weak self] in
+      self?.renderOneFrame()
+    }
+  }
+
+  private func renderOneFrame() {
+    defer {
+      stateLock.lock()
+      renderInFlight = false
+      stateLock.unlock()
+    }
+
+    stateLock.lock()
+    let shuttingDown = isShuttingDown
+    let ctx = renderContext
+    let pool = pixelBufferPool
+    let w = renderWidth
+    let h = renderHeight
+    let layer = hostView?.sampleBufferDisplayLayer
+    stateLock.unlock()
+
+    guard !shuttingDown, let ctx = ctx, let pool = pool,
+      let layer = layer, let renderFn = mpvRenderFn
+    else { return }
+
+    var pixelBufferOut: CVPixelBuffer?
+    guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBufferOut)
+      == kCVReturnSuccess,
+      let pixelBuffer = pixelBufferOut
+    else { return }
+
+    CVPixelBufferLockBaseAddress(pixelBuffer, [])
+    let baseAddr = CVPixelBufferGetBaseAddress(pixelBuffer)
+    var stride = CVPixelBufferGetBytesPerRow(pixelBuffer)
+    var swSize: [Int32] = [w, h]
+    var rc: Int32 = -1
+    if let baseAddr = baseAddr {
+      let formatCStr = strdup("bgr0")
+      rc = swSize.withUnsafeMutableBufferPointer { sizePtr in
+        withUnsafeMutablePointer(to: &stride) { stridePtr in
+          var paramWords = IosPipHub.packMpvRenderParams([
+            (
+              IosPipHub.paramSwSize,
+              sizePtr.baseAddress.map { UnsafeMutableRawPointer($0) }
+            ),
+            (
+              IosPipHub.paramSwFormat,
+              formatCStr.map { UnsafeMutableRawPointer($0) }
+            ),
+            (IosPipHub.paramSwStride, UnsafeMutableRawPointer(stridePtr)),
+            (IosPipHub.paramSwPointer, baseAddr),
+          ])
+          return paramWords.withUnsafeMutableBytes { pBuf in
+            renderFn(ctx, pBuf.baseAddress)
+          }
+        }
+      }
+      free(formatCStr)
+    }
+    CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+
+    guard rc >= 0 else { return }
+
+    var formatDesc: CMVideoFormatDescription?
+    guard CMVideoFormatDescriptionCreateForImageBuffer(
+      allocator: kCFAllocatorDefault,
+      imageBuffer: pixelBuffer,
+      formatDescriptionOut: &formatDesc
+    ) == noErr, let validDesc = formatDesc else { return }
+
+    var timing = CMSampleTimingInfo(
+      duration: .invalid,
+      presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+      decodeTimeStamp: .invalid
+    )
+    var sampleBufferOut: CMSampleBuffer?
+    guard CMSampleBufferCreateReadyWithImageBuffer(
+      allocator: kCFAllocatorDefault,
+      imageBuffer: pixelBuffer,
+      formatDescription: validDesc,
+      sampleTiming: &timing,
+      sampleBufferOut: &sampleBufferOut
+    ) == noErr, let sampleBuffer = sampleBufferOut else { return }
+
+    if let attachments = CMSampleBufferGetSampleAttachmentsArray(
+      sampleBuffer, createIfNecessary: true) as? [NSMutableDictionary],
+      let first = attachments.first
+    {
+      first[kCMSampleAttachmentKey_DisplayImmediately as NSString] = kCFBooleanTrue
+    }
+
+    if layer.status == .failed {
+      layer.flush()
+    }
+    if layer.isReadyForMoreMediaData {
+      layer.enqueue(sampleBuffer)
+      stateLock.lock()
+      hasEnqueuedFirstFrame = true
+      stateLock.unlock()
+    }
+  }
+
+  private func stopPip(userRequested: Bool) {
+    pipPossibleTimer?.invalidate()
+    pipPossibleTimer = nil
+    finishPendingStart(success: false)
+    if let controller = pipController, controller.isPictureInPictureActive {
+      if userRequested {
+        restoringUI = true
+      }
+      controller.stopPictureInPicture()
+    } else {
+      cleanupPipResources(emitStoppedEvent: true)
+    }
+  }
+
+  private func cleanupPipResources(emitStoppedEvent: Bool) {
+    assert(Thread.isMainThread)
+    pipPossibleTimer?.invalidate()
+    pipPossibleTimer = nil
+    finishPendingStart(success: false)
+
+    stateLock.lock()
+    isShuttingDown = true
+    let ctx = renderContext
+    renderContext = nil
+    pixelBufferPool = nil
+    let view = hostView
+    hostView = nil
+    let controller = pipController
+    pipController = nil
+    stateLock.unlock()
+
+    controller?.delegate = nil
+
+    if let ctx = ctx {
+      mpvSetUpdateCallbackFn?(ctx, nil, nil)
+      renderQueue.sync {
+        // Drain any in-flight render call before freeing render context.
+      }
+      mpvFreeFn?(ctx)
+    }
+
+    view?.sampleBufferDisplayLayer.flushAndRemoveImage()
+    view?.removeFromSuperview()
+
+    if emitStoppedEvent {
+      eventSink?(false)
+    }
+  }
+
+  // MARK: - AVPictureInPictureControllerDelegate
+
+  func pictureInPictureControllerDidStartPictureInPicture(
+    _ pictureInPictureController: AVPictureInPictureController
+  ) {
+    eventSink?(true)
+    pictureInPictureController.invalidatePlaybackState()
+  }
+
+  func pictureInPictureController(
+    _ pictureInPictureController: AVPictureInPictureController,
+    failedToStartPictureInPictureWithError error: Error
+  ) {
+    NSLog("IosPipHub failed to start PiP: \(error)")
+    finishPendingStart(success: false)
+    cleanupPipResources(emitStoppedEvent: true)
+  }
+
+  func pictureInPictureController(
+    _ pictureInPictureController: AVPictureInPictureController,
+    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler:
+      @escaping (Bool) -> Void
+  ) {
+    restoringUI = true
+    completionHandler(true)
+  }
+
+  func pictureInPictureControllerDidStopPictureInPicture(
+    _ pictureInPictureController: AVPictureInPictureController
+  ) {
+    let wasRestoring = restoringUI
+    restoringUI = false
+    cleanupPipResources(emitStoppedEvent: false)
+    if !wasRestoring && UIApplication.shared.applicationState == .background {
+      methodChannel?.invokeMethod("onPipClosedInBackground", arguments: nil)
+    }
+    eventSink?(false)
+  }
+
+  // MARK: - AVPictureInPictureSampleBufferPlaybackDelegate
+
+  func pictureInPictureController(
+    _ pictureInPictureController: AVPictureInPictureController,
+    setPlaying playing: Bool
+  ) {
+    isPlayingState = playing
+    methodChannel?.invokeMethod("onPipSetPlaying", arguments: ["playing": playing])
+    pictureInPictureController.invalidatePlaybackState()
+  }
+
+  func pictureInPictureControllerTimeRangeForPlayback(
+    _ pictureInPictureController: AVPictureInPictureController
+  ) -> CMTimeRange {
+    CMTimeRange(start: .zero, duration: .positiveInfinity)
+  }
+
+  func pictureInPictureControllerIsPlaybackPaused(
+    _ pictureInPictureController: AVPictureInPictureController
+  ) -> Bool {
+    !isPlayingState
+  }
+
+  func pictureInPictureController(
+    _ pictureInPictureController: AVPictureInPictureController,
+    didTransitionToRenderSize newRenderSize: CMVideoDimensions
+  ) {
+    // No-op: software render size stays crisp at initial 16:9 pool size.
+  }
+
+  func pictureInPictureController(
+    _ pictureInPictureController: AVPictureInPictureController,
+    skipByInterval interval: CMTime,
+    completion completionHandler: @escaping () -> Void
+  ) {
+    let seconds = Int(interval.seconds.rounded())
+    if seconds != 0 {
+      methodChannel?.invokeMethod(
+        "onPipSkipByInterval", arguments: ["deltaSeconds": seconds])
+    }
+    completionHandler()
   }
 }

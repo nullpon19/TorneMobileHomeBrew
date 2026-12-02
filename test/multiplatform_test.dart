@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/gestures.dart';
@@ -8,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:tmhb/app/arib_sound.dart';
 import 'package:tmhb/app/desktop_window.dart';
 import 'package:tmhb/app/firetv_helper.dart';
+import 'package:tmhb/app/pip_controller.dart';
 import 'package:tmhb/app/providers.dart';
 import 'package:tmhb/app/state.dart';
 import 'package:tmhb/app/ui_control_mode.dart';
@@ -1051,5 +1054,173 @@ void main() {
       expect(PlayerSessionFullscreenHandoff.touchLandscapeLocked, isFalse);
       expect(PlayerSessionFullscreenHandoff.desktopFullscreen, isFalse);
     });
+
+    testWidgets(
+      'TouchPortraitBottomOverlayBar fits narrow and tablet widths and triggers callbacks',
+      (tester) async {
+        for (final width in [390.0, 664.0]) {
+          var interacted = 0;
+          var toggledMute = 0;
+          double? changedVol;
+          var toggledPip = 0;
+          var enteredFs = 0;
+
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                backgroundColor: Colors.black,
+                body: Center(
+                  child: SizedBox(
+                    width: width,
+                    height: width * 9 / 16,
+                    child: Stack(
+                      children: [
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          child: TouchPortraitBottomOverlayBar(
+                            key: const ValueKey(
+                              'touch_portrait_bottom_overlay_bar',
+                            ),
+                            volume: 65,
+                            muted: false,
+                            sliderWidth: width < 400 ? 84.0 : 108.0,
+                            showPip: true,
+                            onInteract: () => interacted++,
+                            onToggleMute: () => toggledMute++,
+                            onVolumeChanged: (v) => changedVol = v,
+                            onTogglePip: () => toggledPip++,
+                            onEnterFullscreen: () => enteredFs++,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          expect(tester.takeException(), isNull);
+
+          await tester.tap(find.byKey(const ValueKey('player_mute_button')));
+          await tester.tap(find.byKey(const ValueKey('player_pip_icon_button')));
+          await tester.tap(
+            find.byKey(const ValueKey('touch_portrait_fullscreen_overlay_button')),
+          );
+          await tester.pump();
+
+          final slider = tester.widget<Slider>(
+            find.byKey(const ValueKey('player_volume_slider')),
+          );
+          slider.onChanged?.call(42.0);
+
+          expect(toggledMute, 1);
+          expect(toggledPip, 1);
+          expect(enteredFs, 1);
+          expect(changedVol, 42.0);
+          expect(interacted, 2);
+        }
+      },
+    );
+
+    test(
+      'Touch split panel moves volume, PinP, fullscreen into video overlay and drops transport row',
+      () {
+        final src = File('lib/ui/player_screen.dart').readAsStringSync();
+        final splitLayoutStart = src.indexOf('Widget _buildTouchSplitLayout(');
+        final splitPanelStart = src.indexOf('Widget _buildTouchSplitPanel(');
+        final splitPanelEnd = src.indexOf(
+          'Widget _buildChaseSuggestionCard(',
+          splitPanelStart,
+        );
+        expect(splitLayoutStart, greaterThan(0));
+        expect(splitPanelStart, greaterThan(splitLayoutStart));
+        expect(splitPanelEnd, greaterThan(splitPanelStart));
+
+        final splitLayoutSrc = src.substring(splitLayoutStart, splitPanelStart);
+        final splitPanelSrc = src.substring(splitPanelStart, splitPanelEnd);
+
+        expect(splitLayoutSrc, contains('TouchPortraitBottomOverlayBar'));
+        expect(splitPanelSrc, isNot(contains('PlayerVolumeControl')));
+        expect(splitPanelSrc, isNot(contains('player_fullscreen_button')));
+        expect(splitPanelSrc, isNot(contains('player_pip_icon_button')));
+        expect(splitPanelSrc, contains('includeTransportButtons: false'));
+      },
+    );
+
+    test(
+      'PipController forwards iOS enterPip handle args, playback state, and native callbacks',
+      () async {
+        const methodChannel = MethodChannel('com.markun.tmhb/pip_ios_test');
+        final calls = <MethodCall>[];
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(methodChannel, (call) async {
+          calls.add(call);
+          if (call.method == 'enterPip' || call.method == 'updatePlaybackState') {
+            return true;
+          }
+          return null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(methodChannel, null));
+
+        final pip = PipController(
+          channel: methodChannel,
+          hasPlatformImplementationOverride: true,
+        );
+
+        final entered = await pip.enterPip(
+          aspectWidth: 16,
+          aspectHeight: 9,
+          mpvHandle: 0x123456,
+          isPlaying: true,
+          isLive: true,
+        );
+        expect(entered, isTrue);
+        expect(calls.last.arguments, {
+          'aspectWidth': 16,
+          'aspectHeight': 9,
+          'mpvHandle': 0x123456,
+          'isPlaying': true,
+          'isLive': true,
+        });
+
+        await pip.updatePlaybackState(isPlaying: false, isLive: true);
+        expect(calls.last.method, 'updatePlaybackState');
+        expect(calls.last.arguments, {'isPlaying': false, 'isLive': true});
+
+        bool? playingFromNative;
+        int? skipDelta;
+        var closedInBg = 0;
+        pip.setNativeCommandHandler(
+          onSetPlaying: (p) => playingFromNative = p,
+          onSkipByInterval: (d) => skipDelta = d,
+          onClosedInBackground: () => closedInBg++,
+        );
+
+        final codec = const StandardMethodCodec();
+        Future<void> simulateNative(String method, [Object? args]) async {
+          final completer = Completer<void>();
+          messenger.handlePlatformMessage(
+            methodChannel.name,
+            codec.encodeMethodCall(MethodCall(method, args)),
+            (_) => completer.complete(),
+          );
+          await completer.future;
+        }
+
+        await simulateNative('onPipSetPlaying', {'playing': false});
+        await simulateNative('onPipSkipByInterval', {'deltaSeconds': 15});
+        await simulateNative('onPipClosedInBackground');
+
+        expect(playingFromNative, isFalse);
+        expect(skipDelta, 15);
+        expect(closedInBg, 1);
+
+        pip.setNativeCommandHandler();
+      },
+    );
   });
 }

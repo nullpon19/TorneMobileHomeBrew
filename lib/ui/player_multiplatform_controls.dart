@@ -380,3 +380,89 @@ class _EdgeHitStrip extends StatelessWidget {
     );
   }
 }
+
+/// Bottom overlay control bar shown inside the touch split video area on tap:
+/// volume/mute on the left, optional PinP + fullscreen on the right.
+class TouchPortraitBottomOverlayBar extends StatelessWidget {
+  const TouchPortraitBottomOverlayBar({
+    super.key,
+    required this.volume,
+    required this.muted,
+    required this.sliderWidth,
+    required this.showPip,
+    required this.onInteract,
+    required this.onToggleMute,
+    required this.onVolumeChanged,
+    required this.onTogglePip,
+    required this.onEnterFullscreen,
+  });
+
+  final double volume;
+  final bool muted;
+  final double sliderWidth;
+  final bool showPip;
+  final VoidCallback onInteract;
+  final VoidCallback onToggleMute;
+  final ValueChanged<double> onVolumeChanged;
+  final VoidCallback onTogglePip;
+  final VoidCallback onEnterFullscreen;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onInteract,
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(8, 16, 8, 6),
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Colors.transparent, Colors.black87],
+          ),
+        ),
+        child: Row(
+          children: [
+            PlayerVolumeControl(
+              volume: volume,
+              muted: muted,
+              sliderWidth: sliderWidth,
+              onToggleMute: () {
+                onToggleMute();
+                onInteract();
+              },
+              onVolumeChanged: (value) {
+                onVolumeChanged(value);
+                onInteract();
+              },
+            ),
+            const Spacer(),
+            if (showPip)
+              IconButton(
+                key: const ValueKey('player_pip_icon_button'),
+                icon: const Icon(
+                  Icons.picture_in_picture_alt,
+                  color: Colors.white,
+                  size: 22,
+                ),
+                tooltip: 'PinP',
+                visualDensity: VisualDensity.compact,
+                onPressed: onTogglePip,
+              ),
+            IconButton(
+              key: const ValueKey('touch_portrait_fullscreen_overlay_button'),
+              icon: const Icon(
+                Icons.fullscreen,
+                color: Colors.white,
+                size: 24,
+              ),
+              tooltip: '全画面',
+              visualDensity: VisualDensity.compact,
+              onPressed: onEnterFullscreen,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

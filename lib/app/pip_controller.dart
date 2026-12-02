@@ -1,9 +1,10 @@
 /// Picture-in-Picture / floating mini-player controller via `com.markun.tmhb/pip`.
 ///
-/// Supported natively on Android (phone, tablet, Fire TV with Android 8+ PiP)
+/// Supported natively on Android (phone, tablet, Fire TV with Android 8+ PiP),
+/// iOS / iPadOS (AVPictureInPictureController via AVSampleBufferDisplayLayer),
 /// and desktop platforms (macOS / Windows always-on-top mini window).
-/// Safely reports unsupported (`false`) on iOS (pending future native video-layer
-/// PiP bridging), Web, and test environments without a registered plugin handler.
+/// Safely reports unsupported (`false`) on Web and test environments without a
+/// registered plugin handler.
 library;
 
 import 'dart:async';
@@ -39,7 +40,47 @@ class PipController {
 
   bool get _hasPlatformImplementation =>
       _hasPlatformImplementationOverride ??
-      (!kIsWeb && (Platform.isAndroid || Platform.isMacOS || Platform.isWindows));
+      (!kIsWeb &&
+          (Platform.isAndroid ||
+              Platform.isIOS ||
+              Platform.isMacOS ||
+              Platform.isWindows));
+
+  /// Registers callbacks invoked by native PiP controls (such as iOS PiP
+  /// window play/pause, skip, or background dismissal). Pass null to clear.
+  void setNativeCommandHandler({
+    void Function(bool playing)? onSetPlaying,
+    void Function(int deltaSeconds)? onSkipByInterval,
+    VoidCallback? onClosedInBackground,
+  }) {
+    if (onSetPlaying == null &&
+        onSkipByInterval == null &&
+        onClosedInBackground == null) {
+      _channel.setMethodCallHandler(null);
+      return;
+    }
+    _channel.setMethodCallHandler((call) async {
+      final args = call.arguments as Map<dynamic, dynamic>?;
+      switch (call.method) {
+        case 'onPipSetPlaying':
+          final playing = args?['playing'] as bool?;
+          if (playing != null) {
+            onSetPlaying?.call(playing);
+          }
+          break;
+        case 'onPipSkipByInterval':
+          final delta = (args?['deltaSeconds'] as num?)?.toInt();
+          if (delta != null) {
+            onSkipByInterval?.call(delta);
+          }
+          break;
+        case 'onPipClosedInBackground':
+          onClosedInBackground?.call();
+          break;
+      }
+      return null;
+    });
+  }
 
   Future<bool> isSupported() async {
     if (_isSupportedOverride != null) return _isSupportedOverride;
@@ -53,7 +94,13 @@ class PipController {
     }
   }
 
-  Future<bool> enterPip({int aspectWidth = 16, int aspectHeight = 9}) async {
+  Future<bool> enterPip({
+    int aspectWidth = 16,
+    int aspectHeight = 9,
+    int? mpvHandle,
+    bool? isPlaying,
+    bool? isLive,
+  }) async {
     if (_isSupportedOverride == false ||
         (_isSupportedOverride == null && !_hasPlatformImplementation)) {
       return false;
@@ -62,6 +109,9 @@ class PipController {
       return await _channel.invokeMethod<bool>('enterPip', {
             'aspectWidth': aspectWidth,
             'aspectHeight': aspectHeight,
+            'mpvHandle': ?mpvHandle,
+            'isPlaying': ?isPlaying,
+            'isLive': ?isLive,
           }) ??
           false;
     } on MissingPluginException {
@@ -82,6 +132,26 @@ class PipController {
       return false;
     } on PlatformException {
       return false;
+    }
+  }
+
+  Future<void> updatePlaybackState({
+    required bool isPlaying,
+    bool? isLive,
+  }) async {
+    if (_isSupportedOverride == false ||
+        (_isSupportedOverride == null && !_hasPlatformImplementation)) {
+      return;
+    }
+    try {
+      await _channel.invokeMethod<bool>('updatePlaybackState', {
+        'isPlaying': isPlaying,
+        'isLive': ?isLive,
+      });
+    } on MissingPluginException {
+      // Safe no-op in tests or unsupported platforms.
+    } on PlatformException {
+      // Non-fatal.
     }
   }
 
