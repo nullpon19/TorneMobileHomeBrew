@@ -6,6 +6,7 @@
 /// action to release it immediately, and sees confirmation if it auto-releases.
 library;
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -27,7 +28,7 @@ class BackgroundSessionNotifier {
   bool get _supported =>
       _hasPlatformImplementationOverride ?? (!kIsWeb && Platform.isIOS);
 
-  void setOnStopRequested(VoidCallback? handler) {
+  void setOnStopRequested(FutureOr<void> Function()? handler) {
     if (!_supported) return;
     if (handler == null) {
       _channel.setMethodCallHandler(null);
@@ -35,7 +36,7 @@ class BackgroundSessionNotifier {
     }
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'onBackgroundStopRequested') {
-        handler();
+        await handler();
       }
       return null;
     });

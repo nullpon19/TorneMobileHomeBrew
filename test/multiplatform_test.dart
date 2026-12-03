@@ -1331,8 +1331,13 @@ void main() {
         expect(swift, contains('name: "vid", value: "auto"'));
 
         final playerSrc = File('lib/ui/player_screen.dart').readAsStringSync();
-        final pipStart = playerSrc.indexOf('Future<void> _togglePip(');
-        final pipSrc = playerSrc.substring(pipStart, pipStart + 2600);
+        final recoverStart = playerSrc.indexOf(
+          'Future<void> _recoverIosVideoOutputAfterPipFailure()',
+        );
+        expect(recoverStart, greaterThan(0));
+        final toggleStart = playerSrc.indexOf('Future<void> _togglePip(');
+        expect(toggleStart, greaterThan(recoverStart));
+        final pipSrc = playerSrc.substring(recoverStart, toggleStart + 1000);
         final disposeIdx = pipSrc.indexOf("'VideoOutputManager.Dispose'");
         expect(disposeIdx, greaterThan(0));
         expect(
@@ -1345,6 +1350,7 @@ void main() {
         );
         expect(pipSrc, contains('WidgetsBinding.instance.endOfFrame'));
         expect(pipSrc, contains('wasLastStartContextBusy'));
+        expect(pipSrc, contains('_pipController.enterPip('));
       },
     );
 
@@ -2683,6 +2689,120 @@ void main() {
         expect(swiftSrc, contains('class LocalNotificationHub'));
         expect(swiftSrc, contains('TMHB_BG_SESSION'));
         expect(swiftSrc, contains('STOP_SESSION'));
+      },
+    );
+
+    test(
+      'iOS standby auto-PiP, background release order, and compact interruption banner are wired',
+      () {
+        final swiftSrc = File('ios/Runner/AppDelegate.swift').readAsStringSync();
+        expect(
+          swiftSrc,
+          contains('canStartPictureInPictureAutomaticallyFromInline = true'),
+        );
+        expect(
+          swiftSrc,
+          contains('pictureInPictureControllerWillStartPictureInPicture('),
+        );
+        expect(swiftSrc, contains('onAutoPipWillStart'));
+        expect(swiftSrc, contains('attachMpvToActivePip'));
+        expect(
+          swiftSrc,
+          contains('beginBackgroundTask(withName: "IosPipCloseRelease")'),
+        );
+
+        final playerSrc = File('lib/ui/player_screen.dart').readAsStringSync();
+        final suspendStart = playerSrc.indexOf(
+          'Future<void> _suspendUpstreamOnStartError()',
+        );
+        expect(suspendStart, isNonNegative);
+        final suspendSlice = playerSrc.substring(
+          suspendStart,
+          suspendStart + 900,
+        );
+        final upstreamIdx = suspendSlice.indexOf('suspendUpstream()');
+        final stopIdx = suspendSlice.indexOf('.stop()');
+        expect(upstreamIdx, isNonNegative);
+        expect(stopIdx, greaterThan(upstreamIdx));
+
+        final bannerStart = playerSrc.indexOf(
+          'Widget _buildInterruptionBanner()',
+        );
+        expect(bannerStart, isNonNegative);
+        final bannerSlice = playerSrc.substring(bannerStart);
+        expect(bannerSlice, contains('LayoutBuilder'));
+        expect(bannerSlice, contains('if (!releasedIdle &&'));
+
+        expect(playerSrc, contains('_pipController.attachMpvToActivePip'));
+        expect(playerSrc, isNot(contains('_tryAutoIosPipThenFallbackPause')));
+      },
+    );
+
+    test(
+      'PipController attaches mpv to active PiP and awaits native auto-PiP/close callbacks',
+      () async {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        const channel = MethodChannel('com.markun.tmhb/pip');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        MethodCall? recordedCall;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          recordedCall = call;
+          if (call.method == 'attachMpvToActivePip') return true;
+          return null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+        final controller = PipController(
+          channel: channel,
+          isSupportedOverride: true,
+          hasPlatformImplementationOverride: true,
+        );
+
+        final attached = await controller.attachMpvToActivePip(
+          mpvHandle: 4242,
+          isPlaying: true,
+          isLive: true,
+          hwdec: 'auto-copy',
+        );
+        expect(attached, isTrue);
+        expect(recordedCall?.method, 'attachMpvToActivePip');
+        final args = Map<String, dynamic>.from(
+          recordedCall?.arguments as Map<dynamic, dynamic>,
+        );
+        expect(args['mpvHandle'], 4242);
+        expect(args['isPlaying'], isTrue);
+        expect(args['isLive'], isTrue);
+        expect(args['hwdec'], 'auto-copy');
+
+        var autoPipCompleted = false;
+        var closedInBgCompleted = false;
+        controller.setNativeCommandHandler(
+          onAutoPipWillStart: () async {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+            autoPipCompleted = true;
+          },
+          onClosedInBackground: () async {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+            closedInBgCompleted = true;
+          },
+        );
+        addTearDown(() => controller.setNativeCommandHandler());
+
+        const codec = StandardMethodCodec();
+        await messenger.handlePlatformMessage(
+          channel.name,
+          codec.encodeMethodCall(const MethodCall('onAutoPipWillStart')),
+          (_) {},
+        );
+        expect(autoPipCompleted, isTrue);
+
+        await messenger.handlePlatformMessage(
+          channel.name,
+          codec.encodeMethodCall(const MethodCall('onPipClosedInBackground')),
+          (_) {},
+        );
+        expect(closedInBgCompleted, isTrue);
       },
     );
   });

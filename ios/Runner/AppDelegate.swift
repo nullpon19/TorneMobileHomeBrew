@@ -430,6 +430,9 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
   private var nowPlayingDuration: Double?
   private var nowPlayingElapsed: Double?
   private var pipStartBgTaskId: UIBackgroundTaskIdentifier = .invalid
+  private var pipCloseBgTaskId: UIBackgroundTaskIdentifier = .invalid
+  private var isStandbyOnly: Bool = false
+  private var autoPipEnabled: Bool = false
 
   func register(messenger: FlutterBinaryMessenger) {
     let channel = FlutterMethodChannel(
@@ -461,7 +464,30 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     case "isSupported":
       result(AVPictureInPictureController.isPictureInPictureSupported())
     case "setAutoPipEnabled":
+      let args = call.arguments as? [String: Any] ?? [:]
+      let enabled = (args["enabled"] as? Bool) ?? false
+      autoPipEnabled = enabled
+      DispatchQueue.main.async { [weak self] in
+        self?.syncAutoPipStandbyOnMain(enabled: enabled)
+      }
       result(true)
+    case "attachMpvToActivePip":
+      let args = call.arguments as? [String: Any] ?? [:]
+      let aspectW = max(1, (args["aspectWidth"] as? NSNumber)?.intValue ?? 16)
+      let aspectH = max(1, (args["aspectHeight"] as? NSNumber)?.intValue ?? 9)
+      let handleVal = (args["mpvHandle"] as? NSNumber)?.int64Value ?? 0
+      let playing = args["isPlaying"] as? Bool ?? true
+      let live = args["isLive"] as? Bool ?? false
+      let hwdec = args["hwdec"] as? String ?? "auto-copy"
+      attachMpvToActivePip(
+        mpvHandleValue: handleVal,
+        aspectWidth: aspectW,
+        aspectHeight: aspectH,
+        isPlaying: playing,
+        isLive: live,
+        hwdec: hwdec,
+        result: result
+      )
     case "updatePlaybackState":
       let args = call.arguments as? [String: Any] ?? [:]
       if let playing = args["isPlaying"] as? Bool {
@@ -627,6 +653,304 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     }
   }
 
+  private func enqueueStandbyFrame(
+    layer: AVSampleBufferDisplayLayer,
+    width: Int32 = 160,
+    height: Int32 = 90
+  ) {
+    var pixelBufferOut: CVPixelBuffer?
+    let attrs = [
+      kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+      kCVPixelBufferWidthKey: Int(width),
+      kCVPixelBufferHeightKey: Int(height),
+      kCVPixelBufferBytesPerRowAlignmentKey: 64,
+      kCVPixelBufferMetalCompatibilityKey: true,
+      kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+    ] as CFDictionary
+    guard CVPixelBufferCreate(
+      kCFAllocatorDefault,
+      Int(width),
+      Int(height),
+      kCVPixelFormatType_32BGRA,
+      attrs,
+      &pixelBufferOut
+    ) == kCVReturnSuccess,
+      let pixelBuffer = pixelBufferOut
+    else { return }
+
+    CVPixelBufferLockBaseAddress(pixelBuffer, [])
+    if let baseAddr = CVPixelBufferGetBaseAddress(pixelBuffer) {
+      let stride = CVPixelBufferGetBytesPerRow(pixelBuffer)
+      for y in 0..<Int(height) {
+        let rowPtr = baseAddr.advanced(by: y * stride).assumingMemoryBound(to: UInt32.self)
+        for x in 0..<Int(width) {
+          rowPtr[x] = 0xFF10_141C
+        }
+      }
+    }
+    CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+
+    CVBufferSetAttachment(
+      pixelBuffer,
+      kCVImageBufferColorPrimariesKey,
+      kCVImageBufferColorPrimaries_ITU_R_709_2,
+      .shouldPropagate
+    )
+    CVBufferSetAttachment(
+      pixelBuffer,
+      kCVImageBufferTransferFunctionKey,
+      kCVImageBufferTransferFunction_ITU_R_709_2,
+      .shouldPropagate
+    )
+
+    var formatDesc: CMVideoFormatDescription?
+    guard CMVideoFormatDescriptionCreateForImageBuffer(
+      allocator: kCFAllocatorDefault,
+      imageBuffer: pixelBuffer,
+      formatDescriptionOut: &formatDesc
+    ) == noErr, let validDesc = formatDesc else { return }
+
+    let pts = layer.controlTimebase.map { CMTimebaseGetTime($0) }
+      ?? CMClockGetTime(CMClockGetHostTimeClock())
+    var timing = CMSampleTimingInfo(
+      duration: .invalid,
+      presentationTimeStamp: pts,
+      decodeTimeStamp: .invalid
+    )
+    var sampleBufferOut: CMSampleBuffer?
+    guard CMSampleBufferCreateReadyWithImageBuffer(
+      allocator: kCFAllocatorDefault,
+      imageBuffer: pixelBuffer,
+      formatDescription: validDesc,
+      sampleTiming: &timing,
+      sampleBufferOut: &sampleBufferOut
+    ) == noErr, let sampleBuffer = sampleBufferOut else { return }
+
+    if let attachments = CMSampleBufferGetSampleAttachmentsArray(
+      sampleBuffer, createIfNecessary: true) as? [NSMutableDictionary],
+      let first = attachments.first
+    {
+      first[kCMSampleAttachmentKey_DisplayImmediately as NSString] = kCFBooleanTrue
+    }
+
+    if layer.status == .failed || layer.requiresFlushToResumeDecoding {
+      layer.flush()
+    }
+    layer.enqueue(sampleBuffer)
+  }
+
+  private func syncAutoPipStandbyOnMain(enabled: Bool) {
+    assert(Thread.isMainThread)
+    if !enabled {
+      if isStandbyOnly && pipController?.isPictureInPictureActive != true {
+        cleanupPipResources(emitStoppedEvent: false)
+      } else {
+        pipController?.canStartPictureInPictureAutomaticallyFromInline = false
+      }
+      return
+    }
+    guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+    isPlayingState = true
+    if let controller = pipController {
+      if isStandbyOnly {
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        controller.invalidatePlaybackState()
+      }
+      return
+    }
+    guard let rootView = IosPipHub.activeRootView() else { return }
+    ensurePlaybackAudioSession()
+
+    let videoView = SampleBufferVideoView(
+      frame: CGRect(
+        x: max(0.0, (rootView.bounds.width - 160.0) / 2.0),
+        y: 80.0,
+        width: 160.0,
+        height: 90.0
+      )
+    )
+    rootView.insertSubview(videoView, at: 0)
+    enqueueStandbyFrame(layer: videoView.sampleBufferDisplayLayer)
+
+    let contentSource = AVPictureInPictureController.ContentSource(
+      sampleBufferDisplayLayer: videoView.sampleBufferDisplayLayer,
+      playbackDelegate: self
+    )
+    let controller = AVPictureInPictureController(contentSource: contentSource)
+    controller.delegate = self
+    controller.canStartPictureInPictureAutomaticallyFromInline = true
+
+    stateLock.lock()
+    isShuttingDown = false
+    isStandbyOnly = true
+    restoringUI = false
+    hostView = videoView
+    displayLayer = videoView.sampleBufferDisplayLayer
+    pipController = controller
+    stateLock.unlock()
+    controller.invalidatePlaybackState()
+  }
+
+  private func createAndAttachMpvRenderContext(
+    handlePtr: OpaquePointer,
+    token: Int,
+    hwdec: String,
+    onCompleteOnMain: @escaping (Bool) -> Void
+  ) {
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let self = self, let createFn = self.mpvCreateFn,
+        let setCbFn = self.mpvSetUpdateCallbackFn
+      else {
+        DispatchQueue.main.async { onCompleteOnMain(false) }
+        return
+      }
+
+      var createdCtx: OpaquePointer?
+      for attempt in 0..<40 {
+        self.stateLock.lock()
+        let aborted = self.isShuttingDown || self.activeSessionToken != token
+        self.stateLock.unlock()
+        if aborted {
+          DispatchQueue.main.async { onCompleteOnMain(false) }
+          return
+        }
+
+        let apiType = strdup("sw")
+        var paramWords = IosPipHub.packMpvRenderParams([
+          (IosPipHub.paramApiType, apiType.map { UnsafeMutableRawPointer($0) }),
+        ])
+        var ctxOut: OpaquePointer?
+        let rc = paramWords.withUnsafeMutableBytes { buf in
+          createFn(&ctxOut, handlePtr, buf.baseAddress)
+        }
+        free(apiType)
+        if rc >= 0, let validCtx = ctxOut {
+          createdCtx = validCtx
+          break
+        }
+        if attempt < 39 {
+          Thread.sleep(forTimeInterval: 0.025)
+        }
+      }
+
+      guard let validCtx = createdCtx else {
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self, self.activeSessionToken == token else {
+            onCompleteOnMain(false)
+            return
+          }
+          self.lastStartFailedBecauseContextBusy = true
+          self.setMpvStringProperty(handlePtr, name: "vid", value: "auto")
+          onCompleteOnMain(false)
+        }
+        return
+      }
+
+      self.stateLock.lock()
+      let stillActive = !self.isShuttingDown && self.activeSessionToken == token
+      if stillActive {
+        self.renderContext = validCtx
+      }
+      self.stateLock.unlock()
+
+      if !stillActive {
+        self.mpvFreeFn?(validCtx)
+        DispatchQueue.main.async { onCompleteOnMain(false) }
+        return
+      }
+
+      setCbFn(
+        validCtx,
+        { cbCtx in
+          guard let raw = cbCtx else { return }
+          let hub = Unmanaged<IosPipHub>.fromOpaque(raw).takeUnretainedValue()
+          hub.scheduleRenderFrame()
+        },
+        Unmanaged.passUnretained(self).toOpaque()
+      )
+
+      // Restore video track & apply safe hwdec now that the old GL renderer is gone.
+      self.setMpvStringProperty(handlePtr, name: "hwdec", value: hwdec)
+      self.setMpvStringProperty(handlePtr, name: "vid", value: "auto")
+      self.scheduleRenderFrame()
+
+      DispatchQueue.main.async {
+        onCompleteOnMain(true)
+      }
+    }
+  }
+
+  private func attachMpvToActivePip(
+    mpvHandleValue: Int64,
+    aspectWidth: Int,
+    aspectHeight: Int,
+    isPlaying: Bool,
+    isLive: Bool,
+    hwdec: String,
+    result: @escaping FlutterResult
+  ) {
+    guard mpvHandleValue != 0,
+      let handlePtr = OpaquePointer(bitPattern: Int(mpvHandleValue)),
+      resolveMpvSymbols()
+    else {
+      endPipStartBackgroundTask()
+      result(false)
+      return
+    }
+    stateLock.lock()
+    let hasActivePip = displayLayer != nil && pipController != nil
+    stateLock.unlock()
+    guard hasActivePip else {
+      endPipStartBackgroundTask()
+      result(false)
+      return
+    }
+
+    let (w, h) = computeRenderDimensions(aspectW: aspectWidth, aspectH: aspectHeight)
+    guard let pool = createPixelBufferPool(width: w, height: h) else {
+      endPipStartBackgroundTask()
+      result(false)
+      return
+    }
+
+    beginPipStartBackgroundTask()
+    activeSessionToken += 1
+    let token = activeSessionToken
+    isPlayingState = isPlaying
+    isLiveState = isLive
+    restoringUI = false
+    lastStartFailedBecauseContextBusy = false
+
+    stateLock.lock()
+    isShuttingDown = false
+    isStandbyOnly = false
+    renderInFlight = false
+    needsAnotherRender = false
+    renderedFrameCount = 0
+    hasEnqueuedFirstFrame = false
+    renderWidth = w
+    renderHeight = h
+    pixelBufferPool = pool
+    activeMpvHandle = handlePtr
+    stateLock.unlock()
+
+    createAndAttachMpvRenderContext(handlePtr: handlePtr, token: token, hwdec: hwdec) {
+      [weak self] success in
+      guard let self = self else {
+        result(false)
+        return
+      }
+      self.endPipStartBackgroundTask()
+      if success {
+        self.pipController?.invalidatePlaybackState()
+        result(true)
+      } else {
+        self.cleanupPipResources(emitStoppedEvent: false)
+        result(false)
+      }
+    }
+  }
+
   private func startPip(
     mpvHandleValue: Int64,
     aspectWidth: Int,
@@ -652,7 +976,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
       return
     }
 
-    // Tear down any previous session before starting a fresh one.
+    // Tear down any previous session or standby layer before starting manual PiP.
     cleanupPipResources(emitStoppedEvent: false)
 
     beginPipStartBackgroundTask()
@@ -670,6 +994,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     let (w, h) = computeRenderDimensions(aspectW: aspectWidth, aspectH: aspectHeight)
     guard let pool = createPixelBufferPool(width: w, height: h) else {
       pendingStartResult = nil
+      endPipStartBackgroundTask()
       result(false)
       return
     }
@@ -694,6 +1019,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
 
     stateLock.lock()
     isShuttingDown = false
+    isStandbyOnly = false
     renderInFlight = false
     needsAnotherRender = false
     renderedFrameCount = 0
@@ -709,77 +1035,14 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
 
     // Create libmpv software render context on a background queue with brief
     // retries so media_kit_video's TextureHW disposal finishes cleanly first.
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      guard let self = self, let createFn = self.mpvCreateFn,
-        let setCbFn = self.mpvSetUpdateCallbackFn
-      else { return }
-
-      var createdCtx: OpaquePointer?
-      for attempt in 0..<40 {
-        self.stateLock.lock()
-        let aborted = self.isShuttingDown || self.activeSessionToken != token
-        self.stateLock.unlock()
-        if aborted { return }
-
-        let apiType = strdup("sw")
-        var paramWords = IosPipHub.packMpvRenderParams([
-          (IosPipHub.paramApiType, apiType.map { UnsafeMutableRawPointer($0) }),
-        ])
-        var ctxOut: OpaquePointer?
-        let rc = paramWords.withUnsafeMutableBytes { buf in
-          createFn(&ctxOut, handlePtr, buf.baseAddress)
-        }
-        free(apiType)
-        if rc >= 0, let validCtx = ctxOut {
-          createdCtx = validCtx
-          break
-        }
-        if attempt < 39 {
-          Thread.sleep(forTimeInterval: 0.025)
-        }
-      }
-
-      guard let validCtx = createdCtx else {
-        DispatchQueue.main.async { [weak self] in
-          guard let self = self, self.activeSessionToken == token else { return }
-          self.lastStartFailedBecauseContextBusy = true
-          self.setMpvStringProperty(handlePtr, name: "vid", value: "auto")
-          self.finishPendingStart(success: false)
-          self.cleanupPipResources(emitStoppedEvent: false)
-        }
-        return
-      }
-
-      self.stateLock.lock()
-      let stillActive = !self.isShuttingDown && self.activeSessionToken == token
-      if stillActive {
-        self.renderContext = validCtx
-      }
-      self.stateLock.unlock()
-
-      if !stillActive {
-        self.mpvFreeFn?(validCtx)
-        return
-      }
-
-      setCbFn(
-        validCtx,
-        { cbCtx in
-          guard let raw = cbCtx else { return }
-          let hub = Unmanaged<IosPipHub>.fromOpaque(raw).takeUnretainedValue()
-          hub.scheduleRenderFrame()
-        },
-        Unmanaged.passUnretained(self).toOpaque()
-      )
-
-      // Restore video track & apply safe hwdec now that the old GL renderer is gone.
-      self.setMpvStringProperty(handlePtr, name: "hwdec", value: hwdec)
-      self.setMpvStringProperty(handlePtr, name: "vid", value: "auto")
-      self.scheduleRenderFrame()
-
-      DispatchQueue.main.async { [weak self] in
-        guard let self = self, self.activeSessionToken == token else { return }
+    createAndAttachMpvRenderContext(handlePtr: handlePtr, token: token, hwdec: hwdec) {
+      [weak self] success in
+      guard let self = self, self.activeSessionToken == token else { return }
+      if success {
         self.pollUntilPipPossible(token: token, deadline: Date().addingTimeInterval(4.5))
+      } else {
+        self.finishPendingStart(success: false)
+        self.cleanupPipResources(emitStoppedEvent: false)
       }
     }
   }
@@ -1037,6 +1300,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
 
     stateLock.lock()
     isShuttingDown = true
+    isStandbyOnly = false
     needsAnotherRender = false
     let ctx = renderContext
     renderContext = nil
@@ -1243,7 +1507,42 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     unregisterRemoteCommands()
   }
 
+  private func beginPipCloseBackgroundTask() {
+    endPipCloseBackgroundTask()
+    pipCloseBgTaskId = UIApplication.shared.beginBackgroundTask(withName: "IosPipCloseRelease") {
+      [weak self] in
+      DispatchQueue.main.async {
+        self?.endPipCloseBackgroundTask()
+      }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+      self?.endPipCloseBackgroundTask()
+    }
+  }
+
+  private func endPipCloseBackgroundTask() {
+    if pipCloseBgTaskId != .invalid {
+      let id = pipCloseBgTaskId
+      pipCloseBgTaskId = .invalid
+      UIApplication.shared.endBackgroundTask(id)
+    }
+  }
+
   // MARK: - AVPictureInPictureControllerDelegate
+
+  func pictureInPictureControllerWillStartPictureInPicture(
+    _ pictureInPictureController: AVPictureInPictureController
+  ) {
+    stateLock.lock()
+    let standby = isStandbyOnly
+    stateLock.unlock()
+    if standby {
+      beginPipStartBackgroundTask()
+      DispatchQueue.main.async { [weak self] in
+        self?.methodChannel?.invokeMethod("onAutoPipWillStart", arguments: nil)
+      }
+    }
+  }
 
   func pictureInPictureControllerDidStartPictureInPicture(
     _ pictureInPictureController: AVPictureInPictureController
@@ -1275,9 +1574,18 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
   ) {
     let wasRestoring = restoringUI
     restoringUI = false
-    cleanupPipResources(emitStoppedEvent: false)
-    if !wasRestoring && UIApplication.shared.applicationState == .background {
-      methodChannel?.invokeMethod("onPipClosedInBackground", arguments: nil)
+    let shouldReleaseInBackground =
+      !wasRestoring && UIApplication.shared.applicationState != .active
+    if shouldReleaseInBackground {
+      beginPipCloseBackgroundTask()
+      cleanupPipResources(emitStoppedEvent: false)
+      methodChannel?.invokeMethod("onPipClosedInBackground", arguments: nil) { [weak self] _ in
+        DispatchQueue.main.async {
+          self?.endPipCloseBackgroundTask()
+        }
+      }
+    } else {
+      cleanupPipResources(emitStoppedEvent: false)
     }
     eventSink?(false)
   }
@@ -1501,8 +1809,18 @@ final class LocalNotificationHub: NSObject, UNUserNotificationCenterDelegate {
   ) {
     if response.actionIdentifier == LocalNotificationHub.stopActionId {
       DispatchQueue.main.async { [weak self] in
-        self?.methodChannel?.invokeMethod("onBackgroundStopRequested", arguments: nil)
-        completionHandler()
+        guard let self = self else {
+          completionHandler()
+          return
+        }
+        self.beginGraceTask()
+        self.methodChannel?.invokeMethod("onBackgroundStopRequested", arguments: nil) {
+          [weak self] _ in
+          DispatchQueue.main.async {
+            self?.endGraceTask()
+            completionHandler()
+          }
+        }
       }
       return
     }

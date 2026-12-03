@@ -4058,9 +4058,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   final BackgroundSessionNotifier _bgNotifier = BackgroundSessionNotifier();
   bool _pausedByBackground = false;
   bool _releasedByBackgroundIdle = false;
-  bool _autoPipAttemptedForCurrentBackground = false;
   DateTime? _backgroundPausedAt;
   Timer? _backgroundIdleReleaseTimer;
+  Timer? _backgroundPauseGraceTimer;
   DateTime? _lastIosNowPlayingAt;
   String? _lastIosNowPlayingKey;
   StreamSubscription<bool>? _pipSubscription;
@@ -5608,9 +5608,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   Future<void> _suspendUpstreamOnStartError() async {
-    try {
-      await _player.stop().catchError((_) {});
-    } catch (_) {}
     if (widget.session case final UpstreamSuspendable suspendable) {
       try {
         await suspendable.suspendUpstream();
@@ -5621,12 +5618,19 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         );
       }
     }
+    try {
+      await _player
+          .stop()
+          .timeout(const Duration(milliseconds: 500), onTimeout: () {})
+          .catchError((_) {});
+    } catch (_) {}
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      _autoPipAttemptedForCurrentBackground = false;
+      _backgroundPauseGraceTimer?.cancel();
+      _backgroundPauseGraceTimer = null;
       _backgroundIdleReleaseTimer?.cancel();
       _backgroundIdleReleaseTimer = null;
       unawaited(_bgNotifier.cancelBackgroundSessionNotifications());
@@ -5678,10 +5682,24 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             autoPipEnabled &&
             _pipSupported &&
             _playingNow &&
-            !_userPaused &&
-            !_autoPipAttemptedForCurrentBackground) {
-          _autoPipAttemptedForCurrentBackground = true;
-          unawaited(_tryAutoIosPipThenFallbackPause());
+            !_userPaused) {
+          // Wait briefly for OS standby auto-PiP (pictureInPictureControllerWillStart);
+          // if the user locked the screen or OS did not start PiP, pause & notify.
+          _backgroundPauseGraceTimer?.cancel();
+          _backgroundPauseGraceTimer = Timer(
+            const Duration(milliseconds: 450),
+            () {
+              if (!mounted ||
+                  _inPipMode ||
+                  _iosPipStarting ||
+                  _releasedByBackgroundIdle ||
+                  WidgetsBinding.instance.lifecycleState ==
+                      AppLifecycleState.resumed) {
+                return;
+              }
+              _enterBackgroundPausedState();
+            },
+          );
         } else if (Platform.isIOS ||
             (Platform.isAndroid && !autoPipEnabled)) {
           _enterBackgroundPausedState();
@@ -8608,6 +8626,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (_exitingPlayback || !mounted) return;
     _exitingPlayback = true;
     _exitConfirmOpen = false;
+    _backgroundPauseGraceTimer?.cancel();
+    _backgroundPauseGraceTimer = null;
     _backgroundIdleReleaseTimer?.cancel();
     _backgroundIdleReleaseTimer = null;
     unawaited(_bgNotifier.cancelBackgroundSessionNotifications());
@@ -8826,6 +8846,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               unawaited(_desktopWindow.setFullscreen(false));
             }
             _lastAutoPipSent = false;
+            _backgroundPauseGraceTimer?.cancel();
+            _backgroundPauseGraceTimer = null;
             _backgroundIdleReleaseTimer?.cancel();
             _backgroundIdleReleaseTimer = null;
             _bgNotifier.setOnStopRequested(null);
@@ -9229,10 +9251,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             _queueRelativeSeek(Duration(seconds: deltaSeconds));
           }
         },
-        onClosedInBackground: () {
+        onClosedInBackground: () async {
           if (!mounted) return;
-          unawaited(_releaseSessionForBackgroundIdle(fromPipClose: true));
+          await _releaseSessionForBackgroundIdle(fromPipClose: true);
         },
+        onAutoPipWillStart: () => _onIosAutoPipWillStart(),
       );
     }
     _syncAutoPipState();
@@ -9272,9 +9295,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _pipSupported &&
         autoPipEnabled &&
         _playingNow &&
+        !_userPaused &&
         !_interrupted &&
         _error == null &&
-        !_switchingChannel;
+        !_switchingChannel &&
+        !_inPipMode &&
+        !_iosPipStarting &&
+        !_iosVideoOutputDetached;
     if (wantAutoPip != _lastAutoPipSent) {
       _lastAutoPipSent = wantAutoPip;
       unawaited(_pipController.setAutoPipEnabled(wantAutoPip));
@@ -9357,6 +9384,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     bool fromNotificationAction = false,
     bool fromPipClose = false,
   }) async {
+    _backgroundPauseGraceTimer?.cancel();
+    _backgroundPauseGraceTimer = null;
     _backgroundIdleReleaseTimer?.cancel();
     _backgroundIdleReleaseTimer = null;
     if (!mounted ||
@@ -9376,7 +9405,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _autoResumeTimer = null;
     _stallTimer?.cancel();
     _rebufferInstabilityTimer?.cancel();
-    unawaited(_player.stop().catchError((_) {}));
     await _suspendUpstreamOnStartError();
     if (Platform.isIOS) {
       unawaited(_pipController.clearNowPlaying());
@@ -9401,13 +9429,127 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
-  Future<void> _tryAutoIosPipThenFallbackPause() async {
-    await _togglePip(silentOnFailure: true);
-    if (!mounted || _inPipMode || _releasedByBackgroundIdle) return;
-    final lc = WidgetsBinding.instance.lifecycleState;
-    if (lc != AppLifecycleState.resumed) {
-      _enterBackgroundPausedState();
+  Future<void> _recoverIosVideoOutputAfterPipFailure() async {
+    final contextBusy = await _pipController.wasLastStartContextBusy();
+    if (contextBusy) {
+      // The previous GL TextureHW still owns mpv_render_context; never
+      // call VideoOutputManager.Create again or MPVHelpers.checkError
+      // will terminate the app. Resume vid on the existing output.
+      final platform = _player.platform;
+      if (platform is NativePlayer) {
+        await platform.setProperty('vid', 'auto');
+      }
+      if (mounted) {
+        setState(() => _iosVideoOutputDetached = false);
+      } else {
+        _iosVideoOutputDetached = false;
+      }
+      return;
     }
+    await _reattachIosVideoOutput();
+  }
+
+  Future<bool> _runIosPipStart({
+    required Future<bool> Function(int handle, String pipHwdec) startAction,
+    required bool waitForEndOfFrame,
+    required Duration preDisposeDelay,
+    required Duration postDisposeDelay,
+    required bool silentOnFailure,
+    required String logPrefix,
+  }) async {
+    _backgroundPauseGraceTimer?.cancel();
+    _backgroundPauseGraceTimer = null;
+    if (!_pipSupported || !mounted || _iosPipStarting) return false;
+    _iosPipStarting = true;
+    try {
+      final handle = await _player.handle;
+      final platform = _player.platform;
+      final pipHwdec = _hwdecMode == VideoHwdecMode.software
+          ? 'no'
+          : 'auto-copy';
+      // Stop video decoding into TextureHW first (while keeping audio alive)
+      // so its Worker queue drains cleanly before VideoOutputManager.Dispose.
+      if (platform is NativePlayer) {
+        await platform.setProperty('vid', 'no');
+      }
+      setState(() => _iosVideoOutputDetached = true);
+      if (waitForEndOfFrame) {
+        await WidgetsBinding.instance.endOfFrame;
+      }
+      await Future<void>.delayed(preDisposeDelay);
+      if (!mounted) return false;
+      await _mediaKitVideoChannel.invokeMethod<void>(
+        'VideoOutputManager.Dispose',
+        {'handle': handle.toString()},
+      );
+      await Future<void>.delayed(postDisposeDelay);
+      if (!mounted) return false;
+      final entered = await startAction(handle, pipHwdec);
+      if (!mounted) return false;
+      if (!entered) {
+        await _recoverIosVideoOutputAfterPipFailure();
+        if (!mounted) return false;
+        if (!silentOnFailure) {
+          _showHudMessage(
+            Icons.picture_in_picture_alt,
+            'ピクチャ イン ピクチャを開始できませんでした',
+          );
+        }
+        return false;
+      }
+      setState(() => _inPipMode = true);
+      return true;
+    } catch (e) {
+      _diag(DiagCategory.playback, '$logPrefix: $e');
+      await _recoverIosVideoOutputAfterPipFailure();
+      if (mounted && !silentOnFailure) {
+        _showHudMessage(
+          Icons.picture_in_picture_alt,
+          'ピクチャ イン ピクチャを開始できませんでした',
+        );
+      }
+      return false;
+    } finally {
+      _iosPipStarting = false;
+    }
+  }
+
+  Future<void> _onIosAutoPipWillStart() async {
+    _backgroundPauseGraceTimer?.cancel();
+    _backgroundPauseGraceTimer = null;
+    _backgroundIdleReleaseTimer?.cancel();
+    _backgroundIdleReleaseTimer = null;
+    if (!Platform.isIOS ||
+        !_pipSupported ||
+        !mounted ||
+        _iosVideoOutputDetached ||
+        _iosPipStarting ||
+        _releasedByBackgroundIdle ||
+        _exitingPlayback) {
+      return;
+    }
+    _pausedByBackground = false;
+    _backgroundPausedAt = null;
+    _closeOsd();
+    _dismissChannelPreview();
+    _closeDetail();
+    // Do not await SchedulerBinding.endOfFrame here because iOS may freeze
+    // vsync delivery immediately during background transition.
+    await _runIosPipStart(
+      waitForEndOfFrame: false,
+      preDisposeDelay: const Duration(milliseconds: 60),
+      postDisposeDelay: const Duration(milliseconds: 50),
+      silentOnFailure: true,
+      logPrefix: 'player: iOS auto-PiP attach failed',
+      startAction: (handle, pipHwdec) => _pipController.attachMpvToActivePip(
+        aspectWidth: 16,
+        aspectHeight: 9,
+        mpvHandle: handle,
+        isPlaying: _playingNow,
+        isLive: widget.live,
+        hwdec: pipHwdec,
+      ),
+    );
   }
 
   void _syncIosNowPlaying({bool force = false}) {
@@ -9551,12 +9693,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       setState(() {
         _iosVideoOutputDetached = false;
       });
+      _syncAutoPipState();
     } else {
       _iosVideoOutputDetached = false;
     }
   }
 
   Future<void> _togglePip({bool silentOnFailure = false}) async {
+    _backgroundPauseGraceTimer?.cancel();
+    _backgroundPauseGraceTimer = null;
     if (!_pipSupported || !mounted || _iosPipStarting) return;
     if (_inPipMode) {
       final exited = await _pipController.exitPip();
@@ -9572,86 +9717,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _closeDetail();
 
     if (Platform.isIOS) {
-      _iosPipStarting = true;
-      try {
-        final handle = await _player.handle;
-        final platform = _player.platform;
-        final pipHwdec = _hwdecMode == VideoHwdecMode.software
-            ? 'no'
-            : 'auto-copy';
-        // Stop video decoding into TextureHW first (while keeping audio alive)
-        // so its Worker queue drains cleanly before VideoOutputManager.Dispose.
-        if (platform is NativePlayer) {
-          await platform.setProperty('vid', 'no');
-        }
-        setState(() => _iosVideoOutputDetached = true);
-        await WidgetsBinding.instance.endOfFrame;
-        await Future<void>.delayed(const Duration(milliseconds: 120));
-        if (!mounted) return;
-        await _mediaKitVideoChannel.invokeMethod<void>(
-          'VideoOutputManager.Dispose',
-          {'handle': handle.toString()},
-        );
-        await Future<void>.delayed(const Duration(milliseconds: 80));
-        if (!mounted) return;
-        final entered = await _pipController.enterPip(
+      await _runIosPipStart(
+        waitForEndOfFrame: true,
+        preDisposeDelay: const Duration(milliseconds: 120),
+        postDisposeDelay: const Duration(milliseconds: 80),
+        silentOnFailure: silentOnFailure,
+        logPrefix: 'player: iOS PiP start failed',
+        startAction: (handle, pipHwdec) => _pipController.enterPip(
           aspectWidth: 16,
           aspectHeight: 9,
           mpvHandle: handle,
           isPlaying: _playingNow,
           isLive: widget.live,
           hwdec: pipHwdec,
-        );
-        if (!mounted) return;
-        if (!entered) {
-          final contextBusy = await _pipController.wasLastStartContextBusy();
-          if (contextBusy) {
-            // The previous GL TextureHW still owns mpv_render_context; never
-            // call VideoOutputManager.Create again or MPVHelpers.checkError
-            // will terminate the app. Resume vid on the existing output.
-            if (platform is NativePlayer) {
-              await platform.setProperty('vid', 'auto');
-            }
-            if (mounted) {
-              setState(() => _iosVideoOutputDetached = false);
-            }
-          } else {
-            await _reattachIosVideoOutput();
-          }
-          if (!mounted) return;
-          if (!silentOnFailure) {
-            _showHudMessage(
-              Icons.picture_in_picture_alt,
-              'ピクチャ イン ピクチャを開始できませんでした',
-            );
-          }
-          return;
-        }
-        setState(() => _inPipMode = true);
-      } catch (e) {
-        _diag(DiagCategory.playback, 'player: iOS PiP start failed: $e');
-        final contextBusy = await _pipController.wasLastStartContextBusy();
-        if (contextBusy) {
-          final platform = _player.platform;
-          if (platform is NativePlayer) {
-            await platform.setProperty('vid', 'auto');
-          }
-          if (mounted) {
-            setState(() => _iosVideoOutputDetached = false);
-          }
-        } else {
-          await _reattachIosVideoOutput();
-        }
-        if (!mounted) return;
-        if (!silentOnFailure) {
-          _showHudMessage(
-            Icons.picture_in_picture_alt,
-            'ピクチャ イン ピクチャを開始できませんでした',
-          );
-        }
-      } finally {
-        _iosPipStarting = false;
-      }
+        ),
+      );
       return;
     }
 
@@ -10360,6 +10440,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _pausedByBackground = false;
     _releasedByBackgroundIdle = false;
     _backgroundPausedAt = null;
+    _backgroundPauseGraceTimer?.cancel();
+    _backgroundPauseGraceTimer = null;
     _backgroundIdleReleaseTimer?.cancel();
     _backgroundIdleReleaseTimer = null;
     if (_osdBufferToppingUp) {
@@ -10377,6 +10459,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _pausedByBackground = false;
     _releasedByBackgroundIdle = false;
     _backgroundPausedAt = null;
+    _backgroundPauseGraceTimer?.cancel();
+    _backgroundPauseGraceTimer = null;
     _backgroundIdleReleaseTimer?.cancel();
     _backgroundIdleReleaseTimer = null;
     if (_liveSeekDebounceTimer?.isActive == true ||
@@ -15681,126 +15765,189 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         : (!_autoResumeDisabled && _autoResumeCountdown > 0
               ? 'あと $_autoResumeCountdown 秒で自動再接続します…（$_autoResumeAttempts回目）'
               : resumeHint);
-    return Positioned(
-      left: 0,
-      right: 0,
-      bottom: 0,
-      child: Container(
-        color: Colors.black87,
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-        child: Row(
-          children: [
-            Icon(
-              releasedIdle ? Icons.link_off : Icons.wifi_off,
-              color: Colors.amberAccent,
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    releasedIdle
-                        ? '接続を解放しました'
-                        : (widget.live ? '視聴が中断されました' : '再生が中断されました'),
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    countdownText,
-                    style: const TextStyle(
-                      color: Colors.amberAccent,
-                      fontSize: 13,
-                    ),
-                  ),
-                  if (_interruptDetail != null)
-                    Text(
-                      _interruptDetail!,
-                      style: const TextStyle(
-                        color: Colors.white70,
-                        fontSize: 12,
-                      ),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 12),
-            FocusTraversalGroup(
-              child: Wrap(
-                spacing: 10,
-                children: [
-                  FilledButton.icon(
-                    focusNode: _resumeButtonFocusNode,
-                    autofocus: true,
-                    onPressed: _resume,
-                    icon: const Icon(Icons.refresh),
-                    label: const Text('今すぐ再開'),
-                  ),
-                  if (widget.live &&
-                      (widget.onStartLiveAntennaMonitor != null ||
-                          widget.onDiagnoseLiveStartFailure != null))
-                    OutlinedButton.icon(
-                      key: const ValueKey('interrupt_check_reception_button'),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: const Color(0xFF4DD0E1),
-                        side: const BorderSide(color: Color(0xFF4DD0E1)),
-                      ),
-                      onPressed: () {
-                        _autoResumeTimer?.cancel();
-                        _setStartError(
-                          _interruptDetail ?? '視聴が中断されたため受信状態を確認しています。',
-                          fromMidStream: true,
-                        );
-                      },
-                      icon: const Icon(Icons.settings_input_antenna, size: 18),
-                      label: const Text('受信状態を確認'),
-                    ),
-                  if (widget.live &&
-                      !widget.isChasePlayback &&
-                      widget.onToggleChaseMode != null)
-                    OutlinedButton.icon(
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: Colors.amberAccent,
-                        side: const BorderSide(color: Colors.amberAccent),
-                      ),
-                      onPressed: () =>
-                          unawaited(_executeChaseModeToggle(true)),
-                      icon: const Icon(Icons.history, size: 18),
-                      label: const Text('録画タイムシフトで開く'),
-                    ),
-                  OutlinedButton.icon(
-                    focusNode: _closeBannerFocusNode,
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: Colors.white,
-                      side: const BorderSide(color: Colors.white54),
-                    ),
-                    onPressed: () {
-                      _autoResumeTimer?.cancel();
-                      setState(() {
-                        _autoResumeDisabled = true;
-                        _autoResumeCountdown = 0;
-                        _interrupted = false;
-                      });
-                      WidgetsBinding.instance.addPostFrameCallback((_) {
-                        if (mounted && _rootFocusNode.canRequestFocus) {
-                          _rootFocusNode.requestFocus();
-                        }
-                      });
-                    },
-                    icon: const Icon(Icons.close, size: 18),
-                    label: const Text('閉じる'),
-                  ),
-                ],
-              ),
-            ),
-          ],
+    final leadingIcon = Icon(
+      releasedIdle ? Icons.link_off : Icons.wifi_off,
+      color: Colors.amberAccent,
+    );
+    final textColumn = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          releasedIdle
+              ? '接続を解放しました'
+              : (widget.live ? '視聴が中断されました' : '再生が中断されました'),
+          style: const TextStyle(
+            color: Colors.white,
+            fontWeight: FontWeight.bold,
+          ),
         ),
+        const SizedBox(height: 2),
+        Text(
+          countdownText,
+          style: const TextStyle(
+            color: Colors.amberAccent,
+            fontSize: 13,
+          ),
+        ),
+        if (_interruptDetail != null)
+          Text(
+            _interruptDetail!,
+            style: const TextStyle(
+              color: Colors.white70,
+              fontSize: 12,
+            ),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+      ],
+    );
+    final actionButtons = <Widget>[
+      FilledButton.icon(
+        focusNode: _resumeButtonFocusNode,
+        autofocus: true,
+        onPressed: _resume,
+        icon: const Icon(Icons.refresh),
+        label: const Text('今すぐ再開'),
+      ),
+      if (!releasedIdle &&
+          widget.live &&
+          (widget.onStartLiveAntennaMonitor != null ||
+              widget.onDiagnoseLiveStartFailure != null))
+        OutlinedButton.icon(
+          key: const ValueKey('interrupt_check_reception_button'),
+          style: OutlinedButton.styleFrom(
+            foregroundColor: const Color(0xFF4DD0E1),
+            side: const BorderSide(color: Color(0xFF4DD0E1)),
+          ),
+          onPressed: () {
+            _autoResumeTimer?.cancel();
+            _setStartError(
+              _interruptDetail ?? '視聴が中断されたため受信状態を確認しています。',
+              fromMidStream: true,
+            );
+          },
+          icon: const Icon(Icons.settings_input_antenna, size: 18),
+          label: const Text('受信状態を確認'),
+        ),
+      if (!releasedIdle &&
+          widget.live &&
+          !widget.isChasePlayback &&
+          widget.onToggleChaseMode != null)
+        OutlinedButton.icon(
+          style: OutlinedButton.styleFrom(
+            foregroundColor: Colors.amberAccent,
+            side: const BorderSide(color: Colors.amberAccent),
+          ),
+          onPressed: () => unawaited(_executeChaseModeToggle(true)),
+          icon: const Icon(Icons.history, size: 18),
+          label: const Text('録画タイムシフトで開く'),
+        ),
+      OutlinedButton.icon(
+        focusNode: _closeBannerFocusNode,
+        style: OutlinedButton.styleFrom(
+          foregroundColor: Colors.white,
+          side: const BorderSide(color: Colors.white54),
+        ),
+        onPressed: () {
+          _autoResumeTimer?.cancel();
+          setState(() {
+            _autoResumeDisabled = true;
+            _autoResumeCountdown = 0;
+            _interrupted = false;
+          });
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && _rootFocusNode.canRequestFocus) {
+              _rootFocusNode.requestFocus();
+            }
+          });
+        },
+        icon: const Icon(Icons.close, size: 18),
+        label: const Text('閉じる'),
+      ),
+    ];
+    return Positioned.fill(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final isCompact = constraints.maxWidth < 560;
+          if (isCompact) {
+            return Align(
+              alignment: Alignment.bottomCenter,
+              child: Container(
+                key: const ValueKey('player_interruption_banner'),
+                width: double.infinity,
+                color: Colors.black87,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 10,
+                ),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: constraints.maxHeight > 0
+                        ? constraints.maxHeight
+                        : double.infinity,
+                  ),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.only(top: 2),
+                              child: leadingIcon,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(child: textColumn),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        FocusTraversalGroup(
+                          child: Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: actionButtons,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }
+          return Align(
+            alignment: Alignment.bottomCenter,
+            child: Container(
+              key: const ValueKey('player_interruption_banner'),
+              width: double.infinity,
+              color: Colors.black87,
+              padding: const EdgeInsets.symmetric(
+                horizontal: 20,
+                vertical: 14,
+              ),
+              child: Row(
+                children: [
+                  leadingIcon,
+                  const SizedBox(width: 12),
+                  Expanded(child: textColumn),
+                  const SizedBox(width: 12),
+                  Flexible(
+                    child: FocusTraversalGroup(
+                      child: Wrap(
+                        spacing: 10,
+                        runSpacing: 8,
+                        children: actionButtons,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
       ),
     );
   }
