@@ -1412,7 +1412,8 @@ class DtcpProxy {
 
   /// Immediately drops the active upstream connection and halts background
   /// reconnect retries without permanently stopping the loopback server,
-  /// freeing the nasne tuner until [resetToLiveEdge] resumes streaming.
+  /// freeing the nasne tuner/stream slot until [resumeUpstream] or
+  /// [resetToLiveEdge] resumes streaming.
   Future<void> suspendUpstream() async {
     if (_stopRequested) return;
     _diag(
@@ -1421,8 +1422,13 @@ class DtcpProxy {
     );
     ++_legacyGeneration;
     ++_pumpGeneration;
-    _upstreamSuspended = _isLive || _isChaseRecording;
+    ++_serveGeneration;
+    _window.currentGeneration = _serveGeneration;
+    _upstreamSuspended = true;
     _queue.close();
+    final oldProducer = _producer;
+    _cancelProducer();
+    _window.notify();
     final oldIter = _iterator;
     _iterator = null;
     _fetcher.resetClient();
@@ -1434,6 +1440,54 @@ class DtcpProxy {
         onTimeout: () {},
       );
     }
+    if (oldProducer != null) {
+      await oldProducer.runFuture?.timeout(
+        const Duration(seconds: 2),
+        onTimeout: () {},
+      );
+    }
+  }
+
+  /// Re-enables upstream streaming after [suspendUpstream] (both seekable
+  /// recorded streams and non-seekable live/chase streams).
+  Future<void> resumeUpstream({bool forceReauthenticate = false}) async {
+    if (_stopRequested || !_upstreamSuspended) return;
+    if (!_seekable) {
+      if (_isLive || _isChaseRecording) {
+        await resetToLiveEdge(forceReauthenticate: forceReauthenticate);
+        return;
+      }
+      _diag(
+        DiagCategory.playback,
+        'proxy: resuming non-seekable upstream (reauth=$forceReauthenticate)',
+      );
+      if (forceReauthenticate) {
+        await _onReauthenticate?.call();
+      }
+      if (_stopRequested) return;
+      _consecutiveReconnectErrors = 0;
+      _lastUpstreamError = null;
+      _queue = _PlaintextQueue();
+      _upstreamSuspended = false;
+      _isReconnectingUpstream = false;
+      _downstreamGone = false;
+      _legacyPumpActive = true;
+      _pumpFuture = _pump();
+      return;
+    }
+    _diag(
+      DiagCategory.playback,
+      'proxy: resuming seekable upstream (reauth=$forceReauthenticate)',
+    );
+    if (forceReauthenticate) {
+      await _onReauthenticate?.call();
+    }
+    if (_stopRequested) return;
+    _consecutiveReconnectErrors = 0;
+    _lastUpstreamError = null;
+    _window.anchor(0);
+    _upstreamSuspended = false;
+    _isReconnectingUpstream = false;
   }
 
   /// Repositions a chunked time-seekable recorded stream to [target] using
@@ -2109,6 +2163,16 @@ class DtcpProxy {
         );
       }
       response.contentLength = reqEnd - reqStart + 1;
+      await response.close();
+      return;
+    }
+
+    if (_upstreamSuspended) {
+      _diag(
+        DiagCategory.playback,
+        'proxy: rejecting trailing seekable request while upstream is suspended',
+      );
+      response.statusCode = HttpStatus.serviceUnavailable;
       await response.close();
       return;
     }

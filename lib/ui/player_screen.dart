@@ -5913,6 +5913,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           );
         }
       }
+    } else if (widget.session case final UpstreamSuspendable suspendable) {
+      try {
+        await suspendable.resumeUpstream(forceReauthenticate: true);
+      } catch (e) {
+        _diag(
+          DiagCategory.playback,
+          'player: retry resumeUpstream failed: $e',
+        );
+      }
     }
     if (!mounted ||
         _conflictHandled ||
@@ -6669,6 +6678,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   Future<void> _resume() async {
     if (!mounted || _conflictHandled || _switchingChannel) return;
+    final wasReleasedByBackground = _releasedByBackgroundIdle;
     _diag(
       DiagCategory.playback,
       'player: resuming after an interruption at '
@@ -6811,7 +6821,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       var resumeUri = widget.session.mediaUri;
       if (widget.live) {
         if (widget.session case final LiveEdgeResettable resettable) {
-          var forceReauth = _autoResumeAttempts >= 1;
+          var forceReauth = _autoResumeAttempts >= 1 || wasReleasedByBackground;
           if (widget.session case final StreamTransferMetrics metrics) {
             if (metrics.consecutiveReconnectErrors > 0) forceReauth = true;
           }
@@ -6824,6 +6834,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         resumeUri = resumeUri.replace(
           queryParameters: {'live_edge': '${++_liveEdgeSeq}'},
         );
+      } else if (widget.session case final UpstreamSuspendable suspendable) {
+        await suspendable.resumeUpstream(
+          forceReauthenticate: wasReleasedByBackground,
+        );
+        if (!mounted || _conflictHandled || _switchingChannel) return;
       }
       var resumeStart = (!widget.live && _effectiveRecordedPosition > Duration.zero)
           ? _effectiveRecordedPosition

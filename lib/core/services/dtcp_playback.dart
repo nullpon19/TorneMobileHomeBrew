@@ -59,6 +59,13 @@ class PlaybackKeySource {
     await _session.close();
   }
 
+  /// Closes the current AKE session to free nasne resources immediately while
+  /// keeping this key source reusable if the user later resumes playback.
+  Future<void> suspendSession() async {
+    if (_closed) return;
+    await _session.close();
+  }
+
   /// The key for [label]: immediate when already delivered, a
   /// bounded wait while the session is alive, and a
   /// re-authentication when the session has ended without it.
@@ -437,7 +444,19 @@ class _DtcpPlaybackSession
       _proxy.resetToLiveEdge(forceReauthenticate: forceReauthenticate);
 
   @override
-  Future<void> suspendUpstream() => _proxy.suspendUpstream();
+  Future<void> suspendUpstream() async {
+    _fetcher.resetClient();
+    try {
+      await _proxy.suspendUpstream();
+      await _keySource?.suspendSession();
+    } finally {
+      _fetcher.resetClient();
+    }
+  }
+
+  @override
+  Future<void> resumeUpstream({bool forceReauthenticate = false}) =>
+      _proxy.resumeUpstream(forceReauthenticate: forceReauthenticate);
 
   @override
   Future<void> stop() async {

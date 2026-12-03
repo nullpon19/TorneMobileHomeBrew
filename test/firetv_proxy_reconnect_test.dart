@@ -1016,5 +1016,116 @@ void main() {
         expect(upstreamConnections, greaterThanOrEqualTo(2));
       },
     );
+
+    test(
+      'suspendUpstream drops seekable recorded upstream socket, halts reconnect loop, rejects trailing GET with 503, and resumes cleanly after resumeUpstream',
+      () async {
+        final exchangeKey = hexToBytes(katPcpExchangeKey);
+        final payload = Uint8List.fromList(List.filled(4096, 0x47));
+        final packet = _buildTestPcpPacket(exchangeKey, payload);
+        var upstreamConnections = 0;
+        var reauthCalls = 0;
+        final firstConnected = Completer<void>();
+        final firstClosed = Completer<void>();
+
+        final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close());
+        server.listen((socket) async {
+          upstreamConnections++;
+          final connNo = upstreamConnections;
+          if (connNo == 1 && !firstConnected.isCompleted) {
+            firstConnected.complete();
+          }
+          socket.write(
+            'HTTP/1.1 200 OK\r\n'
+            'Content-Type: application/x-dtcp1\r\n\r\n',
+          );
+          socket.add(packet);
+          await socket.flush();
+          if (connNo == 1) {
+            // Keep first recorded stream open until client closes it (simulates active PiP stream).
+            try {
+              await socket.drain<void>();
+            } catch (_) {
+            } finally {
+              await socket.close();
+              if (!firstClosed.isCompleted) firstClosed.complete();
+            }
+          } else {
+            await socket.close();
+          }
+        });
+
+        final diag = DiagLog(
+          (cat, msg) => printOnFailure('[$cat] $msg'),
+          (_) => true,
+        );
+        final fetcher = DtcpMediaFetcher(diag: diag);
+        addTearDown(fetcher.close);
+
+        final proxy = await DtcpProxy.start(
+          contentUrl: Uri.parse('http://127.0.0.1:${server.port}/recorded'),
+          keyForLabel: (_) async => exchangeKey,
+          fetcher: fetcher,
+          diag: diag,
+          totalBytes: payload.length * 4,
+          totalDuration: const Duration(seconds: 60),
+          isLive: false,
+          autoReconnect: true,
+          onReauthenticate: () async {
+            reauthCalls++;
+          },
+        );
+        addTearDown(proxy.stop);
+
+        // Start a seekable recorded playback request.
+        final playClient = HttpClient();
+        addTearDown(() => playClient.close(force: true));
+        final playReq = await playClient.getUrl(proxy.uri);
+        final playResp = await playReq.close();
+        expect(playResp.statusCode, HttpStatus.ok);
+        final initialBytes = Completer<void>();
+        final playSub = playResp.listen((chunk) {
+          if (chunk.isNotEmpty && !initialBytes.isCompleted) {
+            initialBytes.complete();
+          }
+        }, onError: (_) {});
+        addTearDown(() => playSub.cancel());
+        await firstConnected.future.timeout(const Duration(seconds: 2));
+        await initialBytes.future.timeout(const Duration(seconds: 2));
+
+        // Suspend upstream (e.g. PiP dismissed with ×): must drop upstream TCP socket
+        // immediately and NOT spawn a reconnect attempt.
+        await proxy.suspendUpstream();
+        await firstClosed.future.timeout(const Duration(seconds: 2));
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        expect(upstreamConnections, 1);
+
+        // Trailing mpv GET while suspended must be rejected with 503 and NOT reconnect upstream.
+        final trailingClient = HttpClient();
+        addTearDown(() => trailingClient.close(force: true));
+        final trailingReq = await trailingClient.getUrl(proxy.uri);
+        final trailingResp = await trailingReq.close();
+        await trailingResp.drain<void>();
+        expect(trailingResp.statusCode, HttpStatus.serviceUnavailable);
+        expect(upstreamConnections, 1);
+
+        // Explicit resume re-authenticates and cleanly serves recorded bytes again.
+        await proxy.resumeUpstream(forceReauthenticate: true);
+        expect(reauthCalls, 1);
+        final retryClient = HttpClient();
+        addTearDown(() => retryClient.close(force: true));
+        final retryReq = await retryClient.getUrl(proxy.uri);
+        final retryResp = await retryReq.close();
+        expect(retryResp.statusCode, HttpStatus.ok);
+        final out = BytesBuilder(copy: false);
+        await for (final chunk in retryResp.timeout(const Duration(seconds: 3))) {
+          out.add(chunk);
+          if (out.length >= 188) break;
+        }
+        expect(out.length, greaterThanOrEqualTo(188));
+        expect(upstreamConnections, greaterThanOrEqualTo(2));
+      },
+    );
   });
 }

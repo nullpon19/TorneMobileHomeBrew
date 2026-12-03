@@ -231,6 +231,7 @@ abstract interface class LiveEdgeResettable {
 /// server alive for a user-triggered retry via [LiveEdgeResettable].
 abstract interface class UpstreamSuspendable {
   Future<void> suspendUpstream();
+  Future<void> resumeUpstream({bool forceReauthenticate = false});
 }
 
 /// Optional playback position sink for chase-recording sessions so background
