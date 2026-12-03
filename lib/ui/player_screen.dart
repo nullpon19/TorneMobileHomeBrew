@@ -5675,7 +5675,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           !_exitingPlayback &&
           !_releasedByBackgroundIdle) {
         final autoPipEnabled = ref.read(autoPipOnBackgroundProvider);
-        if (Platform.isIOS || (Platform.isAndroid && !autoPipEnabled)) {
+        if (Platform.isIOS ||
+            (Platform.isAndroid && (!autoPipEnabled || !_lastAutoPipSent))) {
           _enterBackgroundPausedState();
         }
       }
@@ -9205,7 +9206,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (!mounted) return;
     setState(() => _pipSupported = supported);
     if (!supported) return;
-    if (Platform.isIOS) {
+    if (Platform.isIOS || Platform.isAndroid) {
       _pipController.setNativeCommandHandler(
         onSetPlaying: (playing) {
           if (!mounted) return;
@@ -9383,9 +9384,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     await _suspendUpstreamOnStartError();
     if (Platform.isIOS) {
       unawaited(_pipController.clearNowPlaying());
-      if (fromNotificationAction || fromPipClose) {
-        unawaited(_bgNotifier.cancelBackgroundSessionNotifications());
-      }
+    }
+    if (fromNotificationAction || fromPipClose) {
+      unawaited(_bgNotifier.cancelBackgroundSessionNotifications());
     }
     unawaited(_bgNotifier.endBackgroundGraceTask());
     final releaseMinutes = ref.read(backgroundIdleReleaseMinutesProvider);
@@ -9401,6 +9402,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _buffering = false;
         _interruptDetail = detail;
       });
+      _syncAutoPipState();
     }
   }
 

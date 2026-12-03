@@ -23,6 +23,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Rational
@@ -34,6 +35,7 @@ import android.system.StructPollfd
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -70,9 +72,13 @@ class MainActivity : FlutterActivity() {
     private var pendingStoragePermissionResult: MethodChannel.Result? = null
     private var pendingLogExportFiles: List<Map<String, Any>>? = null
     private var pendingLogExportResult: MethodChannel.Result? = null
+    private var pipMethodChannel: MethodChannel? = null
     private var pipEventSink: EventChannel.EventSink? = null
     private var autoPipEnabled = false
     private var inPipMode = false
+    private var activityStopped = false
+    private var pipDismissDispatched = false
+    private var exitedPipAtMs = 0L
     @Volatile
     private var fireTvBannerSynced = false
 
@@ -236,8 +242,8 @@ class MainActivity : FlutterActivity() {
                     akeEventSink = null
                 }
             })
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PIP_CHANNEL)
-            .setMethodCallHandler { call, result ->
+        pipMethodChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PIP_CHANNEL)
+        pipMethodChannel?.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "isSupported" -> result.success(isPipSupported())
                     "enterPip" -> {
@@ -399,9 +405,26 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        activityStopped = false
+        pipDismissDispatched = false
+    }
+
     override fun onPause() {
         stopAntennaTone()
         super.onPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        activityStopped = true
+        val exitedPipRecently =
+            exitedPipAtMs > 0L &&
+                (SystemClock.elapsedRealtime() - exitedPipAtMs) < 1500L
+        if (inPipMode || exitedPipRecently) {
+            notifyPipClosedInBackground()
+        }
     }
 
     override fun onDestroy() {
@@ -616,8 +639,27 @@ class MainActivity : FlutterActivity() {
         newConfig: Configuration,
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        val wasInPip = inPipMode
         inPipMode = isInPictureInPictureMode
         mainHandler.post { pipEventSink?.success(isInPictureInPictureMode) }
+        if (isInPictureInPictureMode) {
+            pipDismissDispatched = false
+            exitedPipAtMs = 0L
+        } else if (wasInPip) {
+            exitedPipAtMs = SystemClock.elapsedRealtime()
+            if (activityStopped || lifecycle.currentState == Lifecycle.State.CREATED) {
+                notifyPipClosedInBackground()
+            }
+        }
+    }
+
+    private fun notifyPipClosedInBackground() {
+        if (pipDismissDispatched) return
+        pipDismissDispatched = true
+        exitedPipAtMs = 0L
+        mainHandler.post {
+            pipMethodChannel?.invokeMethod("onPipClosedInBackground", null)
+        }
     }
 
     private fun launchTailscale(): Boolean =
@@ -693,6 +735,9 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        activityStopped = false
+        pipDismissDispatched = false
+        exitedPipAtMs = 0L
         syncFireTvLauncherBannerAsync()
     }
 
