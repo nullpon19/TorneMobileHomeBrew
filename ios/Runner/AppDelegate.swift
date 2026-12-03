@@ -412,6 +412,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
   private var displayLayer: AVSampleBufferDisplayLayer?
   private var pipController: AVPictureInPictureController?
   private var pipPossibleTimer: Timer?
+  private var standbyFrameTimer: Timer?
   private var pendingStartResult: FlutterResult?
   private var activeSessionToken: Int = 0
   private var activeMpvHandle: OpaquePointer?
@@ -497,8 +498,18 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
         isLiveState = live
       }
       DispatchQueue.main.async { [weak self] in
-        self?.pipController?.invalidatePlaybackState()
-        self?.refreshNowPlayingRateOnMain()
+        guard let self = self else { return }
+        if self.isStandbyOnly {
+          if self.isPlayingState && self.autoPipEnabled {
+            self.pipController?.canStartPictureInPictureAutomaticallyFromInline = true
+            self.startStandbyFrameTimerOnMain()
+          } else {
+            self.pipController?.canStartPictureInPictureAutomaticallyFromInline = false
+            self.stopStandbyFrameTimerOnMain()
+          }
+        }
+        self.pipController?.invalidatePlaybackState()
+        self.refreshNowPlayingRateOnMain()
       }
       result(true)
     case "updateNowPlaying":
@@ -603,7 +614,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     return true
   }
 
-  private static func activeRootView() -> UIView? {
+  private static func activeWindowAndRootView() -> (UIWindow, UIView)? {
     let window = UIApplication.shared.connectedScenes
       .compactMap { $0 as? UIWindowScene }
       .flatMap { $0.windows }
@@ -612,7 +623,32 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
         .compactMap { $0 as? UIWindowScene }
         .flatMap { $0.windows }
         .first
-    return window?.rootViewController?.view
+    guard let win = window, let root = win.rootViewController?.view else { return nil }
+    return (win, root)
+  }
+
+  private static func insertBehindRootView(
+    _ videoView: UIView,
+    in window: UIWindow,
+    rootView: UIView
+  ) {
+    if let container = rootView.superview {
+      container.insertSubview(videoView, belowSubview: rootView)
+    } else {
+      window.insertSubview(videoView, at: 0)
+    }
+  }
+
+  private static func inlineVideoFrame(
+    for rootView: UIView,
+    aspectWidth: Int = 16,
+    aspectHeight: Int = 9
+  ) -> CGRect {
+    let bounds = rootView.bounds
+    let targetW = max(320.0, bounds.width)
+    let ratio = CGFloat(max(1, aspectHeight)) / CGFloat(max(1, aspectWidth))
+    let targetH = min(max(180.0, bounds.height), (targetW * ratio).rounded())
+    return CGRect(x: 0.0, y: 0.0, width: targetW, height: targetH)
   }
 
   private func computeRenderDimensions(aspectW: Int, aspectH: Int) -> (Int32, Int32) {
@@ -713,7 +749,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     let pts = layer.controlTimebase.map { CMTimebaseGetTime($0) }
       ?? CMClockGetTime(CMClockGetHostTimeClock())
     var timing = CMSampleTimingInfo(
-      duration: .invalid,
+      duration: CMTime(value: 1, timescale: 2),
       presentationTimeStamp: pts,
       decodeTimeStamp: .invalid
     )
@@ -736,12 +772,53 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     if layer.status == .failed || layer.requiresFlushToResumeDecoding {
       layer.flush()
     }
-    layer.enqueue(sampleBuffer)
+    if layer.isReadyForMoreMediaData {
+      layer.enqueue(sampleBuffer)
+    }
+  }
+
+  private func stopStandbyFrameTimerOnMain() {
+    standbyFrameTimer?.invalidate()
+    standbyFrameTimer = nil
+  }
+
+  private func startStandbyFrameTimerOnMain() {
+    assert(Thread.isMainThread)
+    stopStandbyFrameTimerOnMain()
+    stateLock.lock()
+    let standby = isStandbyOnly
+    let layer = displayLayer
+    stateLock.unlock()
+    guard standby, isPlayingState, let targetLayer = layer else { return }
+    enqueueStandbyFrame(layer: targetLayer)
+    pipController?.invalidatePlaybackState()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+      guard let self = self, self.isStandbyOnly, self.isPlayingState else { return }
+      self.pipController?.invalidatePlaybackState()
+    }
+    standbyFrameTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) {
+      [weak self] _ in
+      guard let self = self else { return }
+      self.stateLock.lock()
+      let stillStandby = self.isStandbyOnly
+      let currentLayer = self.displayLayer
+      self.stateLock.unlock()
+      guard stillStandby,
+        self.isPlayingState,
+        self.pipController?.isPictureInPictureActive != true,
+        let activeLayer = currentLayer
+      else {
+        self.stopStandbyFrameTimerOnMain()
+        return
+      }
+      self.enqueueStandbyFrame(layer: activeLayer)
+    }
   }
 
   private func syncAutoPipStandbyOnMain(enabled: Bool) {
     assert(Thread.isMainThread)
     if !enabled {
+      stopStandbyFrameTimerOnMain()
       if isStandbyOnly && pipController?.isPictureInPictureActive != true {
         cleanupPipResources(emitStoppedEvent: false)
       } else {
@@ -754,23 +831,19 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     if let controller = pipController {
       if isStandbyOnly {
         controller.canStartPictureInPictureAutomaticallyFromInline = true
-        controller.invalidatePlaybackState()
+        startStandbyFrameTimerOnMain()
       }
       return
     }
-    guard let rootView = IosPipHub.activeRootView() else { return }
+    guard let (window, rootView) = IosPipHub.activeWindowAndRootView() else { return }
     ensurePlaybackAudioSession()
 
     let videoView = SampleBufferVideoView(
-      frame: CGRect(
-        x: max(0.0, (rootView.bounds.width - 160.0) / 2.0),
-        y: 80.0,
-        width: 160.0,
-        height: 90.0
-      )
+      frame: IosPipHub.inlineVideoFrame(for: rootView)
     )
-    rootView.insertSubview(videoView, at: 0)
-    enqueueStandbyFrame(layer: videoView.sampleBufferDisplayLayer)
+    videoView.autoresizingMask = [.flexibleWidth, .flexibleBottomMargin]
+    IosPipHub.insertBehindRootView(videoView, in: window, rootView: rootView)
+    videoView.layoutIfNeeded()
 
     let contentSource = AVPictureInPictureController.ContentSource(
       sampleBufferDisplayLayer: videoView.sampleBufferDisplayLayer,
@@ -788,7 +861,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     displayLayer = videoView.sampleBufferDisplayLayer
     pipController = controller
     stateLock.unlock()
-    controller.invalidatePlaybackState()
+    startStandbyFrameTimerOnMain()
   }
 
   private func createAndAttachMpvRenderContext(
@@ -914,6 +987,8 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     }
 
     beginPipStartBackgroundTask()
+    stopStandbyFrameTimerOnMain()
+    displayLayer?.flush()
     activeSessionToken += 1
     let token = activeSessionToken
     isPlayingState = isPlaying
@@ -971,7 +1046,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
       result(false)
       return
     }
-    guard let rootView = IosPipHub.activeRootView() else {
+    guard let (window, rootView) = IosPipHub.activeWindowAndRootView() else {
       result(false)
       return
     }
@@ -1000,14 +1075,15 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     }
 
     let videoView = SampleBufferVideoView(
-      frame: CGRect(
-        x: max(0.0, (rootView.bounds.width - 160.0) / 2.0),
-        y: 80.0,
-        width: 160.0,
-        height: 160.0 * CGFloat(aspectHeight) / CGFloat(aspectWidth)
+      frame: IosPipHub.inlineVideoFrame(
+        for: rootView,
+        aspectWidth: aspectWidth,
+        aspectHeight: aspectHeight
       )
     )
-    rootView.insertSubview(videoView, at: 0)
+    videoView.autoresizingMask = [.flexibleWidth, .flexibleBottomMargin]
+    IosPipHub.insertBehindRootView(videoView, in: window, rootView: rootView)
+    videoView.layoutIfNeeded()
 
     let contentSource = AVPictureInPictureController.ContentSource(
       sampleBufferDisplayLayer: videoView.sampleBufferDisplayLayer,
@@ -1296,6 +1372,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     assert(Thread.isMainThread)
     pipPossibleTimer?.invalidate()
     pipPossibleTimer = nil
+    stopStandbyFrameTimerOnMain()
     finishPendingStart(success: false)
 
     stateLock.lock()
@@ -1539,6 +1616,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     if standby {
       beginPipStartBackgroundTask()
       DispatchQueue.main.async { [weak self] in
+        self?.stopStandbyFrameTimerOnMain()
         self?.methodChannel?.invokeMethod("onAutoPipWillStart", arguments: nil)
       }
     }

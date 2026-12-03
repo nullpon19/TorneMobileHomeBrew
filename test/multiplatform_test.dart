@@ -2710,6 +2710,10 @@ void main() {
           swiftSrc,
           contains('beginBackgroundTask(withName: "IosPipCloseRelease")'),
         );
+        expect(swiftSrc, contains('belowSubview: rootView'));
+        expect(swiftSrc, contains('standbyFrameTimer'));
+        expect(swiftSrc, contains('inlineVideoFrame'));
+        expect(swiftSrc, isNot(contains('rootView.insertSubview(videoView, at: 0)')));
 
         final playerSrc = File('lib/ui/player_screen.dart').readAsStringSync();
         final suspendStart = playerSrc.indexOf(
