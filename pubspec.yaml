@@ -64,7 +64,7 @@ flutter_launcher_icons:
     image_path: "assets/icon/app_icon_macos_1024.png"
   image_path: "assets/icon/app_icon_1024.png"
   remove_alpha_ios: true
-  adaptive_icon_background: "#6E3FB3"
+  adaptive_icon_background: "#6F6F70"
   adaptive_icon_foreground: "assets/icon/app_icon_adaptive_fg_1024.png"
 
 # Vendored media_kit native-library packages (third_party/) replace the
