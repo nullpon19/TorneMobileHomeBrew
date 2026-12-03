@@ -25,5 +25,6 @@ void main() {
     );
     expect(appVersionName, '${match![1]}.${match[2]}.${match[3]}');
     expect(appBuildNumber, int.parse(match[4]!));
+    expect(appVersionLabel, 'バージョン $appVersionName（ビルド$appBuildNumber）');
   });
 }

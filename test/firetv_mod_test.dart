@@ -3603,11 +3603,14 @@ void main() {
         expect(await kv.read('firetv_epg_reserved_style'), 'fill');
 
         await tester.scrollUntilVisible(
-          find.textContaining('torne mobile HB'),
+          find.textContaining('torne mobile HB 勝手版 $appVersionLabel'),
           300,
           scrollable: find.byType(Scrollable).first,
         );
-        expect(find.textContaining('torne mobile HB'), findsOneWidget);
+        expect(
+          find.textContaining('torne mobile HB 勝手版 $appVersionLabel'),
+          findsOneWidget,
+        );
       },
     );
 
