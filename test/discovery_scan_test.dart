@@ -125,15 +125,19 @@ void main() {
       expect(order, ['ssdp', 'scan']);
     });
 
-    test('stops at the first non-empty result', () async {
+    test('merges SSDP and scan results and deduplicates by host', () async {
       final order = <String>[];
       final composite = CompositeDiscoveryService([
         _StubDiscovery('ssdp', [device('192.0.2.7')], order),
-        _StubDiscovery('scan', [device('192.0.2.9')], order),
+        _StubDiscovery(
+          'scan',
+          [device('192.0.2.7'), device('192.0.2.9')],
+          order,
+        ),
       ]);
       final found = await composite.discover();
-      expect(found.map((d) => d.host), ['192.0.2.7']);
-      expect(order, ['ssdp']);
+      expect(found.map((d) => d.host), ['192.0.2.7', '192.0.2.9']);
+      expect(order, ['ssdp', 'scan']);
     });
   });
 }

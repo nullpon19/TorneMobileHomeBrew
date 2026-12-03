@@ -853,36 +853,73 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
     super.dispose();
   }
 
+  FutureProvider<EpgGuide> _guideProviderForBand(RegisteredNasne reg, int band) {
+    return switch (band) {
+      bsBroadcastingType => bsEpgGuideProvider(reg),
+      csBroadcastingType => csEpgGuideProvider(reg),
+      _ => epgGuideProvider(reg),
+    };
+  }
+
+  Map<int, List<int>> _watchLogosForBand(RegisteredNasne reg, int band) =>
+      switch (band) {
+        bsBroadcastingType =>
+          ref.watch(bsChannelLogosProvider(reg)).value ??
+          const <int, List<int>>{},
+        csBroadcastingType =>
+          ref.watch(csChannelLogosProvider(reg)).value ??
+          const <int, List<int>>{},
+        _ =>
+          ref.watch(channelLogosProvider(reg)).value ??
+          const <int, List<int>>{},
+      };
+
+  void _invalidateBandForReg(
+    RegisteredNasne reg,
+    int band, {
+    bool includeLogos = false,
+  }) {
+    switch (band) {
+      case bsBroadcastingType:
+        ref.invalidate(bsChannelsProvider(reg));
+        ref.invalidate(bsEpgGuideProvider(reg));
+      case csBroadcastingType:
+        ref.invalidate(csChannelsProvider(reg));
+        ref.invalidate(csEpgGuideProvider(reg));
+      default:
+        ref.invalidate(channelsProvider(reg));
+        ref.invalidate(epgGuideProvider(reg));
+    }
+    if (includeLogos) {
+      unawaited(
+        invalidateChannelLogosWithCacheReset(
+          ref,
+          reg,
+          broadcastingType: band,
+        ),
+      );
+    }
+  }
+
+  bool _hasCsChannels(List<RegisteredNasne> activeRegs) {
+    if (_selectedBand == csBroadcastingType) return true;
+    for (final r in activeRegs) {
+      final channels = ref.watch(csChannelsProvider(r)).value;
+      if (channels != null && channels.isNotEmpty) return true;
+    }
+    return false;
+  }
+
   Future<void> _refreshEpgBand(List<RegisteredNasne> activeRegs) async {
+    final band = _selectedBand;
     for (final r in activeRegs) {
       ref.invalidate(schedulesProvider(r));
-      if (_selectedBand == terrestrialBroadcastingType) {
-        ref.invalidate(channelsProvider(r));
-        ref.invalidate(epgGuideProvider(r));
-        unawaited(
-          invalidateChannelLogosWithCacheReset(
-            ref,
-            r,
-            broadcastingType: terrestrialBroadcastingType,
-          ),
-        );
-      } else {
-        ref.invalidate(bsChannelsProvider(r));
-        ref.invalidate(bsEpgGuideProvider(r));
-        unawaited(
-          invalidateChannelLogosWithCacheReset(
-            ref,
-            r,
-            broadcastingType: bsBroadcastingType,
-          ),
-        );
-      }
+      _invalidateBandForReg(r, band, includeLogos: true);
     }
     await Future.wait([
       for (final r in activeRegs)
-        (_selectedBand == bsBroadcastingType
-                ? ref.read(bsEpgGuideProvider(r).future)
-                : ref.read(epgGuideProvider(r).future))
+        ref
+            .read(_guideProviderForBand(r, band).future)
             .then<void>((_) {}, onError: (_) {}),
     ]);
   }
@@ -892,17 +929,13 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
     RegisteredNasne? selected,
   ) {
     if (regs.isEmpty) return selected;
-    final isBs = _selectedBand == bsBroadcastingType;
+    final band = _selectedBand;
     if (selected != null) {
-      final async = isBs
-          ? ref.read(bsEpgGuideProvider(selected))
-          : ref.read(epgGuideProvider(selected));
+      final async = ref.read(_guideProviderForBand(selected, band));
       if (!async.hasError) return selected;
     }
     for (final r in regs) {
-      final async = isBs
-          ? ref.read(bsEpgGuideProvider(r))
-          : ref.read(epgGuideProvider(r));
+      final async = ref.read(_guideProviderForBand(r, band));
       if (!async.hasError) return r;
     }
     return selected ?? regs.first;
@@ -923,16 +956,10 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
     }
     final target = _resolveActiveEpgReg(activeRegs, selected);
     if (target == null) return;
-    if (band == bsBroadcastingType) {
-      final bs = ref.read(bsEpgGuideProvider(target));
-      if (bs.hasValue && !bs.isLoading) {
-        ref.invalidate(bsEpgGuideProvider(target));
-      }
-    } else {
-      final t = ref.read(epgGuideProvider(target));
-      if (t.hasValue && !t.isLoading) {
-        ref.invalidate(epgGuideProvider(target));
-      }
+    final provider = _guideProviderForBand(target, band);
+    final current = ref.read(provider);
+    if (current.hasValue && !current.isLoading) {
+      ref.invalidate(provider);
     }
   }
 
@@ -969,7 +996,8 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
   void _applyLiveReturnTarget(LiveWatchedChannelTarget target) {
     final bandType = target.bandType;
     if (bandType == terrestrialBroadcastingType ||
-        bandType == bsBroadcastingType) {
+        bandType == bsBroadcastingType ||
+        bandType == csBroadcastingType) {
       _selectedBand = bandType!;
     }
     _selectedDay = _jstDateOf(target.exitedAt);
@@ -1239,14 +1267,22 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
   static DateTime _jstDayStart(DateTime jstDate) =>
       jstDate.subtract(const Duration(hours: 9));
 
-  Widget _buildBandSelector() {
+  Widget _buildBandSelector({required bool showCs}) {
     return SegmentedButton<int>(
-      segments: const [
-        ButtonSegment<int>(
+      segments: [
+        const ButtonSegment<int>(
           value: terrestrialBroadcastingType,
           label: Text('地デジ'),
         ),
-        ButtonSegment<int>(value: bsBroadcastingType, label: Text('BS')),
+        const ButtonSegment<int>(
+          value: bsBroadcastingType,
+          label: Text('BS'),
+        ),
+        if (showCs)
+          const ButtonSegment<int>(
+            value: csBroadcastingType,
+            label: Text('CS'),
+          ),
       ],
       selected: {_selectedBand},
       onSelectionChanged: (selection) {
@@ -1274,6 +1310,7 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
     final activeRegs = regs.length > 1
         ? regs
         : (reg != null ? [reg] : const <RegisteredNasne>[]);
+    final showCs = _hasCsChannels(activeRegs);
     return LayoutBuilder(
       builder: (context, constraints) {
         final inlineBand = constraints.maxWidth >= epgInlineBandBreakpoint;
@@ -1290,7 +1327,7 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     if (inlineBand) ...[
-                      Center(child: _buildBandSelector()),
+                      Center(child: _buildBandSelector(showCs: showCs)),
                       const SizedBox(width: 8),
                     ],
                     IconButton(
@@ -1348,29 +1385,33 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
                 )
               : ScrollConfiguration(
                   behavior: const _EpgScrollBehavior(),
-                  child: _buildBandGuide(reg, showBandRow: !inlineBand),
+                  child: _buildBandGuide(
+                    reg,
+                    showBandRow: !inlineBand,
+                    showCs: showCs,
+                  ),
                 ),
         );
       },
     );
   }
 
-  Widget _buildBandGuide(RegisteredNasne reg, {required bool showBandRow}) {
-    final isBs = _selectedBand == bsBroadcastingType;
+  Widget _buildBandGuide(
+    RegisteredNasne reg, {
+    required bool showBandRow,
+    required bool showCs,
+  }) {
+    final band = _selectedBand;
     final regs =
         ref.watch(registrationsProvider).value ?? const <RegisteredNasne>[];
     final activeRegs = regs.length > 1 ? regs : <RegisteredNasne>[reg];
     final isMultiNasne = activeRegs.length > 1;
     var guideReg = reg;
-    var guideAsync = isBs
-        ? ref.watch(bsEpgGuideProvider(reg))
-        : ref.watch(epgGuideProvider(reg));
+    var guideAsync = ref.watch(_guideProviderForBand(reg, band));
     if (isMultiNasne && guideAsync.hasError) {
       for (final candidate in activeRegs) {
         if (candidate.host == reg.host) continue;
-        final candidateAsync = isBs
-            ? ref.watch(bsEpgGuideProvider(candidate))
-            : ref.watch(epgGuideProvider(candidate));
+        final candidateAsync = ref.watch(_guideProviderForBand(candidate, band));
         if (!candidateAsync.hasError) {
           guideReg = candidate;
           guideAsync = candidateAsync;
@@ -1396,11 +1437,7 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
               const <RecordedTitle>[]),
     ];
     final reservedStyle = ref.watch(epgReservedStyleProvider);
-    final logos = isBs
-        ? (ref.watch(bsChannelLogosProvider(guideReg)).value ??
-              const <int, Uint8List>{})
-        : (ref.watch(channelLogosProvider(guideReg)).value ??
-              const <int, Uint8List>{});
+    final logos = _watchLogosForBand(guideReg, band);
 
     return Column(
       children: [
@@ -1413,7 +1450,7 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
               skipTraversal: true,
               onKeyEvent: (node, event) =>
                   _handleTopBarKeyEvent(node, event, inlineBand: false),
-              child: _buildBandSelector(),
+              child: _buildBandSelector(showCs: showCs),
             ),
           ),
         Expanded(
@@ -1426,12 +1463,7 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
               message: userMessageForError(e),
               onRetry: () {
                 for (final r in activeRegs) {
-                  if (isBs) {
-                    ref.invalidate(bsChannelsProvider(r));
-                    ref.invalidate(bsEpgGuideProvider(r));
-                  } else {
-                    ref.invalidate(epgGuideProvider(r));
-                  }
+                  _invalidateBandForReg(r, band);
                 }
               },
             ),
@@ -1447,7 +1479,8 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
                   _scheduleLiveReturnCursorSync(visibleGuide, pendingTarget);
                 } else if (pendingTarget.bandType !=
                         terrestrialBroadcastingType &&
-                    pendingTarget.bandType != bsBroadcastingType) {
+                    pendingTarget.bandType != bsBroadcastingType &&
+                    pendingTarget.bandType != csBroadcastingType) {
                   _pendingReturnTarget = null;
                 }
               }
@@ -2708,6 +2741,43 @@ void showEpgEventDetail(
       channelName: channelName,
       reservedNasneName: reservedNasneName,
       isRecordingNow: recordingNow,
+      onDeleteReservation: existingSchedule != null && !recordingNow
+          ? () async {
+              if (actionInFlight) return;
+              actionInFlight = true;
+              try {
+                final titleText =
+                    event.title ?? existingSchedule.title ?? 'この番組';
+                final ok = await confirmDialog(
+                  dialogContext,
+                  title: '予約を削除しますか？',
+                  message: '「$titleText」の予約を削除します。',
+                  confirmLabel: '予約を削除',
+                );
+                if (!ok) return;
+                final scopeContext =
+                    context.mounted ? context : dialogContext;
+                if (!scopeContext.mounted) return;
+                final container = ProviderScope.containerOf(scopeContext);
+                try {
+                  await container
+                      .read(deviceServicesProvider(ownerReg))
+                      .schedules
+                      .deleteSchedule(existingSchedule.id);
+                  container.invalidate(schedulesProvider(ownerReg));
+                } catch (e) {
+                  if (context.mounted) {
+                    showSnack(context, userMessageForError(e));
+                  }
+                  return;
+                }
+                if (dialogContext.mounted) Navigator.of(dialogContext).pop();
+                if (context.mounted) showSnack(context, '予約を削除しました');
+              } finally {
+                actionInFlight = false;
+              }
+            }
+          : null,
       onEditSchedule: existingSchedule != null
           ? () {
               if (actionInFlight) return;
@@ -2802,6 +2872,7 @@ class EpgEventDetailDialog extends StatefulWidget {
     this.reservedNasneName,
     this.isRecordingNow = false,
     this.onReserve,
+    this.onDeleteReservation,
     this.onEditSchedule,
     this.onStopRecording,
     this.onWatch,
@@ -2817,6 +2888,9 @@ class EpgEventDetailDialog extends StatefulWidget {
   /// Opens the prefilled reservation form (plan 28); null when
   /// the event has already ended or is already scheduled.
   final VoidCallback? onReserve;
+
+  /// Deletes the reservation directly from the EPG detail dialog.
+  final VoidCallback? onDeleteReservation;
 
   /// Opens [ScheduleDetailPage] for an already-reserved programme.
   final VoidCallback? onEditSchedule;
@@ -3042,6 +3116,12 @@ class _EpgEventDetailDialogState extends State<EpgEventDetailDialog> {
             onPressed: widget.onStopRecording,
             icon: const Icon(Icons.stop_circle_outlined, size: 18),
             label: const Text('録画を停止'),
+          ),
+        if (widget.onDeleteReservation != null)
+          OutlinedButton.icon(
+            onPressed: widget.onDeleteReservation,
+            icon: const Icon(Icons.delete_outline, size: 18),
+            label: const Text('予約を削除'),
           ),
         if (widget.onEditSchedule != null)
           FilledButton.icon(

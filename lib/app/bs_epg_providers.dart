@@ -79,6 +79,16 @@ final csChannelsProvider = FutureProvider.family<List<Channel>, RegisteredNasne>
   },
 );
 
+final csEpgGuideProvider = FutureProvider.family<EpgGuide, RegisteredNasne>(
+  (ref, reg) async {
+    final channels = await ref.watch(csChannelsProvider(reg).future);
+    return ref
+        .watch(deviceServicesProvider(reg))
+        .metadata
+        .getProgrammeGuide(csBroadcastingType, channels);
+  },
+);
+
 /// Station logos for CS (best-effort; degrades to an empty map if unsupported).
 final csChannelLogosProvider =
     FutureProvider.family<Map<int, List<int>>, RegisteredNasne>((ref, reg) {

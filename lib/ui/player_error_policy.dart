@@ -59,10 +59,16 @@ bool isUnseekableStreamError(String error) =>
     error.contains('Cannot seek in this stream') ||
     error.contains('force-seekable');
 
+/// True when [error] is a codec open or audio decode failure reported during
+/// active playback (non-fatal once [alreadyPlaying] is true).
+bool isCodecError(String error) =>
+    error.contains('Could not open codec') ||
+    error.contains('Error decoding audio');
+
 /// True when [error] is a transient single-frame decoder warning emitted by
 /// mpv/FFmpeg on TS PTS jumps or packet loss where playback continues cleanly.
 bool isBenignDecoderFrameError(String error) =>
-    error.contains('Error decoding audio') ||
+    isCodecError(error) ||
     error.contains('Error decoding video') ||
     error.contains('Invalid data found when processing input') ||
     error.contains('Could not decode') ||

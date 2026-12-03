@@ -14,6 +14,12 @@ library;
 /// service identifies itself with an X-AV-Server-Info header.
 const int mediaServicePort = 64220;
 
+/// Path of nasneHOME, the unit's built-in web UI, on the WebAPI port (64210).
+const String nasneHomePath = '/nasne_home/index.html';
+
+/// Canonical nasneHOME URL of a registered unit at [host].
+String nasneHomeUrl(String host) => 'http://$host:64210$nasneHomePath';
+
 /// Response payload kind of a WebAPI endpoint.
 enum ApiResponseKind { json, binary }
 

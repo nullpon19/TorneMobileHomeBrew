@@ -23,8 +23,10 @@ import 'ake_socket.dart';
 import 'arib_sound.dart';
 import 'debug_log.dart';
 import 'desktop_window.dart';
+import 'external_browser.dart';
 import 'file_pick.dart';
 import 'firetv_helper.dart';
+import 'log_export.dart';
 import 'log_folder.dart';
 import 'log_share.dart';
 import 'multicast_lock.dart';
@@ -62,11 +64,11 @@ final playbackWakelockProvider = Provider<PlaybackWakelock>(
   ),
 );
 
-/// Discovery chain (plan 16.3): SSDP first; when it finds nothing
-/// (multicast-restricted environments such as iOS sideloading), the
-/// unicast subnet scan runs. Manual registration stays available in
-/// the settings screen regardless. On Android the SSDP step holds a
-/// WifiManager.MulticastLock while searching (plan 17).
+/// Discovery chain (plan 16.3, revised for mixed Sony + Buffalo homes):
+/// SSDP and unicast subnet scan both run and their results are merged,
+/// deduplicated by host, so SSDP-silent units (e.g. Buffalo NS-N100) are not
+/// missed when another unit answers SSDP first. On Android the SSDP step
+/// holds a WifiManager.MulticastLock while searching (plan 17).
 final discoveryServiceProvider = Provider<DiscoveryService>(
   (ref) => CompositeDiscoveryService([
     SsdpDiscoveryService(
@@ -1578,6 +1580,20 @@ final debugLogFolderOpenerProvider = Provider<DebugLogFolderOpener?>((ref) {
   final dir = ref.watch(storeDirectoryProvider);
   if (dir == null) return null;
   return DebugLogFolderOpener(storeDirectory: dir);
+});
+
+/// Opens URLs in the system browser (e.g. registered unit's nasneHOME).
+final externalBrowserOpenerProvider = Provider<ExternalBrowserOpener>(
+  (ref) => ExternalBrowserOpener(),
+);
+
+/// Exports recorded debug logs into `Downloads/tmhb-log/` on Android / Fire TV.
+final debugLogDownloadsExporterProvider = Provider<DebugLogDownloadsExporter?>((
+  ref,
+) {
+  final dir = ref.watch(storeDirectoryProvider);
+  if (dir == null || !Platform.isAndroid) return null;
+  return DebugLogDownloadsExporter(storeDirectory: dir);
 });
 
 /// Picks a file's bytes for the credential import (plan 84).

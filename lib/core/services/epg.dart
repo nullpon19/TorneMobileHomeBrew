@@ -77,18 +77,18 @@ class WebApiEpgService {
       throw NasneError.parse('webapi:EPGVersionInfoGet',
           cause: 'empty version table');
     }
-    // The version table enumerates the services of the unit-side
-    // EPG database; the request asks for every segment of each, on
-    // both the basic and the extended side (plan 24).
-    // Terrestrial retains its validated parser. The BS version table may
-    // contain gaps and non-0xc000 records before valid later services.
-    final services = broadcastingType == 3
+    // Both parsers walk records by their flags-derived length; satellite
+    // (BS / CS) additionally keeps only services matching a non-data channel.
+    final isSatellite = broadcastingType == 3 || broadcastingType == 4;
+    final services = isSatellite
         ? parseSatelliteEpgVersionServices(versionTable, channels)
         : parseEpgVersionServices(versionTable);
     if (services.isEmpty) {
-      if (broadcastingType == 3) {
-        return completeBsEpgGuide(
-          const EpgGuide(broadcastingType: 3, services: []), channels);
+      if (isSatellite) {
+        return completeSatelliteEpgGuide(
+          EpgGuide(broadcastingType: broadcastingType, services: const []),
+          channels,
+        );
       }
       throw NasneError.parse('webapi:EPGVersionInfoGet',
           cause: 'no service records in version table');

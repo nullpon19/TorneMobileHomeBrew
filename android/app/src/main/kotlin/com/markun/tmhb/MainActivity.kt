@@ -3,7 +3,9 @@ package com.markun.tmhb
 import android.Manifest
 import android.app.PictureInPictureParams
 import android.app.UiModeManager
+import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -21,6 +23,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
+import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Rational
 import android.view.WindowManager
@@ -34,11 +37,13 @@ import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileDescriptor
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.InetAddress
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -63,6 +68,8 @@ class MainActivity : FlutterActivity() {
     private var antennaToneTargetHz = 440.0
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingStoragePermissionResult: MethodChannel.Result? = null
+    private var pendingLogExportFiles: List<Map<String, Any>>? = null
+    private var pendingLogExportResult: MethodChannel.Result? = null
     private var pipEventSink: EventChannel.EventSink? = null
     private var autoPipEnabled = false
     private var inPipMode = false
@@ -267,6 +274,129 @@ class MainActivity : FlutterActivity() {
                     pipEventSink = null
                 }
             })
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, EXTERNAL_BROWSER_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "openUrl" -> result.success(openUrlInBrowser(call.arguments as? String))
+                    else -> result.notImplemented()
+                }
+            }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, LOG_EXPORT_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "exportLogsToDownloads" -> startLogExport(call, result)
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun openUrlInBrowser(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return try {
+            startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun startLogExport(call: MethodCall, result: MethodChannel.Result) {
+        @Suppress("UNCHECKED_CAST")
+        val files = call.argument<List<Map<String, Any>>>("files") ?: emptyList()
+        if (files.isEmpty()) {
+            result.error("export_failed", "no files to export", null)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            runLogExportMediaStore(files, result)
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            if (pendingLogExportResult != null) {
+                result.error(
+                    "export_failed",
+                    "a log export is already waiting for permission",
+                    null,
+                )
+                return
+            }
+            pendingLogExportFiles = files
+            pendingLogExportResult = result
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                LOG_EXPORT_PERMISSION_REQUEST_CODE,
+            )
+            return
+        }
+        runLogExportLegacy(files, result)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun runLogExportLegacy(
+        files: List<Map<String, Any>>,
+        result: MethodChannel.Result,
+    ) {
+        try {
+            val downloads = Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_DOWNLOADS
+            )
+            val dir = File(downloads, LOG_EXPORT_DIRECTORY_NAME)
+            if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {
+                throw SecurityException("cannot create ${dir.absolutePath}")
+            }
+            for (file in files) {
+                val name = file["name"] as String
+                val bytes = file["bytes"] as ByteArray
+                File(dir, name).writeBytes(bytes)
+            }
+            result.success(dir.absolutePath)
+        } catch (e: SecurityException) {
+            result.error("permission_denied", e.message, null)
+        } catch (e: Exception) {
+            result.error("export_failed", e.message, null)
+        }
+    }
+
+    private fun runLogExportMediaStore(
+        files: List<Map<String, Any>>,
+        result: MethodChannel.Result,
+    ) {
+        if (Build.VERSION.SDK_INT < 29) {
+            runLogExportLegacy(files, result)
+            return
+        }
+        try {
+            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val relativePath =
+                Environment.DIRECTORY_DOWNLOADS + "/" + LOG_EXPORT_DIRECTORY_NAME
+            for (file in files) {
+                val name = file["name"] as String
+                val bytes = file["bytes"] as ByteArray
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, name)
+                    put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                    put(MediaStore.Downloads.RELATIVE_PATH, relativePath)
+                }
+                val uri = contentResolver.insert(collection, values)
+                    ?: throw IOException("MediaStore insert returned no URI for $name")
+                val stream = contentResolver.openOutputStream(uri)
+                    ?: throw IOException("MediaStore opened no stream for $name")
+                stream.use { it.write(bytes) }
+            }
+            result.success(relativePath)
+        } catch (e: SecurityException) {
+            result.error("permission_denied", e.message, null)
+        } catch (e: Exception) {
+            result.error("export_failed", e.message, null)
+        }
     }
 
     override fun onPause() {
@@ -623,6 +753,18 @@ class MainActivity : FlutterActivity() {
             val pending = pendingStoragePermissionResult
             pendingStoragePermissionResult = null
             pending?.success(granted)
+        } else if (requestCode == LOG_EXPORT_PERMISSION_REQUEST_CODE) {
+            val pending = pendingLogExportResult
+            val files = pendingLogExportFiles ?: emptyList()
+            pendingLogExportResult = null
+            pendingLogExportFiles = null
+            if (pending != null) {
+                if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                    runLogExportLegacy(files, pending)
+                } else {
+                    pending.error("permission_denied", "WRITE_EXTERNAL_STORAGE was not granted", null)
+                }
+            }
         }
     }
 
@@ -980,9 +1122,13 @@ class MainActivity : FlutterActivity() {
         private const val FIRETV_HELPER_CHANNEL = "com.markun.tmhb/firetv_helper"
         private const val PIP_CHANNEL = "com.markun.tmhb/pip"
         private const val PIP_EVENTS_CHANNEL = "com.markun.tmhb/pip_events"
+        private const val EXTERNAL_BROWSER_CHANNEL = "com.markun.tmhb/external_browser"
+        private const val LOG_EXPORT_CHANNEL = "com.markun.tmhb/log_export"
         private const val TAILSCALE_PACKAGE = "com.tailscale.ipn"
         private const val STORAGE_PERMISSION_REQUEST_CODE = 1001
         private const val MANAGE_STORAGE_REQUEST_CODE = 1002
+        private const val LOG_EXPORT_PERMISSION_REQUEST_CODE = 1003
+        private const val LOG_EXPORT_DIRECTORY_NAME = "tmhb-log"
         private const val MAX_CREDENTIAL_FILE_BYTES = 1_048_576L
         private const val MAX_CREDENTIAL_CANDIDATES = 100
     }

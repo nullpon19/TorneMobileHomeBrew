@@ -55,6 +55,12 @@ import UserNotifications
     {
       LocalNotificationHub.shared.register(messenger: bgNotifyRegistrar.messenger())
     }
+    // Native external browser channel (plan 154).
+    if let browserRegistrar = engineBridge.pluginRegistry.registrar(
+      forPlugin: "ExternalBrowserChannels")
+    {
+      ExternalBrowserHub.shared.register(messenger: browserRegistrar.messenger())
+    }
   }
 }
 
@@ -157,6 +163,35 @@ final class ShareHub {
       controller = presented
     }
     return controller
+  }
+}
+
+/// Native external browser channel (plan 154): opens nasneHOME or other URLs
+/// in Safari and reports whether UIKit accepted the open request.
+final class ExternalBrowserHub {
+  static let shared = ExternalBrowserHub()
+
+  func register(messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(
+      name: "com.markun.tmhb/external_browser",
+      binaryMessenger: messenger
+    )
+    channel.setMethodCallHandler { call, result in
+      switch call.method {
+      case "openUrl":
+        guard let urlString = call.arguments as? String,
+          let url = URL(string: urlString)
+        else {
+          result(false)
+          return
+        }
+        UIApplication.shared.open(url, options: [:]) { success in
+          result(success)
+        }
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
   }
 }
 
@@ -412,7 +447,6 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
   private var displayLayer: AVSampleBufferDisplayLayer?
   private var pipController: AVPictureInPictureController?
   private var pipPossibleTimer: Timer?
-  private var standbyFrameTimer: Timer?
   private var pendingStartResult: FlutterResult?
   private var activeSessionToken: Int = 0
   private var activeMpvHandle: OpaquePointer?
@@ -432,8 +466,6 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
   private var nowPlayingElapsed: Double?
   private var pipStartBgTaskId: UIBackgroundTaskIdentifier = .invalid
   private var pipCloseBgTaskId: UIBackgroundTaskIdentifier = .invalid
-  private var isStandbyOnly: Bool = false
-  private var autoPipEnabled: Bool = false
 
   func register(messenger: FlutterBinaryMessenger) {
     let channel = FlutterMethodChannel(
@@ -465,30 +497,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     case "isSupported":
       result(AVPictureInPictureController.isPictureInPictureSupported())
     case "setAutoPipEnabled":
-      let args = call.arguments as? [String: Any] ?? [:]
-      let enabled = (args["enabled"] as? Bool) ?? false
-      autoPipEnabled = enabled
-      DispatchQueue.main.async { [weak self] in
-        self?.syncAutoPipStandbyOnMain(enabled: enabled)
-      }
       result(true)
-    case "attachMpvToActivePip":
-      let args = call.arguments as? [String: Any] ?? [:]
-      let aspectW = max(1, (args["aspectWidth"] as? NSNumber)?.intValue ?? 16)
-      let aspectH = max(1, (args["aspectHeight"] as? NSNumber)?.intValue ?? 9)
-      let handleVal = (args["mpvHandle"] as? NSNumber)?.int64Value ?? 0
-      let playing = args["isPlaying"] as? Bool ?? true
-      let live = args["isLive"] as? Bool ?? false
-      let hwdec = args["hwdec"] as? String ?? "auto-copy"
-      attachMpvToActivePip(
-        mpvHandleValue: handleVal,
-        aspectWidth: aspectW,
-        aspectHeight: aspectH,
-        isPlaying: playing,
-        isLive: live,
-        hwdec: hwdec,
-        result: result
-      )
     case "updatePlaybackState":
       let args = call.arguments as? [String: Any] ?? [:]
       if let playing = args["isPlaying"] as? Bool {
@@ -498,18 +507,8 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
         isLiveState = live
       }
       DispatchQueue.main.async { [weak self] in
-        guard let self = self else { return }
-        if self.isStandbyOnly {
-          if self.isPlayingState && self.autoPipEnabled {
-            self.pipController?.canStartPictureInPictureAutomaticallyFromInline = true
-            self.startStandbyFrameTimerOnMain()
-          } else {
-            self.pipController?.canStartPictureInPictureAutomaticallyFromInline = false
-            self.stopStandbyFrameTimerOnMain()
-          }
-        }
-        self.pipController?.invalidatePlaybackState()
-        self.refreshNowPlayingRateOnMain()
+        self?.pipController?.invalidatePlaybackState()
+        self?.refreshNowPlayingRateOnMain()
       }
       result(true)
     case "updateNowPlaying":
@@ -689,181 +688,6 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     }
   }
 
-  private func enqueueStandbyFrame(
-    layer: AVSampleBufferDisplayLayer,
-    width: Int32 = 160,
-    height: Int32 = 90
-  ) {
-    var pixelBufferOut: CVPixelBuffer?
-    let attrs = [
-      kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
-      kCVPixelBufferWidthKey: Int(width),
-      kCVPixelBufferHeightKey: Int(height),
-      kCVPixelBufferBytesPerRowAlignmentKey: 64,
-      kCVPixelBufferMetalCompatibilityKey: true,
-      kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
-    ] as CFDictionary
-    guard CVPixelBufferCreate(
-      kCFAllocatorDefault,
-      Int(width),
-      Int(height),
-      kCVPixelFormatType_32BGRA,
-      attrs,
-      &pixelBufferOut
-    ) == kCVReturnSuccess,
-      let pixelBuffer = pixelBufferOut
-    else { return }
-
-    CVPixelBufferLockBaseAddress(pixelBuffer, [])
-    if let baseAddr = CVPixelBufferGetBaseAddress(pixelBuffer) {
-      let stride = CVPixelBufferGetBytesPerRow(pixelBuffer)
-      for y in 0..<Int(height) {
-        let rowPtr = baseAddr.advanced(by: y * stride).assumingMemoryBound(to: UInt32.self)
-        for x in 0..<Int(width) {
-          rowPtr[x] = 0xFF10_141C
-        }
-      }
-    }
-    CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
-
-    CVBufferSetAttachment(
-      pixelBuffer,
-      kCVImageBufferColorPrimariesKey,
-      kCVImageBufferColorPrimaries_ITU_R_709_2,
-      .shouldPropagate
-    )
-    CVBufferSetAttachment(
-      pixelBuffer,
-      kCVImageBufferTransferFunctionKey,
-      kCVImageBufferTransferFunction_ITU_R_709_2,
-      .shouldPropagate
-    )
-
-    var formatDesc: CMVideoFormatDescription?
-    guard CMVideoFormatDescriptionCreateForImageBuffer(
-      allocator: kCFAllocatorDefault,
-      imageBuffer: pixelBuffer,
-      formatDescriptionOut: &formatDesc
-    ) == noErr, let validDesc = formatDesc else { return }
-
-    let pts = layer.controlTimebase.map { CMTimebaseGetTime($0) }
-      ?? CMClockGetTime(CMClockGetHostTimeClock())
-    var timing = CMSampleTimingInfo(
-      duration: CMTime(value: 1, timescale: 2),
-      presentationTimeStamp: pts,
-      decodeTimeStamp: .invalid
-    )
-    var sampleBufferOut: CMSampleBuffer?
-    guard CMSampleBufferCreateReadyWithImageBuffer(
-      allocator: kCFAllocatorDefault,
-      imageBuffer: pixelBuffer,
-      formatDescription: validDesc,
-      sampleTiming: &timing,
-      sampleBufferOut: &sampleBufferOut
-    ) == noErr, let sampleBuffer = sampleBufferOut else { return }
-
-    if let attachments = CMSampleBufferGetSampleAttachmentsArray(
-      sampleBuffer, createIfNecessary: true) as? [NSMutableDictionary],
-      let first = attachments.first
-    {
-      first[kCMSampleAttachmentKey_DisplayImmediately as NSString] = kCFBooleanTrue
-    }
-
-    if layer.status == .failed || layer.requiresFlushToResumeDecoding {
-      layer.flush()
-    }
-    if layer.isReadyForMoreMediaData {
-      layer.enqueue(sampleBuffer)
-    }
-  }
-
-  private func stopStandbyFrameTimerOnMain() {
-    standbyFrameTimer?.invalidate()
-    standbyFrameTimer = nil
-  }
-
-  private func startStandbyFrameTimerOnMain() {
-    assert(Thread.isMainThread)
-    stopStandbyFrameTimerOnMain()
-    stateLock.lock()
-    let standby = isStandbyOnly
-    let layer = displayLayer
-    stateLock.unlock()
-    guard standby, isPlayingState, let targetLayer = layer else { return }
-    enqueueStandbyFrame(layer: targetLayer)
-    pipController?.invalidatePlaybackState()
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-      guard let self = self, self.isStandbyOnly, self.isPlayingState else { return }
-      self.pipController?.invalidatePlaybackState()
-    }
-    standbyFrameTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) {
-      [weak self] _ in
-      guard let self = self else { return }
-      self.stateLock.lock()
-      let stillStandby = self.isStandbyOnly
-      let currentLayer = self.displayLayer
-      self.stateLock.unlock()
-      guard stillStandby,
-        self.isPlayingState,
-        self.pipController?.isPictureInPictureActive != true,
-        let activeLayer = currentLayer
-      else {
-        self.stopStandbyFrameTimerOnMain()
-        return
-      }
-      self.enqueueStandbyFrame(layer: activeLayer)
-    }
-  }
-
-  private func syncAutoPipStandbyOnMain(enabled: Bool) {
-    assert(Thread.isMainThread)
-    if !enabled {
-      stopStandbyFrameTimerOnMain()
-      if isStandbyOnly && pipController?.isPictureInPictureActive != true {
-        cleanupPipResources(emitStoppedEvent: false)
-      } else {
-        pipController?.canStartPictureInPictureAutomaticallyFromInline = false
-      }
-      return
-    }
-    guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
-    isPlayingState = true
-    if let controller = pipController {
-      if isStandbyOnly {
-        controller.canStartPictureInPictureAutomaticallyFromInline = true
-        startStandbyFrameTimerOnMain()
-      }
-      return
-    }
-    guard let (window, rootView) = IosPipHub.activeWindowAndRootView() else { return }
-    ensurePlaybackAudioSession()
-
-    let videoView = SampleBufferVideoView(
-      frame: IosPipHub.inlineVideoFrame(for: rootView)
-    )
-    videoView.autoresizingMask = [.flexibleWidth, .flexibleBottomMargin]
-    IosPipHub.insertBehindRootView(videoView, in: window, rootView: rootView)
-    videoView.layoutIfNeeded()
-
-    let contentSource = AVPictureInPictureController.ContentSource(
-      sampleBufferDisplayLayer: videoView.sampleBufferDisplayLayer,
-      playbackDelegate: self
-    )
-    let controller = AVPictureInPictureController(contentSource: contentSource)
-    controller.delegate = self
-    controller.canStartPictureInPictureAutomaticallyFromInline = true
-
-    stateLock.lock()
-    isShuttingDown = false
-    isStandbyOnly = true
-    restoringUI = false
-    hostView = videoView
-    displayLayer = videoView.sampleBufferDisplayLayer
-    pipController = controller
-    stateLock.unlock()
-    startStandbyFrameTimerOnMain()
-  }
-
   private func createAndAttachMpvRenderContext(
     handlePtr: OpaquePointer,
     token: Int,
@@ -953,79 +777,6 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     }
   }
 
-  private func attachMpvToActivePip(
-    mpvHandleValue: Int64,
-    aspectWidth: Int,
-    aspectHeight: Int,
-    isPlaying: Bool,
-    isLive: Bool,
-    hwdec: String,
-    result: @escaping FlutterResult
-  ) {
-    guard mpvHandleValue != 0,
-      let handlePtr = OpaquePointer(bitPattern: Int(mpvHandleValue)),
-      resolveMpvSymbols()
-    else {
-      endPipStartBackgroundTask()
-      result(false)
-      return
-    }
-    stateLock.lock()
-    let hasActivePip = displayLayer != nil && pipController != nil
-    stateLock.unlock()
-    guard hasActivePip else {
-      endPipStartBackgroundTask()
-      result(false)
-      return
-    }
-
-    let (w, h) = computeRenderDimensions(aspectW: aspectWidth, aspectH: aspectHeight)
-    guard let pool = createPixelBufferPool(width: w, height: h) else {
-      endPipStartBackgroundTask()
-      result(false)
-      return
-    }
-
-    beginPipStartBackgroundTask()
-    stopStandbyFrameTimerOnMain()
-    displayLayer?.flush()
-    activeSessionToken += 1
-    let token = activeSessionToken
-    isPlayingState = isPlaying
-    isLiveState = isLive
-    restoringUI = false
-    lastStartFailedBecauseContextBusy = false
-
-    stateLock.lock()
-    isShuttingDown = false
-    isStandbyOnly = false
-    renderInFlight = false
-    needsAnotherRender = false
-    renderedFrameCount = 0
-    hasEnqueuedFirstFrame = false
-    renderWidth = w
-    renderHeight = h
-    pixelBufferPool = pool
-    activeMpvHandle = handlePtr
-    stateLock.unlock()
-
-    createAndAttachMpvRenderContext(handlePtr: handlePtr, token: token, hwdec: hwdec) {
-      [weak self] success in
-      guard let self = self else {
-        result(false)
-        return
-      }
-      self.endPipStartBackgroundTask()
-      if success {
-        self.pipController?.invalidatePlaybackState()
-        result(true)
-      } else {
-        self.cleanupPipResources(emitStoppedEvent: false)
-        result(false)
-      }
-    }
-  }
-
   private func startPip(
     mpvHandleValue: Int64,
     aspectWidth: Int,
@@ -1051,7 +802,7 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
       return
     }
 
-    // Tear down any previous session or standby layer before starting manual PiP.
+    // Tear down any previous session before starting PiP.
     cleanupPipResources(emitStoppedEvent: false)
 
     beginPipStartBackgroundTask()
@@ -1095,7 +846,6 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
 
     stateLock.lock()
     isShuttingDown = false
-    isStandbyOnly = false
     renderInFlight = false
     needsAnotherRender = false
     renderedFrameCount = 0
@@ -1372,12 +1122,10 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
     assert(Thread.isMainThread)
     pipPossibleTimer?.invalidate()
     pipPossibleTimer = nil
-    stopStandbyFrameTimerOnMain()
     finishPendingStart(success: false)
 
     stateLock.lock()
     isShuttingDown = true
-    isStandbyOnly = false
     needsAnotherRender = false
     let ctx = renderContext
     renderContext = nil
@@ -1607,21 +1355,6 @@ final class IosPipHub: NSObject, FlutterStreamHandler,
 
   // MARK: - AVPictureInPictureControllerDelegate
 
-  func pictureInPictureControllerWillStartPictureInPicture(
-    _ pictureInPictureController: AVPictureInPictureController
-  ) {
-    stateLock.lock()
-    let standby = isStandbyOnly
-    stateLock.unlock()
-    if standby {
-      beginPipStartBackgroundTask()
-      DispatchQueue.main.async { [weak self] in
-        self?.stopStandbyFrameTimerOnMain()
-        self?.methodChannel?.invokeMethod("onAutoPipWillStart", arguments: nil)
-      }
-    }
-  }
-
   func pictureInPictureControllerDidStartPictureInPicture(
     _ pictureInPictureController: AVPictureInPictureController
   ) {
@@ -1719,6 +1452,8 @@ final class LocalNotificationHub: NSObject, UNUserNotificationCenterDelegate {
   private static let stopActionId = "STOP_SESSION"
   private static let activeNotificationId = "tmhb_bg_session"
   private static let releasedNotificationId = "tmhb_bg_released"
+  private static let stepNotificationPrefix = "tmhb_bg_session_step_"
+  private static let maxStepCount = 60
 
   private var methodChannel: FlutterMethodChannel?
   private var graceTaskId: UIBackgroundTaskIdentifier = .invalid
@@ -1770,6 +1505,7 @@ final class LocalNotificationHub: NSObject, UNUserNotificationCenterDelegate {
       let title = (args["title"] as? String) ?? "torne mobile HB"
       let body = (args["body"] as? String) ?? "バックグラウンドで一時停止中です"
       let releaseMinutes = (args["releaseMinutes"] as? NSNumber)?.intValue ?? 0
+      let countdownUpdates = (args["countdownUpdates"] as? [[String: Any]]) ?? []
       let releasedTitle = (args["releasedTitle"] as? String) ?? "nasne の接続を解放しました"
       let releasedBody = (args["releasedBody"] as? String) ??
         "バックグラウンド一時停止が続いたため視聴を終了しました"
@@ -1777,6 +1513,7 @@ final class LocalNotificationHub: NSObject, UNUserNotificationCenterDelegate {
         title: title,
         body: body,
         releaseMinutes: releaseMinutes,
+        countdownUpdates: countdownUpdates,
         releasedTitle: releasedTitle,
         releasedBody: releasedBody
       )
@@ -1799,23 +1536,18 @@ final class LocalNotificationHub: NSObject, UNUserNotificationCenterDelegate {
     title: String,
     body: String,
     releaseMinutes: Int,
+    countdownUpdates: [[String: Any]],
     releasedTitle: String,
     releasedBody: String
   ) {
+    cancelAllSessionNotifications()
     let center = UNUserNotificationCenter.current()
-    center.removePendingNotificationRequests(withIdentifiers: [
-      LocalNotificationHub.activeNotificationId,
-      LocalNotificationHub.releasedNotificationId,
-    ])
-    center.removeDeliveredNotifications(withIdentifiers: [
-      LocalNotificationHub.activeNotificationId,
-      LocalNotificationHub.releasedNotificationId,
-    ])
 
     let activeContent = UNMutableNotificationContent()
     activeContent.title = title
     activeContent.body = body
     activeContent.categoryIdentifier = LocalNotificationHub.categoryId
+    activeContent.threadIdentifier = LocalNotificationHub.activeNotificationId
     let activeTrigger = UNTimeIntervalNotificationTrigger(timeInterval: 0.5, repeats: false)
     let activeReq = UNNotificationRequest(
       identifier: LocalNotificationHub.activeNotificationId,
@@ -1824,10 +1556,37 @@ final class LocalNotificationHub: NSObject, UNUserNotificationCenterDelegate {
     )
     center.add(activeReq)
 
+    for (idx, step) in countdownUpdates.prefix(LocalNotificationHub.maxStepCount).enumerated() {
+      let delaySeconds = (step["delaySeconds"] as? NSNumber)?.doubleValue ?? 0
+      guard delaySeconds >= 1 else { continue }
+      let stepTitle = (step["title"] as? String) ?? title
+      let stepBody = (step["body"] as? String) ?? body
+      let stepContent = UNMutableNotificationContent()
+      stepContent.title = stepTitle
+      stepContent.body = stepBody
+      stepContent.sound = nil
+      stepContent.categoryIdentifier = LocalNotificationHub.categoryId
+      stepContent.threadIdentifier = LocalNotificationHub.activeNotificationId
+      if #available(iOS 15.0, *) {
+        stepContent.interruptionLevel = .passive
+      }
+      let stepTrigger = UNTimeIntervalNotificationTrigger(
+        timeInterval: delaySeconds,
+        repeats: false
+      )
+      let stepReq = UNNotificationRequest(
+        identifier: "\(LocalNotificationHub.stepNotificationPrefix)\(idx)",
+        content: stepContent,
+        trigger: stepTrigger
+      )
+      center.add(stepReq)
+    }
+
     if releaseMinutes > 0 {
       let releasedContent = UNMutableNotificationContent()
       releasedContent.title = releasedTitle
       releasedContent.body = releasedBody
+      releasedContent.threadIdentifier = LocalNotificationHub.activeNotificationId
       let releasedTrigger = UNTimeIntervalNotificationTrigger(
         timeInterval: TimeInterval(releaseMinutes * 60),
         repeats: false
@@ -1842,10 +1601,13 @@ final class LocalNotificationHub: NSObject, UNUserNotificationCenterDelegate {
   }
 
   private func cancelAllSessionNotifications() {
-    let ids = [
+    var ids = [
       LocalNotificationHub.activeNotificationId,
       LocalNotificationHub.releasedNotificationId,
     ]
+    for idx in 0..<LocalNotificationHub.maxStepCount {
+      ids.append("\(LocalNotificationHub.stepNotificationPrefix)\(idx)")
+    }
     let center = UNUserNotificationCenter.current()
     center.removePendingNotificationRequests(withIdentifiers: ids)
     center.removeDeliveredNotifications(withIdentifiers: ids)

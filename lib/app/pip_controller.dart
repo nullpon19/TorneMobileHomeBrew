@@ -47,18 +47,16 @@ class PipController {
               Platform.isWindows));
 
   /// Registers callbacks invoked by native PiP controls (such as iOS PiP
-  /// window play/pause, skip, background dismissal, or OS-triggered auto-PiP).
+  /// window play/pause, skip, or background dismissal).
   /// Pass null to clear.
   void setNativeCommandHandler({
     void Function(bool playing)? onSetPlaying,
     void Function(int deltaSeconds)? onSkipByInterval,
     FutureOr<void> Function()? onClosedInBackground,
-    FutureOr<void> Function()? onAutoPipWillStart,
   }) {
     if (onSetPlaying == null &&
         onSkipByInterval == null &&
-        onClosedInBackground == null &&
-        onAutoPipWillStart == null) {
+        onClosedInBackground == null) {
       _channel.setMethodCallHandler(null);
       return;
     }
@@ -79,9 +77,6 @@ class PipController {
           break;
         case 'onPipClosedInBackground':
           await onClosedInBackground?.call();
-          break;
-        case 'onAutoPipWillStart':
-          await onAutoPipWillStart?.call();
           break;
       }
       return null;
@@ -117,37 +112,6 @@ class PipController {
             'aspectWidth': aspectWidth,
             'aspectHeight': aspectHeight,
             'mpvHandle': ?mpvHandle,
-            'isPlaying': ?isPlaying,
-            'isLive': ?isLive,
-            'hwdec': ?hwdec,
-          }) ??
-          false;
-    } on MissingPluginException {
-      return false;
-    } on PlatformException {
-      return false;
-    }
-  }
-
-  /// Attaches a freshly detached libmpv handle to an already-starting standby
-  /// iOS PiP session triggered automatically by the OS.
-  Future<bool> attachMpvToActivePip({
-    int aspectWidth = 16,
-    int aspectHeight = 9,
-    required int mpvHandle,
-    bool? isPlaying,
-    bool? isLive,
-    String? hwdec,
-  }) async {
-    if (_isSupportedOverride == false ||
-        (_isSupportedOverride == null && !_hasPlatformImplementation)) {
-      return false;
-    }
-    try {
-      return await _channel.invokeMethod<bool>('attachMpvToActivePip', {
-            'aspectWidth': aspectWidth,
-            'aspectHeight': aspectHeight,
-            'mpvHandle': mpvHandle,
             'isPlaying': ?isPlaying,
             'isLive': ?isLive,
             'hwdec': ?hwdec,

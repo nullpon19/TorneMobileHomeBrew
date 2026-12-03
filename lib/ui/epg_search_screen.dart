@@ -62,6 +62,7 @@ class _EpgSearchScreenState extends ConsumerState<EpgSearchScreen> {
   EpgSearchIndex? _index;
   EpgGuide? _indexedTerrestrial;
   EpgGuide? _indexedBs;
+  EpgGuide? _indexedCs;
 
   /// How long typing may pause before its search runs.
   static const Duration queryDebounce = Duration(milliseconds: 200);
@@ -86,13 +87,15 @@ class _EpgSearchScreenState extends ConsumerState<EpgSearchScreen> {
     setState(() => _appliedQuery = '');
   }
 
-  EpgSearchIndex _indexFor(EpgGuide? terrestrial, EpgGuide? bs) {
+  EpgSearchIndex _indexFor(EpgGuide? terrestrial, EpgGuide? bs, EpgGuide? cs) {
     if (_index == null ||
         !identical(terrestrial, _indexedTerrestrial) ||
-        !identical(bs, _indexedBs)) {
-      _index = EpgSearchIndex.fromGuides([?terrestrial, ?bs]);
+        !identical(bs, _indexedBs) ||
+        !identical(cs, _indexedCs)) {
+      _index = EpgSearchIndex.fromGuides([?terrestrial, ?bs, ?cs]);
       _indexedTerrestrial = terrestrial;
       _indexedBs = bs;
+      _indexedCs = cs;
     }
     return _index!;
   }
@@ -101,10 +104,14 @@ class _EpgSearchScreenState extends ConsumerState<EpgSearchScreen> {
   Widget build(BuildContext context) {
     final terrestrialAsync = ref.watch(epgGuideProvider(widget.reg));
     final bsAsync = ref.watch(bsEpgGuideProvider(widget.reg));
+    final csChannels = ref.watch(csChannelsProvider(widget.reg)).value;
+    final hasCs = csChannels != null && csChannels.isNotEmpty;
+    final csAsync = hasCs ? ref.watch(csEpgGuideProvider(widget.reg)) : null;
     final terrestrial = terrestrialAsync.value;
     final bs = bsAsync.value;
-    final guides = <EpgGuide>[?terrestrial, ?bs];
-    final index = _indexFor(terrestrial, bs);
+    final cs = csAsync?.value;
+    final guides = <EpgGuide>[?terrestrial, ?bs, ?cs];
+    final index = _indexFor(terrestrial, bs, cs);
     final genreValues = index.genreValues;
     // A genre picked before the data (re)loaded may not
     // exist in the current dataset; fall back to "all"
@@ -165,6 +172,7 @@ class _EpgSearchScreenState extends ConsumerState<EpgSearchScreen> {
             child: _buildResults(
               terrestrialAsync,
               bsAsync,
+              csAsync,
               guides,
               searched,
               hits,
@@ -178,22 +186,28 @@ class _EpgSearchScreenState extends ConsumerState<EpgSearchScreen> {
   Widget _buildResults(
     AsyncValue<EpgGuide> terrestrialAsync,
     AsyncValue<EpgGuide> bsAsync,
+    AsyncValue<EpgGuide>? csAsync,
     List<EpgGuide> guides,
     bool searched,
     List<EpgSearchHit> hits,
   ) {
     if (guides.isEmpty) {
-      if (terrestrialAsync.isLoading || bsAsync.isLoading) {
+      if (terrestrialAsync.isLoading ||
+          bsAsync.isLoading ||
+          (csAsync?.isLoading ?? false)) {
         return const LoadingView();
       }
-      if (terrestrialAsync.hasError || bsAsync.hasError) {
+      if (terrestrialAsync.hasError ||
+          bsAsync.hasError ||
+          (csAsync?.hasError ?? false)) {
         return ErrorView(
           message: userMessageForError(
-            terrestrialAsync.error ?? bsAsync.error!,
+            terrestrialAsync.error ?? bsAsync.error ?? csAsync!.error!,
           ),
           onRetry: () {
             ref.invalidate(epgGuideProvider(widget.reg));
             ref.invalidate(bsEpgGuideProvider(widget.reg));
+            ref.invalidate(csEpgGuideProvider(widget.reg));
           },
         );
       }

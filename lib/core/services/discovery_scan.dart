@@ -197,9 +197,9 @@ class SubnetScanDiscoveryService implements DiscoveryService {
       _describeService.describe(location);
 }
 
-/// Tries discovery implementations in order and returns the first
-/// non-empty result (plan 16.3): SSDP first, subnet scan as the
-/// fallback for multicast-restricted environments.
+/// Runs every discovery implementation in order and merges their results,
+/// deduplicated by host (SSDP-silent devices such as Buffalo NS-N100 are found
+/// alongside SSDP-responsive Sony nasnes).
 class CompositeDiscoveryService implements DiscoveryService {
   const CompositeDiscoveryService(this._chain);
 
@@ -211,11 +211,14 @@ class CompositeDiscoveryService implements DiscoveryService {
   }) async {
     Object? lastError;
     var anySucceeded = false;
+    final byHost = <String, NasneDevice>{};
     for (final service in _chain) {
       try {
         final found = await service.discover(timeout: timeout);
         anySucceeded = true;
-        if (found.isNotEmpty) return found;
+        for (final device in found) {
+          byHost.putIfAbsent(device.host, () => device);
+        }
       } on NasneError catch (e) {
         lastError = e;
       } on SocketException catch (e) {
@@ -226,7 +229,7 @@ class CompositeDiscoveryService implements DiscoveryService {
       if (lastError is NasneError) throw lastError;
       throw NasneError.unreachable('discovery', cause: lastError);
     }
-    return const [];
+    return byHost.values.toList();
   }
 
   @override

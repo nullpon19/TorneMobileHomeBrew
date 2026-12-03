@@ -12,6 +12,45 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+({
+  String initialBody,
+  List<Map<String, Object>> countdownUpdates,
+  String releasedTitle,
+  String releasedBody,
+}) buildBackgroundCountdownNotificationPayload({
+  required String baseTitle,
+  required String summary,
+  required DateTime pausedAt,
+  required int releaseMinutes,
+}) {
+  if (releaseMinutes <= 0) {
+    return (
+      initialBody: '$summary — アプリに戻ると再開できます（通知から終了で nasne 解放）',
+      countdownUpdates: const [],
+      releasedTitle: 'nasne との接続を自動解放しました',
+      releasedBody: '$summary — バックグラウンド一時停止を終了しました。',
+    );
+  }
+  final releaseAt = pausedAt.add(Duration(minutes: releaseMinutes));
+  final releaseTimeStr =
+      '${releaseAt.hour.toString().padLeft(2, '0')}:${releaseAt.minute.toString().padLeft(2, '0')}';
+  final updates = <Map<String, Object>>[
+    for (var remaining = releaseMinutes - 1; remaining >= 1; remaining--)
+      {
+        'delaySeconds': (releaseMinutes - remaining) * 60,
+        'title': '$baseTitle（あと $remaining 分）',
+        'body': '$summary — $releaseTimeStr に自動解放（長押しで今すぐ解放）',
+      },
+  ];
+  return (
+    initialBody:
+        '$summary — $releaseTimeStr に自動解放（あと $releaseMinutes 分・長押しで今すぐ解放）',
+    countdownUpdates: updates,
+    releasedTitle: 'nasne との接続を自動解放しました',
+    releasedBody: '$summary — バックグラウンド一時停止が $releaseMinutes 分を超えたため、視聴を終了しました。',
+  );
+}
+
 class BackgroundSessionNotifier {
   BackgroundSessionNotifier({
     MethodChannel? channel,
@@ -57,6 +96,7 @@ class BackgroundSessionNotifier {
     required String title,
     required String body,
     int releaseMinutes = 0,
+    List<Map<String, Object>> countdownUpdates = const [],
     String? releasedTitle,
     String? releasedBody,
   }) async {
@@ -66,6 +106,7 @@ class BackgroundSessionNotifier {
         'title': title,
         'body': body,
         'releaseMinutes': releaseMinutes,
+        if (countdownUpdates.isNotEmpty) 'countdownUpdates': countdownUpdates,
         'releasedTitle': ?releasedTitle,
         'releasedBody': ?releasedBody,
       });

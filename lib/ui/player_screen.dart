@@ -4060,7 +4060,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool _releasedByBackgroundIdle = false;
   DateTime? _backgroundPausedAt;
   Timer? _backgroundIdleReleaseTimer;
-  Timer? _backgroundPauseGraceTimer;
   DateTime? _lastIosNowPlayingAt;
   String? _lastIosNowPlayingKey;
   StreamSubscription<bool>? _pipSubscription;
@@ -5629,8 +5628,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      _backgroundPauseGraceTimer?.cancel();
-      _backgroundPauseGraceTimer = null;
       _backgroundIdleReleaseTimer?.cancel();
       _backgroundIdleReleaseTimer = null;
       unawaited(_bgNotifier.cancelBackgroundSessionNotifications());
@@ -5678,30 +5675,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           !_exitingPlayback &&
           !_releasedByBackgroundIdle) {
         final autoPipEnabled = ref.read(autoPipOnBackgroundProvider);
-        if (Platform.isIOS &&
-            autoPipEnabled &&
-            _pipSupported &&
-            _playingNow &&
-            !_userPaused) {
-          // Wait briefly for OS standby auto-PiP (pictureInPictureControllerWillStart);
-          // if the user locked the screen or OS did not start PiP, pause & notify.
-          _backgroundPauseGraceTimer?.cancel();
-          _backgroundPauseGraceTimer = Timer(
-            const Duration(milliseconds: 450),
-            () {
-              if (!mounted ||
-                  _inPipMode ||
-                  _iosPipStarting ||
-                  _releasedByBackgroundIdle ||
-                  WidgetsBinding.instance.lifecycleState ==
-                      AppLifecycleState.resumed) {
-                return;
-              }
-              _enterBackgroundPausedState();
-            },
-          );
-        } else if (Platform.isIOS ||
-            (Platform.isAndroid && !autoPipEnabled)) {
+        if (Platform.isIOS || (Platform.isAndroid && !autoPipEnabled)) {
           _enterBackgroundPausedState();
         }
       }
@@ -8626,8 +8600,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (_exitingPlayback || !mounted) return;
     _exitingPlayback = true;
     _exitConfirmOpen = false;
-    _backgroundPauseGraceTimer?.cancel();
-    _backgroundPauseGraceTimer = null;
     _backgroundIdleReleaseTimer?.cancel();
     _backgroundIdleReleaseTimer = null;
     unawaited(_bgNotifier.cancelBackgroundSessionNotifications());
@@ -8846,8 +8818,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               unawaited(_desktopWindow.setFullscreen(false));
             }
             _lastAutoPipSent = false;
-            _backgroundPauseGraceTimer?.cancel();
-            _backgroundPauseGraceTimer = null;
             _backgroundIdleReleaseTimer?.cancel();
             _backgroundIdleReleaseTimer = null;
             _bgNotifier.setOnStopRequested(null);
@@ -9255,7 +9225,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           if (!mounted) return;
           await _releaseSessionForBackgroundIdle(fromPipClose: true);
         },
-        onAutoPipWillStart: () => _onIosAutoPipWillStart(),
       );
     }
     _syncAutoPipState();
@@ -9290,6 +9259,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   void _syncAutoPipState() {
+    if (Platform.isIOS) return;
     final autoPipEnabled = ref.read(autoPipOnBackgroundProvider);
     final wantAutoPip =
         _pipSupported &&
@@ -9354,21 +9324,28 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
     }
     _pausedByBackground = true;
-    _backgroundPausedAt = _now();
+    final pausedAt = _now();
+    _backgroundPausedAt = pausedAt;
     final releaseMinutes = ref.read(backgroundIdleReleaseMinutesProvider);
     final label = _currentSessionNotificationSummary();
+    final baseTitle = widget.live
+        ? 'TV 視聴を一時停止中（nasne 接続維持）'
+        : '録画再生を一時停止中（nasne 接続維持）';
+    final payload = buildBackgroundCountdownNotificationPayload(
+      baseTitle: baseTitle,
+      summary: label,
+      pausedAt: pausedAt,
+      releaseMinutes: releaseMinutes,
+    );
     unawaited(_bgNotifier.beginBackgroundGraceTask());
     unawaited(
       _bgNotifier.showBackgroundSessionNotification(
-        title: widget.live
-            ? 'TV 視聴を一時停止中（nasne 接続維持）'
-            : '録画再生を一時停止中（nasne 接続維持）',
-        body: releaseMinutes > 0
-            ? '$label — アプリに戻ると再開できます（$releaseMinutes分放置で自動解放）'
-            : '$label — アプリに戻ると再開できます（通知から終了で nasne 解放）',
+        title: baseTitle,
+        body: payload.initialBody,
         releaseMinutes: releaseMinutes,
-        releasedTitle: 'nasne との接続を自動解放しました',
-        releasedBody: 'バックグラウンド一時停止が $releaseMinutes 分を超えたため、視聴を終了しました。',
+        countdownUpdates: payload.countdownUpdates,
+        releasedTitle: payload.releasedTitle,
+        releasedBody: payload.releasedBody,
       ),
     );
     _backgroundIdleReleaseTimer?.cancel();
@@ -9384,8 +9361,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     bool fromNotificationAction = false,
     bool fromPipClose = false,
   }) async {
-    _backgroundPauseGraceTimer?.cancel();
-    _backgroundPauseGraceTimer = null;
     _backgroundIdleReleaseTimer?.cancel();
     _backgroundIdleReleaseTimer = null;
     if (!mounted ||
@@ -9457,8 +9432,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     required bool silentOnFailure,
     required String logPrefix,
   }) async {
-    _backgroundPauseGraceTimer?.cancel();
-    _backgroundPauseGraceTimer = null;
     if (!_pipSupported || !mounted || _iosPipStarting) return false;
     _iosPipStarting = true;
     try {
@@ -9512,44 +9485,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     } finally {
       _iosPipStarting = false;
     }
-  }
-
-  Future<void> _onIosAutoPipWillStart() async {
-    _backgroundPauseGraceTimer?.cancel();
-    _backgroundPauseGraceTimer = null;
-    _backgroundIdleReleaseTimer?.cancel();
-    _backgroundIdleReleaseTimer = null;
-    if (!Platform.isIOS ||
-        !_pipSupported ||
-        !mounted ||
-        _iosVideoOutputDetached ||
-        _iosPipStarting ||
-        _releasedByBackgroundIdle ||
-        _exitingPlayback) {
-      return;
-    }
-    _pausedByBackground = false;
-    _backgroundPausedAt = null;
-    _closeOsd();
-    _dismissChannelPreview();
-    _closeDetail();
-    // Do not await SchedulerBinding.endOfFrame here because iOS may freeze
-    // vsync delivery immediately during background transition.
-    await _runIosPipStart(
-      waitForEndOfFrame: false,
-      preDisposeDelay: const Duration(milliseconds: 60),
-      postDisposeDelay: const Duration(milliseconds: 50),
-      silentOnFailure: true,
-      logPrefix: 'player: iOS auto-PiP attach failed',
-      startAction: (handle, pipHwdec) => _pipController.attachMpvToActivePip(
-        aspectWidth: 16,
-        aspectHeight: 9,
-        mpvHandle: handle,
-        isPlaying: _playingNow,
-        isLive: widget.live,
-        hwdec: pipHwdec,
-      ),
-    );
   }
 
   void _syncIosNowPlaying({bool force = false}) {
@@ -9693,15 +9628,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       setState(() {
         _iosVideoOutputDetached = false;
       });
-      _syncAutoPipState();
     } else {
       _iosVideoOutputDetached = false;
     }
   }
 
   Future<void> _togglePip({bool silentOnFailure = false}) async {
-    _backgroundPauseGraceTimer?.cancel();
-    _backgroundPauseGraceTimer = null;
     if (!_pipSupported || !mounted || _iosPipStarting) return;
     if (_inPipMode) {
       final exited = await _pipController.exitPip();
@@ -10440,8 +10372,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _pausedByBackground = false;
     _releasedByBackgroundIdle = false;
     _backgroundPausedAt = null;
-    _backgroundPauseGraceTimer?.cancel();
-    _backgroundPauseGraceTimer = null;
     _backgroundIdleReleaseTimer?.cancel();
     _backgroundIdleReleaseTimer = null;
     if (_osdBufferToppingUp) {
@@ -10459,8 +10389,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _pausedByBackground = false;
     _releasedByBackgroundIdle = false;
     _backgroundPausedAt = null;
-    _backgroundPauseGraceTimer?.cancel();
-    _backgroundPauseGraceTimer = null;
     _backgroundIdleReleaseTimer?.cancel();
     _backgroundIdleReleaseTimer = null;
     if (_liveSeekDebounceTimer?.isActive == true ||

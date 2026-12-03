@@ -5,10 +5,13 @@
 /// scope (plan 1.2).
 library;
 
+import 'dart:io';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app/debug_log.dart';
+import '../app/log_export.dart';
 import '../app/log_folder.dart';
 import '../app/log_share.dart';
 import '../app/providers.dart';
@@ -66,6 +69,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   bool _registering = false;
   bool _sharingLogs = false;
   bool _openingLogFolder = false;
+  bool _exportingLogs = false;
   final _manualHost = TextEditingController();
 
   @override
@@ -604,8 +608,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           SwitchListTile(
             key: const ValueKey('settings_auto_pip_switch'),
             title: const Text('別アプリ切替時に自動でピクチャ イン ピクチャ'),
-            subtitle: const Text(
-              '視聴中にホーム画面や別アプリへ移動した際、自動で小窓再生（PiP）へ移行します（対応端末のみ）',
+            subtitle: Text(
+              Platform.isIOS
+                  ? 'Android 対応機能です（iOS/iPadOS は再生画面の PiP ボタンから手動起動し、別アプリ切替時は一時停止＋通知で案内します）'
+                  : '視聴中にホーム画面や別アプリへ移動した際、自動で小窓再生（PiP）へ移行します（対応端末のみ）',
             ),
             value: autoPipOnBackground,
             onChanged: (value) =>
@@ -771,6 +777,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       : () => _shareDebugLogs(tileContext),
                 ),
               ),
+          if (storeDir != null && Platform.isAndroid)
+            ListTile(
+              leading: const Icon(Icons.save_alt),
+              title: const Text('デバッグログを Downloads に書き出す'),
+              subtitle: const Text(
+                '保存済みの診断ログを Downloads/tmhb-log フォルダに書き出します',
+              ),
+              enabled: !_exportingLogs,
+              onTap: _exportingLogs ? null : _exportDebugLogs,
+            ),
           const Divider(),
           const Padding(
             padding: EdgeInsets.all(16),
@@ -826,6 +842,37 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           .showSnackBar(const SnackBar(content: Text('ログの共有に失敗しました')));
     } finally {
       if (mounted) setState(() => _sharingLogs = false);
+    }
+  }
+
+  /// Writes recorded debug logs into `Downloads/tmhb-log/` on Android / Fire TV.
+  Future<void> _exportDebugLogs() async {
+    final exporter = ref.read(debugLogDownloadsExporterProvider);
+    if (exporter == null || _exportingLogs) return;
+    setState(() => _exportingLogs = true);
+    try {
+      final result = await exporter.export();
+      ref.read(diagLogProvider)(
+        DiagCategory.ui,
+        'debug log export: outcome=${result.outcome.name} '
+        'count=${result.fileCount} dir=${result.directoryPath}',
+      );
+      if (!mounted) return;
+      final message = switch (result.outcome) {
+        DebugLogExportOutcome.exported =>
+          'Downloads の tmhb-log フォルダに ${result.fileCount} 件のログを書き出しました',
+        DebugLogExportOutcome.noLogs => '書き出せるログがありません',
+        DebugLogExportOutcome.unsupported => 'このプラットフォームではログを書き出せません',
+      };
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
+    } catch (e) {
+      ref.read(diagLogProvider)(DiagCategory.ui, 'debug log export failed: $e');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('ログの書き出しに失敗しました')));
+    } finally {
+      if (mounted) setState(() => _exportingLogs = false);
     }
   }
 
@@ -1307,6 +1354,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               onTap: () => Navigator.of(dialogContext).pop('verify'),
             ),
             ListTile(
+              leading: const Icon(Icons.open_in_browser),
+              title: const Text('nasneHOME を開く'),
+              onTap: () => Navigator.of(dialogContext).pop('home'),
+            ),
+            ListTile(
               leading: const Icon(Icons.delete_outline),
               title: const Text('登録を解除'),
               onTap: () => Navigator.of(dialogContext).pop('remove'),
@@ -1341,6 +1393,19 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         } on NasneError catch (e) {
           if (!mounted) return;
           showSnack(context, userMessageForError(e));
+        }
+      case 'home':
+        var opened = false;
+        try {
+          opened = await ref
+              .read(externalBrowserOpenerProvider)
+              .open(nasneHomeUrl(reg.host));
+        } catch (_) {
+          opened = false;
+        }
+        if (!mounted) return;
+        if (!opened) {
+          showSnack(context, 'ブラウザを開けませんでした');
         }
       case 'remove':
         final ok = await confirmDialog(

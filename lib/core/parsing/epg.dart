@@ -157,11 +157,11 @@ List<_Section> _findSections(Uint8List plain, List<Channel> channels) {
       if (ch.serviceId != sid) continue;
       // ARIB STD-B10: 0x60..0x6f is EIT schedule *other TS*.
       // Preserve the original terrestrial EIT selection; accept the
-      // other-TS forms for the BS guide (not terrestrial).
+      // other-TS forms for the satellite guides (BS / CS), not terrestrial.
       final isEit = tableId == 0x4e ||
           tableId == 0x4f ||
           (tableId >= 0x50 && tableId <= 0x5f) ||
-          (ch.broadcastingType == 3 &&
+          ((ch.broadcastingType == 3 || ch.broadcastingType == 4) &&
               tableId >= 0x60 &&
               tableId <= 0x6f);
       if (!isEit) continue;
@@ -231,7 +231,7 @@ EpgGuide parseEpgGuide(
     final merged = byService[ch.serviceId];
     if (merged == null || merged.isEmpty) continue;
     final events = merged.values
-        .map((event) => broadcastingType == 3
+        .map((event) => broadcastingType == 3 || broadcastingType == 4
             ? bsTitleFromExtended(event)
             : event)
         .toList()
@@ -699,21 +699,40 @@ Map<int, Uint8List> parseChannelLogos(List<int> rawResponse) {
 /// unit-side EPG database.
 class EpgServiceRef {
   const EpgServiceRef(
-      this.networkId, this.transportStreamId, this.serviceId);
+    this.networkId,
+    this.transportStreamId,
+    this.serviceId, {
+    this.hasBasic = true,
+    this.hasExtended = true,
+  });
 
   final int networkId;
   final int transportStreamId;
   final int serviceId;
+
+  /// Whether the version table carries a basic-side block.
+  final bool hasBasic;
+
+  /// Whether the version table carries an extended-side block.
+  final bool hasExtended;
 
   @override
   bool operator ==(Object other) =>
       other is EpgServiceRef &&
       other.networkId == networkId &&
       other.transportStreamId == transportStreamId &&
-      other.serviceId == serviceId;
+      other.serviceId == serviceId &&
+      other.hasBasic == hasBasic &&
+      other.hasExtended == hasExtended;
 
   @override
-  int get hashCode => Object.hash(networkId, transportStreamId, serviceId);
+  int get hashCode => Object.hash(
+        networkId,
+        transportStreamId,
+        serviceId,
+        hasBasic,
+        hasExtended,
+      );
 
   @override
   String toString() =>
@@ -723,71 +742,139 @@ class EpgServiceRef {
 /// Header size of the `EPGVersionInfoGet` binary version table.
 const int epgVersionTableHeaderSize = 12;
 
-/// Record size of the version table. Each record is the service
-/// triple (three u16 BE), a flags u16 (0xc000 on every measured
-/// record) and two 68-byte version blocks; the table is trailed by
-/// an 8-byte footer that does not form a record.
-const int epgVersionTableRecordSize = 144;
+/// Offset of the record count in the version table header.
+const int epgVersionTableCountOffset = 8;
 
-/// Enumerates the services of a version table, in table order.
-///
-/// Records are read from the end of the header while a whole record
-/// fits and carries the measured flags value; anything else (the
-/// footer, a truncated tail) ends the enumeration. The header's own
-/// count field is NOT the record count (it reads 21 for the 20
-/// measured terrestrial records), so it is deliberately not used.
-List<EpgServiceRef> parseEpgVersionServices(List<int> versionTable) {
-  final services = <EpgServiceRef>[];
+/// Header size of one version-table record: triple + flags u16.
+const int epgVersionRecordHeaderSize = 8;
+
+/// Size of one version block in a version-table record (basic or extended).
+const int epgVersionBlockSize = 68;
+
+/// Flags bit marking the basic-side version block of a record.
+const int epgVersionBasicFlag = 0x8000;
+
+/// Flags bit marking the extended-side version block of a record.
+const int epgVersionExtendedFlag = 0x4000;
+
+/// Flags bit marking the CS form of a record (80-byte record with 4B trailer).
+const int epgVersionCsFlag = 0x2000;
+
+/// Size of the fixed trailer a CS-form record carries after its version block.
+const int epgVersionCsTrailerSize = 4;
+
+/// Size of a version-table record with both version blocks.
+const int epgVersionTableRecordSize =
+    epgVersionRecordHeaderSize + 2 * epgVersionBlockSize;
+
+class _VersionRecord {
+  const _VersionRecord(
+    this.networkId,
+    this.transportStreamId,
+    this.serviceId,
+    this.flags,
+  );
+
+  final int networkId;
+  final int transportStreamId;
+  final int serviceId;
+  final int flags;
+
+  bool get hasBasic => flags & epgVersionBasicFlag != 0;
+  bool get hasExtended => flags & epgVersionExtendedFlag != 0;
+  bool get isCsForm => flags & epgVersionCsFlag != 0;
+  bool get requestsExtended => hasExtended || isCsForm;
+}
+
+/// Walks the records of a version table in table order using flags-derived
+/// packed record lengths (144 / 76 / 8 bytes, or 80 bytes for CS-form).
+Iterable<_VersionRecord> _walkEpgVersionRecords(List<int> versionTable) sync* {
+  if (versionTable.length < epgVersionTableHeaderSize) return;
+  final count = _u16be(versionTable, epgVersionTableCountOffset);
   var offset = epgVersionTableHeaderSize;
-  while (offset + epgVersionTableRecordSize <= versionTable.length) {
-    if (_u16be(versionTable, offset + 6) != 0xc000) break;
-    services.add(EpgServiceRef(
+  var read = 0;
+  while (offset + epgVersionRecordHeaderSize <= versionTable.length &&
+      (count == 0 || read < count)) {
+    final flags = _u16be(versionTable, offset + 6);
+    if (flags &
+            ~(epgVersionBasicFlag |
+                epgVersionExtendedFlag |
+                epgVersionCsFlag) !=
+        0) {
+      break;
+    }
+    final length = epgVersionRecordHeaderSize +
+        epgVersionBlockSize *
+            ((flags & epgVersionBasicFlag != 0 ? 1 : 0) +
+                (flags & epgVersionExtendedFlag != 0 ? 1 : 0)) +
+        (flags & epgVersionCsFlag != 0 ? epgVersionCsTrailerSize : 0);
+    if (offset + length > versionTable.length) break;
+    yield _VersionRecord(
       _u16be(versionTable, offset),
       _u16be(versionTable, offset + 2),
       _u16be(versionTable, offset + 4),
-    ));
-    offset += epgVersionTableRecordSize;
+      flags,
+    );
+    offset += length;
+    read++;
   }
-  return services;
 }
 
-/// BS EPG version-table scanner for satellite services.
+/// Enumerates the services of a version table, in table order.
 ///
-/// The terrestrial table has contiguous 0xc000 records, whereas actual
-/// satellite tables can have gaps and non-0xc000 flag values. Match the
-/// complete service triple to an actual VIDEO channel on this nasne and
-/// keep scanning to the end; do not mistake a gap for end-of-table.
-/// Satellite flags are not yet decoded; no flag is used to infer reception.
+/// Records without version blocks (flags 0x0000) name services with no EPG:
+/// they are walked past (later records still count) but not enumerated.
+List<EpgServiceRef> parseEpgVersionServices(List<int> versionTable) {
+  return [
+    for (final record in _walkEpgVersionRecords(versionTable))
+      if (record.flags != 0)
+        EpgServiceRef(
+          record.networkId,
+          record.transportStreamId,
+          record.serviceId,
+          hasBasic: record.hasBasic,
+          hasExtended: record.requestsExtended,
+        ),
+  ];
+}
+
+/// Satellite (BS / CS) EPG version-table enumeration.
+///
+/// Keeps records whose triple matches an actual non-data channel of this unit
+/// (ignoring serviceType 192 data services).
 List<EpgServiceRef> parseSatelliteEpgVersionServices(
     List<int> versionTable, List<Channel> channels) {
   final known = <(int, int, int)>{
     for (final ch in channels)
-      if (ch.serviceType == 1)
+      if (ch.serviceType != 192)
         (ch.networkId, ch.transportStreamId, ch.serviceId),
   };
   final seen = <(int, int, int)>{};
   final out = <EpgServiceRef>[];
-  for (var p = epgVersionTableHeaderSize;
-      p + epgVersionTableRecordSize <= versionTable.length;
-      p += epgVersionTableRecordSize) {
-    final key = (
-      _u16be(versionTable, p),
-      _u16be(versionTable, p + 2),
-      _u16be(versionTable, p + 4),
-    );
+  for (final record in _walkEpgVersionRecords(versionTable)) {
+    if (record.flags == 0) continue;
+    final key = (record.networkId, record.transportStreamId, record.serviceId);
     if (known.contains(key) && seen.add(key)) {
-      out.add(EpgServiceRef(key.$1, key.$2, key.$3));
+      out.add(
+        EpgServiceRef(
+          key.$1,
+          key.$2,
+          key.$3,
+          hasBasic: record.hasBasic,
+          hasExtended: record.requestsExtended,
+        ),
+      );
     }
   }
   return out;
 }
 
-/// BS channel columns include channels without an EIT section. The original
-/// parser only lists services with an event; that hides channels entirely
-/// and makes 'missing EPG' indistinguishable from 'missing channel'.
-/// Only applies to BS; terrestrial behaviour and data are not changed.
-EpgGuide completeBsEpgGuide(EpgGuide parsed, List<Channel> channels) {
-  if (parsed.broadcastingType != 3) return parsed;
+/// Satellite (BS / CS) channel columns include channels without an EIT section.
+/// Only applies to satellite guides (broadcastingType 3 / 4).
+EpgGuide completeSatelliteEpgGuide(EpgGuide parsed, List<Channel> channels) {
+  if (parsed.broadcastingType != 3 && parsed.broadcastingType != 4) {
+    return parsed;
+  }
   final existing = <(int, int, int), EpgServiceGuide>{
     for (final service in parsed.services)
       (
@@ -806,6 +893,10 @@ EpgGuide completeBsEpgGuide(EpgGuide parsed, List<Channel> channels) {
     ],
   );
 }
+
+/// Backwards-compatible alias for satellite guide completion.
+EpgGuide completeBsEpgGuide(EpgGuide parsed, List<Channel> channels) =>
+    completeSatelliteEpgGuide(parsed, channels);
 
 /// Header size of an `EPGGet` request body.
 const int epgGetHeaderSize = 8;
@@ -850,8 +941,12 @@ Uint8List buildEpgGetBody(
     _putU16be(out, offset + 2, service.transportStreamId);
     _putU16be(out, offset + 4, service.serviceId);
     out[offset + 6] = includeLinkedDescriptions ? 1 : 0;
-    if (basic) out.fillRange(offset + 8, offset + 16, 0xff);
-    if (extended) out.fillRange(offset + 16, offset + 24, 0xff);
+    if (basic && service.hasBasic) {
+      out.fillRange(offset + 8, offset + 16, 0xff);
+    }
+    if (extended && service.hasExtended) {
+      out.fillRange(offset + 16, offset + 24, 0xff);
+    }
     offset += epgGetRecordSize;
   }
   return out;
@@ -876,7 +971,7 @@ EpgGuide parseEpgResponsePayload({
     channels,
     broadcastingType: broadcastingType,
   );
-  return broadcastingType == 3
-      ? completeBsEpgGuide(parsed, channels)
+  return broadcastingType == 3 || broadcastingType == 4
+      ? completeSatelliteEpgGuide(parsed, channels)
       : parsed;
 }

@@ -8,8 +8,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:tmhb/app/arib_sound.dart';
+import 'package:tmhb/app/background_session_notifier.dart';
 import 'package:tmhb/app/desktop_window.dart';
+import 'package:tmhb/app/external_browser.dart';
 import 'package:tmhb/app/firetv_helper.dart';
+import 'package:tmhb/app/log_export.dart';
 import 'package:tmhb/app/pip_controller.dart';
 import 'package:tmhb/app/providers.dart';
 import 'package:tmhb/app/state.dart';
@@ -24,6 +27,7 @@ import 'package:tmhb/ui/live_mini_epg_strip.dart';
 import 'package:tmhb/ui/live_screen.dart';
 import 'package:tmhb/ui/multi_nasne_policy.dart';
 import 'package:tmhb/ui/player_cache_policy.dart';
+import 'package:tmhb/ui/player_error_policy.dart';
 import 'package:tmhb/ui/player_multiplatform_controls.dart';
 import 'package:tmhb/ui/player_screen.dart';
 import 'package:tmhb/ui/settings_screen.dart';
@@ -2693,26 +2697,18 @@ void main() {
     );
 
     test(
-      'iOS standby auto-PiP, background release order, and compact interruption banner are wired',
+      'iOS PiP background release, notification countdowns, and compact interruption banner are wired',
       () {
         final swiftSrc = File('ios/Runner/AppDelegate.swift').readAsStringSync();
-        expect(
-          swiftSrc,
-          contains('canStartPictureInPictureAutomaticallyFromInline = true'),
-        );
-        expect(
-          swiftSrc,
-          contains('pictureInPictureControllerWillStartPictureInPicture('),
-        );
-        expect(swiftSrc, contains('onAutoPipWillStart'));
-        expect(swiftSrc, contains('attachMpvToActivePip'));
         expect(
           swiftSrc,
           contains('beginBackgroundTask(withName: "IosPipCloseRelease")'),
         );
         expect(swiftSrc, contains('belowSubview: rootView'));
-        expect(swiftSrc, contains('standbyFrameTimer'));
         expect(swiftSrc, contains('inlineVideoFrame'));
+        expect(swiftSrc, contains('tmhb_bg_session_step_'));
+        expect(swiftSrc, contains('interruptionLevel = .passive'));
+        expect(swiftSrc, isNot(contains('standbyFrameTimer')));
         expect(swiftSrc, isNot(contains('rootView.insertSubview(videoView, at: 0)')));
 
         final playerSrc = File('lib/ui/player_screen.dart').readAsStringSync();
@@ -2737,24 +2733,19 @@ void main() {
         expect(bannerSlice, contains('LayoutBuilder'));
         expect(bannerSlice, contains('if (!releasedIdle &&'));
 
-        expect(playerSrc, contains('_pipController.attachMpvToActivePip'));
-        expect(playerSrc, isNot(contains('_tryAutoIosPipThenFallbackPause')));
+        expect(playerSrc, contains('buildBackgroundCountdownNotificationPayload'));
+        expect(playerSrc, isNot(contains('_onIosAutoPipWillStart')));
       },
     );
 
     test(
-      'PipController attaches mpv to active PiP and awaits native auto-PiP/close callbacks',
+      'PipController awaits async native onPipClosedInBackground callback',
       () async {
         TestWidgetsFlutterBinding.ensureInitialized();
         const channel = MethodChannel('com.markun.tmhb/pip');
         final messenger =
             TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-        MethodCall? recordedCall;
-        messenger.setMockMethodCallHandler(channel, (call) async {
-          recordedCall = call;
-          if (call.method == 'attachMpvToActivePip') return true;
-          return null;
-        });
+        messenger.setMockMethodCallHandler(channel, (call) async => null);
         addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
         final controller = PipController(
@@ -2763,29 +2754,8 @@ void main() {
           hasPlatformImplementationOverride: true,
         );
 
-        final attached = await controller.attachMpvToActivePip(
-          mpvHandle: 4242,
-          isPlaying: true,
-          isLive: true,
-          hwdec: 'auto-copy',
-        );
-        expect(attached, isTrue);
-        expect(recordedCall?.method, 'attachMpvToActivePip');
-        final args = Map<String, dynamic>.from(
-          recordedCall?.arguments as Map<dynamic, dynamic>,
-        );
-        expect(args['mpvHandle'], 4242);
-        expect(args['isPlaying'], isTrue);
-        expect(args['isLive'], isTrue);
-        expect(args['hwdec'], 'auto-copy');
-
-        var autoPipCompleted = false;
         var closedInBgCompleted = false;
         controller.setNativeCommandHandler(
-          onAutoPipWillStart: () async {
-            await Future<void>.delayed(const Duration(milliseconds: 10));
-            autoPipCompleted = true;
-          },
           onClosedInBackground: () async {
             await Future<void>.delayed(const Duration(milliseconds: 10));
             closedInBgCompleted = true;
@@ -2796,18 +2766,171 @@ void main() {
         const codec = StandardMethodCodec();
         await messenger.handlePlatformMessage(
           channel.name,
-          codec.encodeMethodCall(const MethodCall('onAutoPipWillStart')),
-          (_) {},
-        );
-        expect(autoPipCompleted, isTrue);
-
-        await messenger.handlePlatformMessage(
-          channel.name,
           codec.encodeMethodCall(const MethodCall('onPipClosedInBackground')),
           (_) {},
         );
         expect(closedInBgCompleted, isTrue);
       },
     );
+
+    test(
+      'buildBackgroundCountdownNotificationPayload computes release time and 1-min steps',
+      () {
+        final pausedAt = DateTime(2026, 12, 3, 11, 22);
+        final payload = buildBackgroundCountdownNotificationPayload(
+          baseTitle: 'TV 視聴を一時停止中（nasne 接続維持）',
+          summary: 'NHKEテレ1：趣味どきっ！',
+          pausedAt: pausedAt,
+          releaseMinutes: 3,
+        );
+        expect(payload.initialBody, contains('11:25 に自動解放'));
+        expect(payload.initialBody, contains('あと 3 分'));
+        expect(payload.countdownUpdates, hasLength(2));
+        expect(payload.countdownUpdates[0]['delaySeconds'], 60);
+        expect(payload.countdownUpdates[0]['title'], contains('あと 2 分'));
+        expect(payload.countdownUpdates[1]['delaySeconds'], 120);
+        expect(payload.countdownUpdates[1]['title'], contains('あと 1 分'));
+        expect(payload.releasedTitle, 'nasne との接続を自動解放しました');
+
+        final noRelease = buildBackgroundCountdownNotificationPayload(
+          baseTitle: 'TV 視聴を一時停止中（nasne 接続維持）',
+          summary: 'NHKEテレ1：趣味どきっ！',
+          pausedAt: pausedAt,
+          releaseMinutes: 0,
+        );
+        expect(noRelease.countdownUpdates, isEmpty);
+        expect(noRelease.initialBody, contains('通知から終了で nasne 解放'));
+      },
+    );
+
+    testWidgets(
+      'EpgEventDetailDialog offers direct 予約を削除 alongside 予約を編集',
+      (tester) async {
+        var deleteTapped = false;
+        var editTapped = false;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: EpgEventDetailDialog(
+                event: EpgEvent(
+                  eventId: 10,
+                  start: DateTime(2026, 12, 3, 21, 0),
+                  duration: const Duration(minutes: 30),
+                  title: 'テスト番組',
+                ),
+                channelName: 'NHK総合1',
+                onDeleteReservation: () => deleteTapped = true,
+                onEditSchedule: () => editTapped = true,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('予約を削除'), findsOneWidget);
+        expect(find.text('予約を編集'), findsOneWidget);
+
+        await tester.tap(find.text('予約を削除'));
+        expect(deleteTapped, isTrue);
+        await tester.tap(find.text('予約を編集'));
+        expect(editTapped, isTrue);
+      },
+    );
+
+    test('playerErrorIsFatal treats Could not open codec as non-fatal once playing', () {
+      expect(
+        playerErrorIsFatal(
+          'Could not open codec.',
+          live: true,
+          alreadyPlaying: false,
+        ),
+        isTrue,
+      );
+      expect(
+        playerErrorIsFatal(
+          'Could not open codec.',
+          live: true,
+          alreadyPlaying: true,
+        ),
+        isFalse,
+      );
+      expect(
+        playerErrorIsFatal(
+          'Could not open codec.',
+          live: false,
+          alreadyPlaying: true,
+        ),
+        isFalse,
+      );
+    });
+
+    test('nasneHomeUrl and ExternalBrowserOpener route to desktop or mobile browser', () async {
+      expect(
+        nasneHomeUrl('192.168.1.50'),
+        'http://192.168.1.50:64210/nasne_home/index.html',
+      );
+      final winCmd = browserCommandFor(
+        isWindows: true,
+        isMacOS: false,
+        isLinux: false,
+        url: 'http://192.168.1.50:64210/nasne_home/index.html',
+      );
+      expect(winCmd?.executable, 'cmd');
+      expect(winCmd?.arguments, ['/c', 'start', '', 'http://192.168.1.50:64210/nasne_home/index.html']);
+
+      String? openedMobileUrl;
+      final opener = ExternalBrowserOpener(
+        isWindows: false,
+        isMacOS: false,
+        isLinux: false,
+        isAndroid: true,
+        isIOS: false,
+        platformOpen: (url) async {
+          openedMobileUrl = url;
+          return true;
+        },
+      );
+      expect(await opener.open(nasneHomeUrl('192.168.1.50')), isTrue);
+      expect(openedMobileUrl, 'http://192.168.1.50:64210/nasne_home/index.html');
+    });
+
+    test('DebugLogDownloadsExporter handles noLogs, unsupported, and exported states', () async {
+      final tmp = Directory.systemTemp.createTempSync('tmhb_log_export_test_');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+
+      final emptyExporter = DebugLogDownloadsExporter(
+        storeDirectory: tmp,
+        supported: true,
+      );
+      final emptyRes = await emptyExporter.export();
+      expect(emptyRes.outcome, DebugLogExportOutcome.noLogs);
+
+      final logDir = Directory('${tmp.path}/debug_logs')..createSync();
+      File('${logDir.path}/tmhb.log').writeAsStringSync('line1\n');
+
+      final unsupportedExporter = DebugLogDownloadsExporter(
+        storeDirectory: tmp,
+        supported: false,
+      );
+      expect(
+        (await unsupportedExporter.export()).outcome,
+        DebugLogExportOutcome.unsupported,
+      );
+
+      List<LogExportFile>? exportedFiles;
+      final exporter = DebugLogDownloadsExporter(
+        storeDirectory: tmp,
+        supported: true,
+        now: () => DateTime(2026, 12, 3, 11, 50, 5, 42),
+        platformExport: (files) async {
+          exportedFiles = files;
+          return 'Download/tmhb-log';
+        },
+      );
+      final okRes = await exporter.export();
+      expect(okRes.outcome, DebugLogExportOutcome.exported);
+      expect(okRes.fileCount, 1);
+      expect(okRes.directoryPath, 'Download/tmhb-log');
+      expect(exportedFiles!.single.name, '20261203-115005-042_tmhb.log');
+    });
   });
 }
