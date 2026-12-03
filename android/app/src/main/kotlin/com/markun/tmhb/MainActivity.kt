@@ -5,6 +5,7 @@ import android.app.PictureInPictureParams
 import android.app.UiModeManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -229,6 +230,13 @@ class MainActivity : FlutterActivity() {
                         stopAntennaTone()
                         result.success(true)
                     }
+                    else -> result.notImplemented()
+                }
+            }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, APP_ICON_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "setIcon" -> result.success(setLauncherIcon(call.arguments as? String))
                     else -> result.notImplemented()
                 }
             }
@@ -1158,6 +1166,33 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun setLauncherIcon(iconId: String?): Boolean {
+        if (isTvDevice()) return false
+        val aliases = mapOf(
+            "katte" to "com.markun.tmhb.IconKatte",
+            "new" to "com.markun.tmhb.IconNew",
+            "illustration" to "com.markun.tmhb.IconIllustration",
+            "legacy" to "com.markun.tmhb.IconLegacy",
+        )
+        val target = aliases[iconId] ?: return false
+        return try {
+            for ((_, className) in aliases) {
+                packageManager.setComponentEnabledSetting(
+                    ComponentName(packageName, className),
+                    if (className == target) {
+                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                    } else {
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+                    },
+                    PackageManager.DONT_KILL_APP,
+                )
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     companion object {
         private const val MULTICAST_LOCK_CHANNEL = "com.markun.tmhb/multicast_lock"
         private const val WAKELOCK_CHANNEL = "com.markun.tmhb/wakelock"
@@ -1169,6 +1204,7 @@ class MainActivity : FlutterActivity() {
         private const val PIP_EVENTS_CHANNEL = "com.markun.tmhb/pip_events"
         private const val EXTERNAL_BROWSER_CHANNEL = "com.markun.tmhb/external_browser"
         private const val LOG_EXPORT_CHANNEL = "com.markun.tmhb/log_export"
+        private const val APP_ICON_CHANNEL = "com.markun.tmhb/app_icon"
         private const val TAILSCALE_PACKAGE = "com.tailscale.ipn"
         private const val STORAGE_PERMISSION_REQUEST_CODE = 1001
         private const val MANAGE_STORAGE_REQUEST_CODE = 1002

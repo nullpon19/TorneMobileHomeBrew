@@ -61,6 +61,7 @@ Future<void> main() async {
     storeDirectory,
     mpvCacheDirectory: mpvCacheDir,
     androidSdkInt: androidSdkInt,
+    isAndroidTv: isAndroidTv,
     defaultUiControlMode: defaultUiControlMode,
     initialStartupTab: initialStartupTab,
     initialPlaybackSettings: initialPlaybackSettings,

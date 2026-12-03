@@ -36,6 +36,10 @@ flutter:
   uses-material-design: true
   assets:
     - assets/pip/
+    - assets/icon/preview_katte.png
+    - assets/icon/preview_new.png
+    - assets/icon/preview_illustration.png
+    - assets/icon/preview_legacy.png
   fonts:
     - family: LINESeedJP
       fonts:

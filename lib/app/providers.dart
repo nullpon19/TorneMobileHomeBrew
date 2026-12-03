@@ -20,6 +20,7 @@ import '../ui/live_chase_policy.dart';
 import '../ui/player_cache_policy.dart';
 import '../ui/subtitle_style_policy.dart';
 import 'ake_socket.dart';
+import 'app_icon.dart';
 import 'arib_sound.dart';
 import 'debug_log.dart';
 import 'desktop_window.dart';
@@ -1605,6 +1606,46 @@ final fileBytesPickerProvider = Provider<FileBytesPicker>(
 
 /// Android `Build.VERSION.SDK_INT` resolved at bootstrap (`null` on non-Android/tests).
 final androidSdkIntProvider = Provider<int?>((ref) => null);
+
+/// Whether the current device is an Android TV / Fire TV device, resolved at bootstrap.
+final isAndroidTvProvider = Provider<bool>((ref) => false);
+
+/// Platform launcher-icon switcher (Android phone/tablet & iOS/iPadOS only).
+final appIconSwitcherProvider = Provider<AppIconSwitcher>((ref) {
+  final isAndroidTv = ref.watch(isAndroidTvProvider);
+  return MethodChannelAppIconSwitcher(isAndroidTv: isAndroidTv);
+});
+
+/// Selected launcher icon persisted under [storageKey].
+class AppIconChoiceNotifier extends Notifier<AppIconChoice> {
+  static const storageKey = 'app_icon_choice';
+  bool _dirty = false;
+
+  @override
+  AppIconChoice build() {
+    _dirty = false;
+    final store = ref.watch(keyValueStoreProvider);
+    Future.microtask(() async {
+      final raw = await store.read(storageKey);
+      if (!ref.mounted || _dirty) return;
+      state = AppIconChoice.fromId(raw);
+    });
+    return AppIconChoice.katte;
+  }
+
+  /// Persists [choice] and requests the platform switcher to apply it.
+  Future<bool> set(AppIconChoice choice) async {
+    _dirty = true;
+    state = choice;
+    await ref.read(keyValueStoreProvider).write(storageKey, choice.id);
+    return ref.read(appIconSwitcherProvider).apply(choice);
+  }
+}
+
+final appIconChoiceProvider =
+    NotifierProvider<AppIconChoiceNotifier, AppIconChoice>(
+      AppIconChoiceNotifier.new,
+    );
 
 /// Platform helper for Fire TV (volume max, Tailscale, local file scan).
 final fireTvHelperProvider = Provider<FireTvHelper>((ref) => FireTvHelper());

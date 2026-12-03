@@ -20,6 +20,7 @@ import '../app/store_directory.dart';
 import '../app/ui_control_mode.dart';
 import '../core/core.dart';
 import 'antenna_monitor_screen.dart';
+import 'app_icon_screen.dart';
 import 'dlna_browser_view.dart';
 import 'dtcp_credential_screen.dart';
 import 'epg_hidden_genres_screen.dart';
@@ -787,13 +788,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               enabled: !_exportingLogs,
               onTap: _exportingLogs ? null : _exportDebugLogs,
             ),
+          const AppIconSetting(),
           const Divider(),
           const Padding(
             padding: EdgeInsets.all(16),
             child: Text(
               '発見にはローカルネットワークへのアクセス許可が必要です (iOS では許可ダイアログが'
               '表示される場合があります)。発見できない環境では手動登録を使ってください。\n\n'
-              'torne mobile HB 勝手版 $appVersionLabel',
+              'torne mobile HB 勝手版 $appVersionLabel\n'
+              'フォーク元: torne mobile HomeBrew (mar1mo-41414) — オリジナル版の開発に感謝いたします。',
             ),
           ),
         ],

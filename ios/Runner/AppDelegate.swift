@@ -61,6 +61,12 @@ import UserNotifications
     {
       ExternalBrowserHub.shared.register(messenger: browserRegistrar.messenger())
     }
+    // Native app icon channel (plan 173 + Katte-ban default).
+    if let appIconRegistrar = engineBridge.pluginRegistry.registrar(
+      forPlugin: "AppIconChannels")
+    {
+      AppIconHub.shared.register(messenger: appIconRegistrar.messenger())
+    }
   }
 }
 
@@ -1665,5 +1671,43 @@ final class LocalNotificationHub: NSObject, UNUserNotificationCenterDelegate {
       return
     }
     completionHandler()
+  }
+}
+
+/// Native app icon channel (plan 173 + Katte-ban default): applies
+/// the selected app icon via `UIApplication.setAlternateIconName`.
+/// The Katte-ban gray icon is the primary icon (`name = nil`).
+final class AppIconHub {
+  static let shared = AppIconHub()
+
+  func register(messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(
+      name: "com.markun.tmhb/app_icon", binaryMessenger: messenger)
+    channel.setMethodCallHandler { call, result in
+      switch call.method {
+      case "setIcon":
+        guard let icon = call.arguments as? String,
+          UIApplication.shared.supportsAlternateIcons
+        else {
+          result(false)
+          return
+        }
+        let name: String?
+        switch icon {
+        case "katte": name = nil
+        case "new": name = "AppIconNew"
+        case "illustration": name = "AppIconIllustration"
+        case "legacy": name = "AppIconLegacy"
+        default:
+          result(false)
+          return
+        }
+        UIApplication.shared.setAlternateIconName(name) { error in
+          result(error == nil)
+        }
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
   }
 }

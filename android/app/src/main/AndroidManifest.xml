@@ -38,12 +38,61 @@
               android:name="io.flutter.embedding.android.NormalTheme"
               android:resource="@style/NormalTheme"
               />
+        </activity>
+        <!-- Selectable launcher icons (plan 173 + Katte-ban default).
+             IconKatte is the default enabled entry and also carries
+             LEANBACK_LAUNCHER + tv_banner so Fire TV keeps a single
+             16:9 launcher entry (the switcher UI is hidden on TV). -->
+        <activity-alias
+            android:name="com.markun.tmhb.IconKatte"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher"
+            android:banner="@drawable/tv_banner"
+            android:targetActivity="com.markun.tmhb.MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
             </intent-filter>
-        </activity>
+        </activity-alias>
+        <activity-alias
+            android:name="com.markun.tmhb.IconNew"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_new"
+            android:roundIcon="@mipmap/ic_launcher_new"
+            android:targetActivity="com.markun.tmhb.MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name="com.markun.tmhb.IconIllustration"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_illustration"
+            android:roundIcon="@mipmap/ic_launcher_illustration"
+            android:targetActivity="com.markun.tmhb.MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name="com.markun.tmhb.IconLegacy"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_legacy"
+            android:roundIcon="@mipmap/ic_launcher_legacy"
+            android:targetActivity="com.markun.tmhb.MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
         <!-- FileProvider for the debug log share sheet (plan 46).
              Its paths file exposes only the share staging
              subdirectory of the cache dir. -->

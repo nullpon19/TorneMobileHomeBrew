@@ -120,6 +120,7 @@ ProviderContainer fileStoreContainer(
   Directory storeDirectory, {
   Directory? mpvCacheDirectory,
   int? androidSdkInt,
+  bool isAndroidTv = false,
   UiControlMode? defaultUiControlMode,
   StartupTabPreference initialStartupTab = StartupTabPreference.home,
   InitialPlaybackSettings initialPlaybackSettings =
@@ -166,6 +167,7 @@ ProviderContainer fileStoreContainer(
         mpvCacheDirectoryProvider.overrideWithValue(mpvCacheDirectory),
       if (androidSdkInt != null)
         androidSdkIntProvider.overrideWithValue(androidSdkInt),
+      isAndroidTvProvider.overrideWithValue(isAndroidTv),
       if (defaultUiControlMode != null)
         defaultTargetUiControlModeProvider.overrideWithValue(
           defaultUiControlMode,
