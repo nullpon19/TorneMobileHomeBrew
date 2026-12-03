@@ -790,13 +790,44 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           const AppIconSetting(),
           const Divider(),
-          const Padding(
-            padding: EdgeInsets.all(16),
-            child: Text(
-              '発見にはローカルネットワークへのアクセス許可が必要です (iOS では許可ダイアログが'
-              '表示される場合があります)。発見できない環境では手動登録を使ってください。\n\n'
-              'torne mobile HB 勝手版 $appVersionLabel\n'
-              'フォーク元: torne mobile HomeBrew (mar1mo-41414) — オリジナル版の開発に感謝いたします。',
+          Builder(
+            builder: (footerContext) => Focus(
+              onFocusChange: (hasFocus) {
+                if (hasFocus) {
+                  Scrollable.ensureVisible(
+                    footerContext,
+                    alignment: 1.0,
+                    duration: const Duration(milliseconds: 180),
+                  );
+                }
+              },
+              child: Builder(
+                builder: (ctx) {
+                  final focused = Focus.of(ctx).hasFocus;
+                  return Container(
+                    margin: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    padding: const EdgeInsets.all(12),
+                    decoration: focused
+                        ? BoxDecoration(
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: Theme.of(ctx).colorScheme.primary,
+                              width: 2,
+                            ),
+                          )
+                        : null,
+                    child: const Text(
+                      '発見にはローカルネットワークへのアクセス許可が必要です (iOS では許可ダイアログが'
+                      '表示される場合があります)。発見できない環境では手動登録を使ってください。\n\n'
+                      'torne mobile HB 勝手版 $appVersionLabel\n'
+                      'フォーク元: torne mobile HomeBrew (mar1mo-41414) — オリジナル版の開発に感謝いたします。',
+                    ),
+                  );
+                },
+              ),
             ),
           ),
         ],

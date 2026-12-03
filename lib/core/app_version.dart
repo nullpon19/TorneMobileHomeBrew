@@ -22,4 +22,4 @@ const String appVersionName = '1.5.0';
 const int appBuildNumber = 115;
 
 /// How the settings screen presents the version.
-const String appVersionLabel = 'バージョン $appVersionName（ビルド$appBuildNumber）';
+const String appVersionLabel = 'バージョン $appVersionName(ビルド$appBuildNumber)';
