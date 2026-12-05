@@ -25,6 +25,7 @@ import 'app/providers.dart';
 import 'app/store_directory.dart';
 import 'app/ui_control_mode.dart';
 import 'ui/app_shell.dart';
+import 'ui/app_typography.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -76,10 +77,29 @@ Future<void> main() async {
   );
 }
 
+class AppUiStyleThemeExtension extends ThemeExtension<AppUiStyleThemeExtension> {
+  const AppUiStyleThemeExtension({required this.style});
+
+  final AppUiStyle style;
+
+  @override
+  AppUiStyleThemeExtension copyWith({AppUiStyle? style}) =>
+      AppUiStyleThemeExtension(style: style ?? this.style);
+
+  @override
+  AppUiStyleThemeExtension lerp(
+    covariant ThemeExtension<AppUiStyleThemeExtension>? other,
+    double t,
+  ) {
+    if (other is! AppUiStyleThemeExtension) return this;
+    return t < 0.5 ? this : other;
+  }
+}
+
 class TmhbApp extends ConsumerWidget {
   const TmhbApp({super.key});
 
-  static ThemeData _buildTheme(Brightness brightness) {
+  static ThemeData _buildTheme(Brightness brightness, AppUiStyle uiStyle) {
     final isDark = brightness == Brightness.dark;
     final scheme = isDark
         ? ColorScheme.fromSeed(
@@ -96,8 +116,8 @@ class TmhbApp extends ConsumerWidget {
     return ThemeData(
       brightness: brightness,
       colorScheme: scheme,
-      fontFamily: 'GoogleSans',
-      fontFamilyFallback: const ['LINESeedJP', 'NotoSansCJK', 'sans-serif'],
+      fontFamily: appBaseFontFamily,
+      fontFamilyFallback: appBaseFontFallback,
       scaffoldBackgroundColor: isDark ? const Color(0xFF0E1014) : null,
       focusColor: (isDark ? Colors.amberAccent : Colors.amber).withValues(
         alpha: 0.28,
@@ -201,12 +221,17 @@ class TmhbApp extends ConsumerWidget {
           overlayColor: const WidgetStatePropertyAll(Colors.transparent),
         ),
       ),
+      extensions: <ThemeExtension<dynamic>>[
+        AppUiStyleThemeExtension(style: uiStyle),
+      ],
     );
   }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final themeMode = ref.watch(effectiveThemeModeProvider);
+    final uiStyle = ref.watch(appUiStyleProvider);
+    setAppTorneTypography(uiStyle.isTorne);
     return MaterialApp(
       title: 'torne mobile HB',
       // Force Japanese locale so Fire OS fonts.xml picks NotoSansCJK JP
@@ -219,13 +244,13 @@ class TmhbApp extends ConsumerWidget {
       builder: (context, child) => DefaultTextStyle.merge(
         style: const TextStyle(
           locale: Locale('ja', 'JP'),
-          fontFamily: 'GoogleSans',
-          fontFamilyFallback: ['LINESeedJP', 'NotoSansCJK', 'sans-serif'],
+          fontFamily: appBaseFontFamily,
+          fontFamilyFallback: appBaseFontFallback,
         ),
         child: KeyboardDismissOnTap(child: child ?? const SizedBox.shrink()),
       ),
-      theme: _buildTheme(Brightness.light),
-      darkTheme: _buildTheme(Brightness.dark),
+      theme: _buildTheme(Brightness.light, uiStyle),
+      darkTheme: _buildTheme(Brightness.dark, uiStyle),
       themeMode: themeMode,
       home: const AppShell(),
     );

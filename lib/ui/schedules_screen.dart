@@ -4,6 +4,8 @@
 /// second pane; on narrow layouts it is a pushed page (plan 12.7).
 library;
 
+import 'dart:typed_data';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -11,6 +13,9 @@ import '../app/bs_epg_providers.dart';
 import '../app/providers.dart';
 import '../app/state.dart';
 import '../core/core.dart';
+import 'app_typography.dart';
+import 'channel_badge.dart';
+import 'epg_title_badges.dart';
 import 'error_messages.dart';
 import 'format.dart';
 import 'multi_nasne_policy.dart';
@@ -83,6 +88,8 @@ class _SchedulesScreenState extends ConsumerState<SchedulesScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final uiStyle = ref.watch(appUiStyleProvider);
+    setAppTorneTypography(uiStyle.isTorne);
     final reg = ref.watch(selectedRegistrationProvider);
     final regs =
         ref.watch(registrationsProvider).value ?? const <RegisteredNasne>[];
@@ -112,7 +119,7 @@ class _SchedulesScreenState extends ConsumerState<SchedulesScreen> {
     );
     return Scaffold(
       appBar: AppBar(
-        title: const Text('予約'),
+        title: Text('予約', style: appDisplayHeadingTextStyle()),
         actions: [
           if (reg != null) ...[
             if (_mode == _SchedulesViewMode.schedules)
@@ -284,6 +291,294 @@ Future<void> _refreshSchedulesTabProviders(
   ]);
 }
 
+typedef _ScheduleLogosByBand = ({
+  Map<int, List<int>> terrestrial,
+  Map<int, List<int>> bs,
+  Map<int, List<int>> cs,
+});
+
+Channel? _findScheduleChannel(
+  List<Channel>? channels,
+  ScheduleChannel? target,
+) {
+  if (channels == null || target == null) return null;
+  for (final c in channels) {
+    if (c.serviceId == target.serviceId &&
+        c.broadcastingType == target.broadcastingType) {
+      return c;
+    }
+  }
+  return null;
+}
+
+_ScheduleLogosByBand _logosForScheduleOwner(
+  WidgetRef ref,
+  RegisteredNasne owner,
+  List<Channel> channels,
+) {
+  final hasTerrestrial = channels.any(
+    (c) => c.broadcastingType == terrestrialBroadcastingType,
+  );
+  final hasBs = channels.any((c) => c.broadcastingType == bsBroadcastingType);
+  final hasCs = channels.any((c) => c.broadcastingType == csBroadcastingType);
+  return (
+    terrestrial: hasTerrestrial
+        ? (ref.watch(channelLogosProvider(owner)).value ??
+              const <int, List<int>>{})
+        : const <int, List<int>>{},
+    bs: hasBs
+        ? (ref.watch(bsChannelLogosProvider(owner)).value ??
+              const <int, List<int>>{})
+        : const <int, List<int>>{},
+    cs: hasCs
+        ? (ref.watch(csChannelLogosProvider(owner)).value ??
+              const <int, List<int>>{})
+        : const <int, List<int>>{},
+  );
+}
+
+Uint8List? _resolveScheduleLogoBytes(
+  ScheduleChannel? channel,
+  _ScheduleLogosByBand logos,
+) {
+  if (channel == null) return null;
+  final map = switch (channel.broadcastingType) {
+    bsBroadcastingType => logos.bs,
+    csBroadcastingType => logos.cs,
+    _ => logos.terrestrial,
+  };
+  final raw = map[channel.serviceId];
+  if (raw == null || raw.isEmpty) return null;
+  return normalizeAribLogoPng(
+    raw is Uint8List ? raw : Uint8List.fromList(raw),
+  );
+}
+
+class _ScheduleMetaPill extends StatelessWidget {
+  const _ScheduleMetaPill({required this.label, required this.isDark});
+
+  final String label;
+  final bool isDark;
+
+  @override
+  Widget build(BuildContext context) {
+    final fg = isDark ? Colors.white70 : Colors.black87;
+    final border = isDark ? Colors.white38 : Colors.black26;
+    final bg = isDark
+        ? Colors.white.withValues(alpha: 0.08)
+        : Colors.black.withValues(alpha: 0.04);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(3.5),
+        border: Border.all(color: border, width: 0.8),
+      ),
+      child: Text(
+        label,
+        maxLines: 1,
+        style: appGothicTextStyle(
+          TextStyle(
+            color: fg,
+            fontSize: 10.5,
+            fontWeight: FontWeight.w700,
+            height: 1.05,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ScheduleDetailChannelRow extends StatelessWidget {
+  const _ScheduleDetailChannelRow({
+    required this.channelName,
+    this.logoBytes,
+    this.channelNumber,
+  });
+
+  final String channelName;
+  final Uint8List? logoBytes;
+  final String? channelNumber;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          SizedBox(
+            width: 104,
+            child: Text(
+              'チャンネル',
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          if (logoBytes != null) ...[
+            ChannelLogoPlate(bytes: logoBytes!, width: 42, height: 24),
+            const SizedBox(width: 8),
+          ],
+          if (channelNumber != null) ...[
+            ChannelNumberBadge(label: channelNumber!),
+            const SizedBox(width: 8),
+          ],
+          Expanded(
+            child: Text(channelName, style: appChannelNameTextStyle()),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ScheduleListTile extends StatelessWidget {
+  const _ScheduleListTile({
+    super.key,
+    required this.schedule,
+    required this.channels,
+    required this.logos,
+    required this.selected,
+    required this.onTap,
+    this.ownerLabel,
+  });
+
+  final RecordSchedule schedule;
+  final List<Channel>? channels;
+  final _ScheduleLogosByBand logos;
+  final bool selected;
+  final VoidCallback onTap;
+  final String? ownerLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final matched = _findScheduleChannel(channels, schedule.channel);
+    final channelNumber = formatChannelNumber3Digit(matched?.channelNumber);
+    final logoBytes = _resolveScheduleLogoBytes(schedule.channel, logos);
+    final channelName = channelDisplayName(channels, schedule.channel);
+    final rawTitle = schedule.title?.trim();
+    final metaStyle = appDateTimeTextStyle(
+      theme.textTheme.bodySmall?.copyWith(
+        color: theme.colorScheme.onSurfaceVariant,
+      ),
+    );
+    final timeStr =
+        '${formatDateTimeWithWeekdayJst(schedule.start)}'
+        '〜${formatTimeJst(schedule.end)}'
+        ' (${formatDurationSeconds(schedule.durationSeconds)})';
+    final extraMeta = <String>[
+      if (ownerLabel != null) '[$ownerLabel]',
+      if (logoBytes == null) channelName,
+    ].join(' ・ ');
+    final subLine = extraMeta.isEmpty ? timeStr : '$timeStr ・ $extraMeta';
+    final cardColor = isDark
+        ? theme.colorScheme.surfaceContainerLow
+        : theme.colorScheme.surfaceContainerLowest;
+    final borderColor = selected
+        ? theme.colorScheme.primary
+        : theme.colorScheme.outlineVariant.withValues(alpha: 0.7);
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+      child: Material(
+        color: cardColor,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8),
+          side: BorderSide(color: borderColor, width: selected ? 1.5 : 0.8),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: ListTile(
+          selected: selected,
+          dense: true,
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 10,
+            vertical: 5,
+          ),
+          title: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              if (schedule.priorityFlag != 0) ...[
+                Icon(
+                  Icons.priority_high,
+                  size: 15,
+                  color: theme.colorScheme.error,
+                ),
+                const SizedBox(width: 3),
+              ],
+              if (logoBytes != null) ...[
+                ChannelLogoPlate(bytes: logoBytes, width: 34, height: 19),
+                const SizedBox(width: 6),
+              ],
+              if (channelNumber != null) ...[
+                Text(
+                  channelNumber,
+                  style: appChannelNumberTextStyle(
+                    theme.textTheme.bodyMedium?.copyWith(
+                      color: theme.colorScheme.onSurface,
+                      fontSize: 13.5,
+                      height: 1.15,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+              ],
+              Expanded(
+                child: rawTitle != null && rawTitle.isNotEmpty
+                    ? BroadcastTitleLine(
+                        rawTitle: rawTitle,
+                        maxLines: 1,
+                        darkSurface: isDark,
+                        badgeScale: 0.95,
+                        maxAttributeBadges: 4,
+                      )
+                    : Text(
+                        channelName,
+                        style: appProgramTitleTextStyle(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+              ),
+              const SizedBox(width: 6),
+              _ScheduleMetaPill(
+                label: qualityModeLabel(schedule.desiredQualityMode),
+                isDark: isDark,
+              ),
+            ],
+          ),
+          subtitle: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 5, bottom: 4),
+                child: Divider(
+                  height: 1,
+                  thickness: 0.6,
+                  color: theme.colorScheme.outlineVariant.withValues(
+                    alpha: 0.65,
+                  ),
+                ),
+              ),
+              Text(
+                subLine,
+                style: metaStyle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ],
+          ),
+          onTap: onTap,
+        ),
+      ),
+    );
+  }
+}
+
 class _ScheduleList extends ConsumerWidget {
   const _ScheduleList({
     required this.reg,
@@ -330,6 +625,7 @@ class _ScheduleList extends ConsumerWidget {
     if (activeRegs.length <= 1) {
       final schedules = ref.watch(schedulesProvider(reg));
       final channels = _channelsFor(ref, reg);
+      final logos = _logosForScheduleOwner(ref, reg, channels);
       return asyncSection(schedules, (list) {
         if (list.isEmpty) {
           return const Center(child: Text('予約はありません'));
@@ -345,22 +641,11 @@ class _ScheduleList extends ConsumerWidget {
                 itemBuilder: (context, i) {
                   final s = list[i];
                   final owned = OwnedRecordSchedule(reg: reg, schedule: s);
-                  return ListTile(
+                  return _ScheduleListTile(
+                    schedule: s,
+                    channels: channels,
+                    logos: logos,
                     selected: owned.compositeKey == selectedKey,
-                    leading: const Icon(Icons.event_note_outlined),
-                    title: Text(
-                      '${formatDateTimeWithWeekdayJst(s.start)} '
-                      '${channelDisplayName(channels, s.channel)}',
-                    ),
-                    subtitle: Text(
-                      '${formatTimeJst(s.start)}〜${formatTimeJst(s.end)}'
-                      ' (${formatDurationSeconds(s.durationSeconds)})'
-                      ' 画質 ${qualityModeLabel(s.desiredQualityMode)}'
-                      '${s.title != null ? ' ${s.title}' : ''}',
-                    ),
-                    trailing: s.priorityFlag != 0
-                        ? const Icon(Icons.priority_high, size: 18)
-                        : null,
                     onTap: () => onSelect(owned, false, twoPane),
                   );
                 },
@@ -393,11 +678,14 @@ class _ScheduleList extends ConsumerWidget {
         <({RegisteredNasne reg, List<RecordSchedule> schedules})>[];
     final failedLabels = <String>[];
     final channelsByHost = <String, List<Channel>>{};
+    final logosByHost = <String, _ScheduleLogosByBand>{};
     var anyLoading = false;
     Object? firstError;
 
     for (final r in activeRegs) {
-      channelsByHost[r.host] = _channelsFor(ref, r);
+      final hostChannels = _channelsFor(ref, r);
+      channelsByHost[r.host] = hostChannels;
+      logosByHost[r.host] = _logosForScheduleOwner(ref, r, hostChannels);
       final async = ref.watch(schedulesProvider(r));
       final value = async.value;
       if (value != null) {
@@ -471,24 +759,20 @@ class _ScheduleList extends ConsumerWidget {
                   final owned = merged[i];
                   final s = owned.schedule;
                   final channels = channelsByHost[owned.reg.host];
-                  final ownerLabel = nasneDisplayLabel(owned.reg);
-                  return ListTile(
+                  final logos =
+                      logosByHost[owned.reg.host] ??
+                      (
+                        terrestrial: const <int, List<int>>{},
+                        bs: const <int, List<int>>{},
+                        cs: const <int, List<int>>{},
+                      );
+                  return _ScheduleListTile(
                     key: ValueKey('schedule:${owned.compositeKey}'),
+                    schedule: s,
+                    channels: channels,
+                    logos: logos,
+                    ownerLabel: nasneDisplayLabel(owned.reg),
                     selected: owned.compositeKey == selectedKey,
-                    leading: const Icon(Icons.event_note_outlined),
-                    title: Text(
-                      '${formatDateTimeWithWeekdayJst(s.start)} '
-                      '${channelDisplayName(channels, s.channel)}',
-                    ),
-                    subtitle: Text(
-                      '[$ownerLabel] ${formatTimeJst(s.start)}〜${formatTimeJst(s.end)}'
-                      ' (${formatDurationSeconds(s.durationSeconds)})'
-                      ' 画質 ${qualityModeLabel(s.desiredQualityMode)}'
-                      '${s.title != null ? ' ${s.title}' : ''}',
-                    ),
-                    trailing: s.priorityFlag != 0
-                        ? const Icon(Icons.priority_high, size: 18)
-                        : null,
                     onTap: () => onSelect(owned, true, twoPane),
                   );
                 },
@@ -587,31 +871,56 @@ class ScheduleDetailView extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final s = schedule;
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
     final channels = switch (s.channel.broadcastingType) {
       bsBroadcastingType => ref.watch(bsChannelsProvider(reg)).value,
       csBroadcastingType => ref.watch(csChannelsProvider(reg)).value,
       _ => ref.watch(channelsProvider(reg)).value,
     };
+    final logos = _logosForScheduleOwner(
+      ref,
+      reg,
+      channels ?? const <Channel>[],
+    );
+    final matched = _findScheduleChannel(channels, s.channel);
+    final channelNumber = formatChannelNumber3Digit(matched?.channelNumber);
+    final logoBytes = _resolveScheduleLogoBytes(s.channel, logos);
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        if (s.title != null)
+        if (s.title != null && s.title!.trim().isNotEmpty)
           Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Text(
-              s.title!,
-              style: Theme.of(context).textTheme.titleMedium,
+            padding: const EdgeInsets.only(bottom: 10),
+            child: BroadcastTitleHeading(
+              rawTitle: s.title!,
+              style: theme.textTheme.titleLarge,
+              maxLines: 3,
+              darkSurface: isDark,
             ),
           ),
         if (showNasneName)
           FieldRow(label: '録画機器', value: nasneDisplayLabel(reg)),
-        FieldRow(
-          label: 'チャンネル',
-          value: channelDisplayName(channels, s.channel),
+        _ScheduleDetailChannelRow(
+          channelName: channelDisplayName(channels, s.channel),
+          logoBytes: logoBytes,
+          channelNumber: channelNumber,
         ),
-        FieldRow(label: '開始', value: formatDateTimeWithWeekdayJst(s.start)),
-        FieldRow(label: '終了', value: formatDateTimeWithWeekdayJst(s.end)),
-        FieldRow(label: '長さ', value: formatDurationSeconds(s.durationSeconds)),
+        FieldRow(
+          label: '開始',
+          value: formatDateTimeWithWeekdayJst(s.start),
+          valueStyle: appDateTimeTextStyle(),
+        ),
+        FieldRow(
+          label: '終了',
+          value: formatDateTimeWithWeekdayJst(s.end),
+          valueStyle: appDateTimeTextStyle(),
+        ),
+        FieldRow(
+          label: '長さ',
+          value: formatDurationSeconds(s.durationSeconds),
+          valueStyle: appDateTimeTextStyle(),
+        ),
         FieldRow(label: '画質モード', value: qualityModeLabel(s.desiredQualityMode)),
         FieldRow(label: '優先フラグ', value: '${s.priorityFlag}'),
         FieldRow(label: '条件 ID', value: s.conditionId),
@@ -699,7 +1008,8 @@ List<Channel> _channelsForOwner(WidgetRef ref, RegisteredNasne owner) {
   final terrestrial =
       ref.watch(channelsProvider(owner)).value ?? const <Channel>[];
   final bs = ref.watch(bsChannelsProvider(owner)).value ?? const <Channel>[];
-  return [...terrestrial, ...bs];
+  final cs = ref.watch(csChannelsProvider(owner)).value ?? const <Channel>[];
+  return [...terrestrial, ...bs, ...cs];
 }
 
 class _RecNgList extends ConsumerWidget {
@@ -762,6 +1072,10 @@ class _RecNgList extends ConsumerWidget {
     final channelsByHost = <String, List<Channel>>{
       for (final r in activeRegs) r.host: _channelsForOwner(ref, r),
     };
+    final logosByHost = <String, _ScheduleLogosByBand>{
+      for (final r in activeRegs)
+        r.host: _logosForScheduleOwner(ref, r, channelsByHost[r.host]!),
+    };
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -790,39 +1104,156 @@ class _RecNgList extends ConsumerWidget {
                 itemBuilder: (context, i) {
                   final owned = items[i];
                   final item = owned.item;
+                  final theme = Theme.of(context);
+                  final isDark = theme.brightness == Brightness.dark;
+                  final channels = channelsByHost[owned.reg.host];
+                  final logos =
+                      logosByHost[owned.reg.host] ??
+                      (
+                        terrestrial: const <int, List<int>>{},
+                        bs: const <int, List<int>>{},
+                        cs: const <int, List<int>>{},
+                      );
                   final chRef = _recNgChannelRef(item);
+                  final matched = _findScheduleChannel(channels, chRef);
+                  final channelNumber = formatChannelNumber3Digit(
+                    matched?.channelNumber,
+                  );
+                  final logoBytes = _resolveScheduleLogoBytes(chRef, logos);
                   final chLabel = chRef != null
-                      ? channelDisplayName(channelsByHost[owned.reg.host], chRef)
+                      ? channelDisplayName(channels, chRef)
                       : null;
-                  final ownerPrefix = isMultiNasne
-                      ? '[${nasneDisplayLabel(owned.reg)}] '
-                      : '';
                   final when = item.startTime != null
                       ? formatDateTimeWithWeekdayJst(item.startTime!)
                       : '日時不明';
                   final durText = item.durationSeconds != null
                       ? ' (${formatDurationSeconds(item.durationSeconds!)})'
                       : '';
-                  final qualityText = item.desiredQualityMode != null
-                      ? ' 画質 ${recNgQualityModeLabel(item.desiredQualityMode!)}'
-                      : '';
-                  return ListTile(
-                    key: ValueKey('recng:${owned.dismissKey}'),
-                    selected: owned.dismissKey == selectedKey,
-                    leading: const Icon(Icons.videocam_off_outlined),
-                    title: Text(item.title ?? '(タイトルなし)'),
-                    subtitle: Text(
-                      '$ownerPrefix$when'
-                      '${chLabel != null ? ' / $chLabel' : ''}'
-                      '$durText$qualityText',
+                  final extraMeta = <String>[
+                    if (isMultiNasne) '[${nasneDisplayLabel(owned.reg)}]',
+                    if (logoBytes == null) chLabel ?? 'チャンネル不明',
+                  ].join(' ・ ');
+                  final subLine = extraMeta.isEmpty
+                      ? '$when$durText'
+                      : '$when$durText ・ $extraMeta';
+                  final metaStyle = appDateTimeTextStyle(
+                    theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
                     ),
-                    trailing: item.ngId != null
-                        ? Text(
-                            'NG:${item.ngId}',
-                            style: Theme.of(context).textTheme.labelSmall,
-                          )
-                        : null,
-                    onTap: () => onSelect(owned, isMultiNasne, twoPane),
+                  );
+                  final itemSelected = owned.dismissKey == selectedKey;
+                  final cardColor = isDark
+                      ? theme.colorScheme.surfaceContainerLow
+                      : theme.colorScheme.surfaceContainerLowest;
+                  final borderColor = itemSelected
+                      ? theme.colorScheme.primary
+                      : theme.colorScheme.outlineVariant.withValues(alpha: 0.7);
+                  return Padding(
+                    key: ValueKey('recng:${owned.dismissKey}'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 3,
+                    ),
+                    child: Material(
+                      color: cardColor,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        side: BorderSide(
+                          color: borderColor,
+                          width: itemSelected ? 1.5 : 0.8,
+                        ),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: ListTile(
+                        selected: itemSelected,
+                        dense: true,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        title: Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.warning_amber_rounded,
+                              size: 16,
+                              color: isDark
+                                  ? Colors.amberAccent
+                                  : const Color(0xFFE65100),
+                            ),
+                            const SizedBox(width: 4),
+                            if (logoBytes != null) ...[
+                              ChannelLogoPlate(
+                                bytes: logoBytes,
+                                width: 34,
+                                height: 19,
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            if (channelNumber != null) ...[
+                              Text(
+                                channelNumber,
+                                style: appChannelNumberTextStyle(
+                                  theme.textTheme.bodyMedium?.copyWith(
+                                    color: theme.colorScheme.onSurface,
+                                    fontSize: 13.5,
+                                    height: 1.15,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            Expanded(
+                              child: BroadcastTitleLine(
+                                rawTitle: item.title ?? '(タイトルなし)',
+                                maxLines: 1,
+                                darkSurface: isDark,
+                                badgeScale: 0.95,
+                                maxAttributeBadges: 4,
+                              ),
+                            ),
+                            if (item.desiredQualityMode != null) ...[
+                              const SizedBox(width: 6),
+                              _ScheduleMetaPill(
+                                label: recNgQualityModeLabel(
+                                  item.desiredQualityMode!,
+                                ),
+                                isDark: isDark,
+                              ),
+                            ],
+                            if (item.ngId != null) ...[
+                              const SizedBox(width: 4),
+                              _ScheduleMetaPill(
+                                label: 'NG:${item.ngId}',
+                                isDark: isDark,
+                              ),
+                            ],
+                          ],
+                        ),
+                        subtitle: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.only(top: 5, bottom: 4),
+                              child: Divider(
+                                height: 1,
+                                thickness: 0.6,
+                                color: theme.colorScheme.outlineVariant
+                                    .withValues(alpha: 0.65),
+                              ),
+                            ),
+                            Text(
+                              subLine,
+                              style: metaStyle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                        onTap: () => onSelect(owned, isMultiNasne, twoPane),
+                      ),
+                    ),
                   );
                 },
                 ),
@@ -916,32 +1347,43 @@ class _RecNgDetailView extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final item = owned.item;
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
     final channels = _channelsForOwner(ref, owned.reg);
+    final logos = _logosForScheduleOwner(ref, owned.reg, channels);
     final chRef = _recNgChannelRef(item);
+    final matched = _findScheduleChannel(channels, chRef);
+    final channelNumber = formatChannelNumber3Digit(matched?.channelNumber);
+    final logoBytes = _resolveScheduleLogoBytes(chRef, logos);
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        Text(
-          item.title ?? '(タイトルなし)',
-          style: Theme.of(context).textTheme.titleMedium,
+        BroadcastTitleHeading(
+          rawTitle: item.title ?? '(タイトルなし)',
+          style: theme.textTheme.titleLarge,
+          maxLines: 3,
+          darkSurface: isDark,
         ),
         const SizedBox(height: 12),
         if (showNasneName)
           FieldRow(label: '録画機器', value: nasneDisplayLabel(owned.reg)),
         if (chRef != null)
-          FieldRow(
-            label: 'チャンネル',
-            value: channelDisplayName(channels, chRef),
+          _ScheduleDetailChannelRow(
+            channelName: channelDisplayName(channels, chRef),
+            logoBytes: logoBytes,
+            channelNumber: channelNumber,
           ),
         if (item.startTime != null)
           FieldRow(
             label: '予定日時',
             value: formatDateTimeWithWeekdayJst(item.startTime!),
+            valueStyle: appDateTimeTextStyle(),
           ),
         if (item.durationSeconds != null)
           FieldRow(
             label: '長さ',
             value: formatDurationSeconds(item.durationSeconds!),
+            valueStyle: appDateTimeTextStyle(),
           ),
         if (item.desiredQualityMode != null)
           FieldRow(

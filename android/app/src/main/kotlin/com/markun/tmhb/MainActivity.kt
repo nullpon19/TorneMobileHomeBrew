@@ -20,9 +20,11 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.StatFs
 import android.os.SystemClock
 import android.provider.MediaStore
@@ -71,6 +73,8 @@ class MainActivity : FlutterActivity() {
     private var antennaToneTargetHz = 440.0
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingStoragePermissionResult: MethodChannel.Result? = null
+    private var pendingNotificationPermissionResult: MethodChannel.Result? = null
+    private var pendingLaunchRoute: String? = null
     private var pendingLogExportFiles: List<Map<String, Any>>? = null
     private var pendingLogExportResult: MethodChannel.Result? = null
     private var pipMethodChannel: MethodChannel? = null
@@ -302,6 +306,148 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, NASNE_HEALTH_MONITOR_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "syncSchedule" -> {
+                        NasneMonitorScheduler.sync(applicationContext)
+                        result.success(null)
+                    }
+                    "hasNotificationPermission" -> {
+                        result.success(NasneHealthMonitorRunner.hasNotificationPermission(applicationContext))
+                    }
+                    "requestNotificationPermission" -> requestNotificationPermission(result)
+                    "isIgnoringBatteryOptimizations" -> result.success(isIgnoringBatteryOptimizations())
+                    "openBatteryOptimizationSettings" -> {
+                        openBatteryOptimizationSettings()
+                        result.success(null)
+                    }
+                    "isMonitorNetworkConditionMet" -> {
+                        val condition = call.argument<String>("condition") ?: "wifiOrVpnOnly"
+                        result.success(
+                            NasneHealthMonitorRunner.isNetworkConditionMet(applicationContext, condition),
+                        )
+                    }
+                    "showNotification" -> {
+                        val title = call.argument<String>("title") ?: "nasne 監視"
+                        val body = call.argument<String>("body") ?: ""
+                        val kind = call.argument<String>("kind") ?: "info"
+                        val host = call.argument<String>("host") ?: ""
+                        NasneHealthMonitorRunner.showNotification(
+                            applicationContext,
+                            title = title,
+                            body = body,
+                            kind = kind,
+                            host = host,
+                        )
+                        result.success(null)
+                    }
+                    "showTestNotification" -> {
+                        val kind = call.argument<String>("kind") ?: "ok"
+                        NasneHealthMonitorRunner.showTestNotification(applicationContext, kind)
+                        result.success(null)
+                    }
+                    "openNotificationSettings" -> {
+                        NasneHealthMonitorRunner.ensureNotificationChannels(applicationContext)
+                        openNotificationSettings()
+                        result.success(null)
+                    }
+                    "consumePendingLaunchRoute" -> {
+                        val route = pendingLaunchRoute
+                        pendingLaunchRoute = null
+                        result.success(route)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        captureLaunchRoute(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureLaunchRoute(intent)
+    }
+
+    private fun captureLaunchRoute(intent: Intent?) {
+        val route = intent?.getStringExtra(NasneMonitorConstants.EXTRA_OPEN_ROUTE)
+        if (!route.isNullOrBlank()) {
+            pendingLaunchRoute = route
+        }
+    }
+
+    private fun requestNotificationPermission(result: MethodChannel.Result) {
+        if (NasneHealthMonitorRunner.hasNotificationPermission(applicationContext)) {
+            result.success(true)
+            return
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            result.success(true)
+            return
+        }
+        pendingNotificationPermissionResult?.success(false)
+        pendingNotificationPermissionResult = result
+        ActivityCompat.requestPermissions(
+            this,
+            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+            NOTIFICATION_PERMISSION_REQUEST_CODE,
+        )
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean =
+        try {
+            val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isIgnoringBatteryOptimizations(packageName) ?: true
+        } catch (_: Exception) {
+            true
+        }
+
+    @Suppress("BatteryLife")
+    private fun openBatteryOptimizationSettings() {
+        try {
+            val intent = Intent(
+                Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS,
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                val fallback = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName"),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(fallback)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun openNotificationSettings() {
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            } else {
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName"),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                val fallback = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName"),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(fallback)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun openUrlInBrowser(url: String?): Boolean {
@@ -806,6 +952,12 @@ class MainActivity : FlutterActivity() {
             val pending = pendingStoragePermissionResult
             pendingStoragePermissionResult = null
             pending?.success(granted)
+        } else if (requestCode == NOTIFICATION_PERMISSION_REQUEST_CODE) {
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            val pending = pendingNotificationPermissionResult
+            pendingNotificationPermissionResult = null
+            pending?.success(granted)
         } else if (requestCode == LOG_EXPORT_PERMISSION_REQUEST_CODE) {
             val pending = pendingLogExportResult
             val files = pendingLogExportFiles ?: emptyList()
@@ -1205,10 +1357,12 @@ class MainActivity : FlutterActivity() {
         private const val EXTERNAL_BROWSER_CHANNEL = "com.markun.tmhb/external_browser"
         private const val LOG_EXPORT_CHANNEL = "com.markun.tmhb/log_export"
         private const val APP_ICON_CHANNEL = "com.markun.tmhb/app_icon"
+        private const val NASNE_HEALTH_MONITOR_CHANNEL = "com.markun.tmhb/nasne_health_monitor"
         private const val TAILSCALE_PACKAGE = "com.tailscale.ipn"
         private const val STORAGE_PERMISSION_REQUEST_CODE = 1001
         private const val MANAGE_STORAGE_REQUEST_CODE = 1002
         private const val LOG_EXPORT_PERMISSION_REQUEST_CODE = 1003
+        private const val NOTIFICATION_PERMISSION_REQUEST_CODE = 1004
         private const val LOG_EXPORT_DIRECTORY_NAME = "tmhb-log"
         private const val MAX_CREDENTIAL_FILE_BYTES = 1_048_576L
         private const val MAX_CREDENTIAL_CANDIDATES = 100

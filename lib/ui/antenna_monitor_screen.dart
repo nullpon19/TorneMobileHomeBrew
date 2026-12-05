@@ -1,9 +1,11 @@
 /// Settings screen for real-time nasne antenna reception level & BER checking.
 ///
 /// Streams `/status/channelPhysicalInfoGet` every ~1 second with a scrolling
-/// 60-second waveform and bar gauge, and guarantees
-/// `/status/channelPhysicalInfoGetStop` on back navigation, channel switch,
-/// app backgrounding (e.g. Fire TV Home button), idle timeout, and dispose.
+/// 60-second waveform and bar gauge, supports Simple / Pro modes (estimated
+/// dBμV/dBm, scientific BER, peak hold, two-axis diagnosis, timer controls,
+/// full-band tilt scan, BS antenna power status, and WakeLock), and
+/// guarantees `/status/channelPhysicalInfoGetStop` on back navigation, channel
+/// switch, app backgrounding, idle timeout, and dispose.
 library;
 
 import 'dart:async';
@@ -17,6 +19,7 @@ import '../app/providers.dart';
 import '../app/state.dart';
 import '../core/core.dart';
 import 'antenna_signal_graph.dart';
+import 'app_typography.dart';
 
 /// Full-screen real-time antenna reception monitor launched from Settings.
 class AntennaMonitorScreen extends ConsumerStatefulWidget {
@@ -41,20 +44,52 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
   AntennaSignalMonitor? _monitor;
   AntennaMonitorState _monitorState = const AntennaMonitorState();
   late final AribSoundPlayer _soundPlayer;
-  bool _beepEnabled = false;
+  WakelockSession? _wakelockSession;
+  Timer? _uiTickTimer;
+  bool _beepEnabled = true;
   final ScrollController _scrollController = ScrollController();
   bool _exiting = false;
   int _loadSeq = 0;
+
+  // Full-band tilt scan state (Pro mode).
+  AntennaBandScanner? _bandScanner;
+  bool _scanningBand = false;
+  AntennaBandScanProgress? _scanProgress;
+  AntennaBandScanResult? _scanResult;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _soundPlayer = ref.read(aribSoundPlayerProvider);
+    _wakelockSession = ref.read(playbackWakelockProvider).openSession();
     _selectedHost = widget.initialHost;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       unawaited(_initializeAndLoad());
+    });
+  }
+
+  void _syncWakelock() {
+    final active = _monitorState.isActive || _scanningBand;
+    _wakelockSession?.setPlaying(active);
+    _syncUiTickTimer();
+  }
+
+  void _syncUiTickTimer() {
+    final needTick =
+        _monitorState.phase == AntennaMonitorPhase.monitoring &&
+        _monitorState.autoStopDuration > Duration.zero &&
+        _monitorState.startedAt != null &&
+        ref.read(antennaProModeProvider);
+    if (!needTick) {
+      _uiTickTimer?.cancel();
+      _uiTickTimer = null;
+      return;
+    }
+    _uiTickTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      setState(() {});
     });
   }
 
@@ -79,18 +114,26 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
       unawaited(_soundPlayer.stopAntennaTone());
+      _cancelBandScan();
       final monitor = _monitor;
       if (monitor != null && monitor.state.isActive) {
         unawaited(
           monitor.stop(reason: 'バックグラウンド移行のため計測を停止しました（再開ボタンで再計測）'),
         );
       }
+      _wakelockSession?.setPlaying(false);
     }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _uiTickTimer?.cancel();
+    _uiTickTimer = null;
+    _wakelockSession?.release();
+    _wakelockSession = null;
+    _bandScanner?.cancel();
+    _bandScanner = null;
     unawaited(_soundPlayer.stopAntennaTone());
     _scrollController.dispose();
     final monitor = _monitor;
@@ -131,6 +174,17 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
     if (old != null) {
       await old.dispose();
     }
+    if (mounted) {
+      _syncWakelock();
+    }
+  }
+
+  void _cancelBandScan() {
+    _bandScanner?.cancel();
+    if (_scanningBand && mounted) {
+      setState(() => _scanningBand = false);
+      _syncWakelock();
+    }
   }
 
   Future<void> _loadChannelsAndStart(
@@ -138,6 +192,7 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
     int broadcastingType,
   ) async {
     final seq = ++_loadSeq;
+    _cancelBandScan();
     await _disposeMonitor();
     if (!mounted || seq != _loadSeq) return;
     setState(() {
@@ -147,6 +202,8 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
       _physicalChannels = const [];
       _selectedChannelIndex = 0;
       _monitorState = const AntennaMonitorState();
+      _scanProgress = null;
+      _scanResult = null;
     });
 
     try {
@@ -186,14 +243,9 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
     }
   }
 
-  Future<void> _startMonitoringTarget(
+  Future<({bool tailscaleRelevant, bool vpnActive})> _resolveNetworkHints(
     RegisteredNasne reg,
-    PhysicalAntennaChannel target,
-    int seq,
   ) async {
-    await _disposeMonitor();
-    if (!mounted || seq != _loadSeq) return;
-
     final helper = ref.read(fireTvHelperProvider);
     var tailscaleRelevant = isTailscaleIpv4Address(reg.host);
     var vpnActive = false;
@@ -205,8 +257,43 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
         vpnActive = await helper.isVpnActive();
       } catch (_) {}
     }
+    return (tailscaleRelevant: tailscaleRelevant, vpnActive: vpnActive);
+  }
+
+  Future<DateTime?> _loadNextScheduleStart(RegisteredNasne reg) async {
+    try {
+      final services = ref.read(deviceServicesProvider(reg));
+      final schedules = await services.schedules.listSchedules(
+        requestedCount: 10,
+      );
+      final now = DateTime.now();
+      DateTime? earliest;
+      for (final item in schedules) {
+        if (item.start.isAfter(now.subtract(const Duration(seconds: 30)))) {
+          if (earliest == null || item.start.isBefore(earliest)) {
+            earliest = item.start;
+          }
+        }
+      }
+      return earliest;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _startMonitoringTarget(
+    RegisteredNasne reg,
+    PhysicalAntennaChannel target,
+    int seq,
+  ) async {
+    _cancelBandScan();
+    await _disposeMonitor();
     if (!mounted || seq != _loadSeq) return;
 
+    final hints = await _resolveNetworkHints(reg);
+    if (!mounted || seq != _loadSeq) return;
+
+    final autoStopMinutes = ref.read(antennaAutoStopMinutesProvider);
     final client = ref.read(httpClientProvider);
     final monitor = AntennaSignalMonitor(
       plain: WebApiTransport(reg.host, client: client),
@@ -216,19 +303,69 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
         tokenProvider: reg.tokenProvider,
       ),
       isReceptionCheckOnly: true,
+      autoStopDuration: Duration(minutes: autoStopMinutes),
+      loadNextScheduleStart: () => _loadNextScheduleStart(reg),
       onStateChanged: (next) {
         if (!mounted || seq != _loadSeq) return;
         setState(() => _monitorState = next);
         _syncAntennaTone(next);
+        _syncWakelock();
       },
     );
     _monitor = monitor;
     await monitor.startForPhysicalTarget(
       broadcastingType: target.broadcastingType,
       physicalValue: target.physicalValue,
-      tailscaleRelevant: tailscaleRelevant,
-      vpnActive: vpnActive,
+      tailscaleRelevant: hints.tailscaleRelevant,
+      vpnActive: hints.vpnActive,
     );
+    if (mounted) {
+      _syncWakelock();
+    }
+  }
+
+  Future<void> _startBandScan(RegisteredNasne reg) async {
+    if (_physicalChannels.isEmpty || _scanningBand) return;
+    final seq = ++_loadSeq;
+    await _disposeMonitor();
+    if (!mounted || seq != _loadSeq) return;
+
+    final hints = await _resolveNetworkHints(reg);
+    if (!mounted || seq != _loadSeq) return;
+
+    final client = ref.read(httpClientProvider);
+    final scanner = AntennaBandScanner(
+      plain: WebApiTransport(reg.host, client: client),
+      authed: WebApiTransport(
+        reg.host,
+        client: client,
+        tokenProvider: reg.tokenProvider,
+      ),
+    );
+    _bandScanner = scanner;
+    setState(() {
+      _scanningBand = true;
+      _scanProgress = null;
+      _scanResult = null;
+    });
+    _syncWakelock();
+
+    final result = await scanner.scan(
+      channels: _physicalChannels,
+      broadcastingType: _broadcastingType,
+      tailscaleRelevant: hints.tailscaleRelevant,
+      vpnActive: hints.vpnActive,
+      onProgress: (p) {
+        if (!mounted || seq != _loadSeq) return;
+        setState(() => _scanProgress = p);
+      },
+    );
+    if (!mounted || seq != _loadSeq) return;
+    setState(() {
+      _scanningBand = false;
+      _scanResult = result;
+    });
+    _syncWakelock();
   }
 
   Future<void> _selectChannelIndex(RegisteredNasne reg, int index) async {
@@ -246,43 +383,45 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
     final chosen = await showDialog<int>(
       context: context,
       builder: (dialogContext) {
-        return AlertDialog(
-          title: Text('${_bandLabel(_broadcastingType)} のチャンネルを選択'),
-          content: SizedBox(
-            width: 420,
-            height: 360,
-            child: ListView.builder(
-              itemCount: _physicalChannels.length,
-              itemBuilder: (context, index) {
-                final item = _physicalChannels[index];
-                final selected = index == _selectedChannelIndex;
-                return ListTile(
-                  autofocus: selected,
-                  selected: selected,
-                  leading: Icon(
-                    selected
-                        ? Icons.radio_button_checked
-                        : Icons.radio_button_unchecked,
-                  ),
-                  title: Text(item.displayTitle),
-                  subtitle: item.serviceNames.length > 1
-                      ? Text(
-                          item.serviceNames.join(' / '),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        )
-                      : null,
-                  onTap: () => Navigator.of(dialogContext).pop(index),
-                );
-              },
+        return AppGothicScope(
+          child: AlertDialog(
+            title: Text('${_bandLabel(_broadcastingType)} のチャンネルを選択'),
+            content: SizedBox(
+              width: 420,
+              height: 360,
+              child: ListView.builder(
+                itemCount: _physicalChannels.length,
+                itemBuilder: (context, index) {
+                  final item = _physicalChannels[index];
+                  final selected = index == _selectedChannelIndex;
+                  return ListTile(
+                    autofocus: selected,
+                    selected: selected,
+                    leading: Icon(
+                      selected
+                          ? Icons.radio_button_checked
+                          : Icons.radio_button_unchecked,
+                    ),
+                    title: Text(item.displayTitle),
+                    subtitle: item.serviceNames.length > 1
+                        ? Text(
+                            item.serviceNames.join(' / '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          )
+                        : null,
+                    onTap: () => Navigator.of(dialogContext).pop(index),
+                  );
+                },
+              ),
             ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('キャンセル'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('キャンセル'),
-            ),
-          ],
         );
       },
     );
@@ -297,6 +436,10 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
   }
 
   Future<void> _toggleMonitoring(RegisteredNasne reg) async {
+    if (_scanningBand) {
+      _cancelBandScan();
+      return;
+    }
     final monitor = _monitor;
     if (monitor != null && monitor.state.isActive) {
       unawaited(_soundPlayer.stopAntennaTone());
@@ -319,10 +462,12 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
     if (_exiting) return;
     _exiting = true;
     _loadSeq++;
+    _cancelBandScan();
     await _disposeMonitor().timeout(
       const Duration(seconds: 2),
       onTimeout: () {},
     );
+    _wakelockSession?.release();
     if (!mounted) return;
     final nav = Navigator.of(context);
     if (nav.canPop()) {
@@ -337,25 +482,42 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
     _ => '放送',
   };
 
+  Duration? _computeRemainingDuration() {
+    final startedAt = _monitorState.startedAt;
+    final limit = _monitorState.autoStopDuration;
+    if (startedAt == null || limit <= Duration.zero) return null;
+    final rem = startedAt.add(limit).difference(DateTime.now());
+    return rem.isNegative ? Duration.zero : rem;
+  }
+
   @override
   Widget build(BuildContext context) {
     final regs = ref.watch(registrationsProvider).value ?? const [];
     final reg = _resolveSelectedNasne(regs);
+    final proMode = ref.watch(antennaProModeProvider);
+    final displayUnit = ref.watch(antennaDisplayUnitProvider);
+    final autoStopMinutes = ref.watch(antennaAutoStopMinutesProvider);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final palette = AntennaSignalPalette.of(isDark);
+
     final currentTarget =
         _physicalChannels.isNotEmpty &&
             _selectedChannelIndex < _physicalChannels.length
         ? _physicalChannels[_selectedChannelIndex]
         : null;
     final isActive = _monitorState.isActive;
-    final viewportHeight = MediaQuery.sizeOf(context).height;
+    final viewportSize = MediaQuery.sizeOf(context);
+    final viewportHeight = viewportSize.height;
     final isCompactViewport = viewportHeight < 640;
+    final useTwoColumn = viewportSize.width >= 720;
     final hasMultiNasne = regs.length > 1;
     final chartHeight = isCompactViewport
-        ? (hasMultiNasne ? 92.0 : 112.0)
+        ? (hasMultiNasne ? (proMode ? 80.0 : 92.0) : (proMode ? 96.0 : 112.0))
         : 168.0;
 
-    return PopScope(
-      canPop: false,
+    return AppGothicScope(
+      child: PopScope(
+        canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         unawaited(_exitCleanly());
@@ -405,6 +567,43 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
                   ? Theme.of(context).textTheme.titleMedium
                   : null,
             ),
+            actions: [
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ChoiceChip(
+                      key: const ValueKey('antenna_mode_simple_chip'),
+                      visualDensity: VisualDensity.compact,
+                      label: const Text('簡易', style: TextStyle(fontSize: 12)),
+                      selected: !proMode,
+                      onSelected: (selected) {
+                        if (selected && proMode) {
+                          unawaited(
+                            ref.read(antennaProModeProvider.notifier).set(false),
+                          );
+                        }
+                      },
+                    ),
+                    const SizedBox(width: 4),
+                    ChoiceChip(
+                      key: const ValueKey('antenna_mode_pro_chip'),
+                      visualDensity: VisualDensity.compact,
+                      label: const Text('Pro', style: TextStyle(fontSize: 12)),
+                      selected: proMode,
+                      onSelected: (selected) {
+                        if (selected && !proMode) {
+                          unawaited(
+                            ref.read(antennaProModeProvider.notifier).set(true),
+                          );
+                        }
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
           body: reg == null
               ? const Center(
@@ -490,12 +689,10 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
                                     ? VisualDensity.compact
                                     : null,
                                 foregroundColor: _beepEnabled
-                                    ? Colors.amberAccent
+                                    ? palette.warning
                                     : null,
                                 side: _beepEnabled
-                                    ? const BorderSide(
-                                        color: Colors.amberAccent,
-                                      )
+                                    ? BorderSide(color: palette.warning)
                                     : null,
                               ),
                               onPressed: _toggleBeep,
@@ -521,17 +718,30 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
                                   ? null
                                   : () => unawaited(_toggleMonitoring(reg)),
                               icon: Icon(
-                                isActive
+                                (isActive || _scanningBand)
                                     ? Icons.stop_circle_outlined
                                     : Icons.play_arrow,
                                 size: isCompactViewport ? 18 : 20,
                               ),
-                              label: Text(isActive ? '計測を停止' : '計測を再開'),
+                              label: Text(
+                                _scanningBand
+                                    ? 'スキャン中止'
+                                    : (isActive ? '計測を停止' : '計測を再開'),
+                              ),
                             ),
                           ],
                         ),
                       ],
                     ),
+                    if (proMode) ...[
+                      SizedBox(height: isCompactViewport ? 4 : 10),
+                      _buildProToolbar(
+                        reg: reg,
+                        displayUnit: displayUnit,
+                        autoStopMinutes: autoStopMinutes,
+                        isCompact: isCompactViewport,
+                      ),
+                    ],
                     SizedBox(height: isCompactViewport ? 6 : 12),
                     if (_loadingChannels)
                       const Padding(
@@ -659,10 +869,37 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
                         ],
                       ),
                       SizedBox(height: isCompactViewport ? 8 : 14),
+                      if (proMode && (_scanningBand || _scanResult != null))
+                        FocusableScrollSection(
+                          alignment: 0.4,
+                          child: _buildBandScanCard(
+                            reg: reg,
+                            palette: palette,
+                          ),
+                        ),
+                      if (proMode && (_scanningBand || _scanResult != null))
+                        const SizedBox(height: 12),
                       AntennaSignalPanel(
                         state: _monitorState,
                         compact: isCompactViewport,
+                        twoColumn: useTwoColumn,
                         chartHeight: chartHeight,
+                        proMode: proMode,
+                        displayUnit: displayUnit,
+                        remainingDuration: proMode
+                            ? _computeRemainingDuration()
+                            : null,
+                        onExtendTimer: proMode
+                            ? () {
+                                _monitor?.extendAutoStop(
+                                  const Duration(minutes: 5),
+                                );
+                                setState(() {});
+                              }
+                            : null,
+                        onResetStats: proMode
+                            ? () => _monitor?.resetStatistics()
+                            : null,
                         channelSubtitle:
                             currentTarget != null &&
                                 currentTarget.serviceNames.isNotEmpty
@@ -670,16 +907,315 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
                             : null,
                       ),
                     ],
-                    SizedBox(height: isCompactViewport ? 6 : 12),
-                    Text(
-                      '※ 計測中は nasne のチューナーを 1 基使用します。戻る・ホーム画面へ戻ると自動で解放します（放置時は 5 分で自動停止）。',
-                      key: const ValueKey('antenna_monitor_footer_note'),
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        fontSize: isCompactViewport ? 11 : null,
+                    SizedBox(height: isCompactViewport ? 4 : 12),
+                    FocusableScrollSection(
+                      alignment: 1.0,
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: 4,
+                          vertical: isCompactViewport ? 2 : 6,
+                        ),
+                        child: Text(
+                          autoStopMinutes == 0
+                              ? '※ 計測中は nasne のチューナーを 1 基使用します。戻る・ホーム画面へ戻ると自動で解放します（連続計測設定中）。'
+                              : '※ 計測中は nasne のチューナーを 1 基使用します。戻る・ホーム画面へ戻ると自動で解放します（放置時は $autoStopMinutes 分で自動停止）。',
+                          key: const ValueKey('antenna_monitor_footer_note'),
+                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            fontSize: isCompactViewport ? 11 : null,
+                          ),
+                        ),
                       ),
                     ),
                   ],
                 ),
+        ),
+      ),
+      ),
+    );
+  }
+
+  Widget _buildProToolbar({
+    required RegisteredNasne reg,
+    required AntennaDisplayUnit displayUnit,
+    required int autoStopMinutes,
+    required bool isCompact,
+  }) {
+    final unitLabels = {
+      AntennaDisplayUnit.combined: '併記',
+      AntennaDisplayUnit.tester: 'テスター',
+      AntennaDisplayUnit.nasne: 'nasne標準',
+    };
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: EdgeInsets.symmetric(
+          horizontal: 12,
+          vertical: isCompact ? 6 : 10,
+        ),
+        child: Wrap(
+          spacing: 12,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                const Text('表記:', style: TextStyle(fontSize: 12)),
+                for (final unit in AntennaDisplayUnit.values)
+                  ChoiceChip(
+                    key: ValueKey('antenna_unit_${unit.name}'),
+                    visualDensity: VisualDensity.compact,
+                    label: Text(
+                      unitLabels[unit]!,
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                    selected: displayUnit == unit,
+                    onSelected: (selected) {
+                      if (!selected) return;
+                      unawaited(
+                        ref.read(antennaDisplayUnitProvider.notifier).set(unit),
+                      );
+                    },
+                  ),
+              ],
+            ),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                const Text('タイマー:', style: TextStyle(fontSize: 12)),
+                for (final mins in antennaAutoStopMinutesOptions)
+                  ChoiceChip(
+                    key: ValueKey('antenna_timer_$mins'),
+                    visualDensity: VisualDensity.compact,
+                    label: Text(
+                      mins == 0 ? '連続' : '$mins分',
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                    selected: autoStopMinutes == mins,
+                    onSelected: (selected) {
+                      if (!selected) return;
+                      unawaited(
+                        ref
+                            .read(antennaAutoStopMinutesProvider.notifier)
+                            .set(mins),
+                      );
+                      _monitor?.updateAutoStopDuration(Duration(minutes: mins));
+                    },
+                  ),
+              ],
+            ),
+            FilledButton.tonalIcon(
+              key: const ValueKey('antenna_band_scan_button'),
+              style: FilledButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+              ),
+              onPressed: (_loadingChannels || _physicalChannels.isEmpty)
+                  ? null
+                  : () {
+                      if (_scanningBand) {
+                        _cancelBandScan();
+                      } else {
+                        unawaited(_startBandScan(reg));
+                      }
+                    },
+              icon: Icon(
+                _scanningBand ? Icons.stop : Icons.radar,
+                size: 16,
+              ),
+              label: Text(
+                _scanningBand ? 'スキャン中止' : '全ch一括スキャン',
+                style: const TextStyle(fontSize: 12),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBandScanCard({
+    required RegisteredNasne reg,
+    required AntennaSignalPalette palette,
+  }) {
+    final progress = _scanProgress;
+    final result = _scanResult;
+    final items = _scanningBand
+        ? (progress?.items ?? const [])
+        : (result?.items ?? const []);
+    final blocked = result?.blockedDiagnosis;
+
+    return Card(
+      key: const ValueKey('antenna_band_scan_card'),
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.radar, size: 18, color: palette.good),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _scanningBand
+                        ? '全物理チャンネル一括スキャン中 (${progress?.completedCount ?? 0}/${_physicalChannels.length})'
+                        : '全物理チャンネル一括スキャン結果${result?.cancelled == true ? '（中断）' : ''}',
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w700,
+                      fontSize: 13,
+                    ),
+                  ),
+                ),
+                if (_scanningBand)
+                  TextButton(
+                    key: const ValueKey('antenna_band_scan_cancel_button'),
+                    onPressed: _cancelBandScan,
+                    child: const Text('中止'),
+                  )
+                else
+                  IconButton(
+                    icon: const Icon(Icons.close, size: 18),
+                    tooltip: 'スキャン結果を閉じる',
+                    onPressed: () => setState(() => _scanResult = null),
+                  ),
+              ],
+            ),
+            if (_scanningBand) ...[
+              const SizedBox(height: 6),
+              LinearProgressIndicator(
+                value: _physicalChannels.isEmpty
+                    ? null
+                    : (progress?.completedCount ?? 0) /
+                          _physicalChannels.length,
+              ),
+              if (progress != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  '計測完了: ${progress.currentChannel.displayTitle}',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ],
+            if (blocked != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                '${blocked.headline}\n${blocked.guidance}',
+                style: TextStyle(
+                  color: palette.warning,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+            if (result?.tiltSummary != null) ...[
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: result!.tiltSummary!.cautionOrPoorCount > 0
+                      ? palette.diagnosisWarningBg
+                      : palette.diagnosisGoodBg,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  result.tiltSummary!.diagnosticNote,
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+            ],
+            if (items.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              for (final item in items)
+                InkWell(
+                  onTap: _scanningBand
+                      ? null
+                      : () {
+                          final idx = _physicalChannels.indexWhere(
+                            (c) =>
+                                c.physicalValue == item.channel.physicalValue,
+                          );
+                          if (idx >= 0) {
+                            unawaited(_selectChannelIndex(reg, idx));
+                          }
+                        },
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      vertical: 5,
+                      horizontal: 4,
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          flex: 4,
+                          child: Text(
+                            item.channel.displayTitle,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                        ),
+                        SizedBox(
+                          width: 58,
+                          child: Text(
+                            item.level == null
+                                ? '--'
+                                : '${item.level}/${item.maxLevel}',
+                            textAlign: TextAlign.right,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: item.isPoor
+                                  ? palette.poor
+                                  : (item.isCaution
+                                        ? palette.caution
+                                        : palette.good),
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ),
+                        SizedBox(
+                          width: 74,
+                          child: Text(
+                            item.dbuv == null
+                                ? '-'
+                                : '${item.dbuv!.toStringAsFixed(1)}dBμV',
+                            textAlign: TextAlign.right,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ),
+                        SizedBox(
+                          width: 68,
+                          child: Text(
+                            item.ber == null
+                                ? (item.error ?? '-')
+                                : formatBerScientific(item.ber!),
+                            textAlign: TextAlign.right,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: (item.ber != null && item.ber! >= 1e-3)
+                                  ? palette.berErrorText
+                                  : null,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ],
         ),
       ),
     );

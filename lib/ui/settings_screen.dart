@@ -14,6 +14,7 @@ import '../app/debug_log.dart';
 import '../app/log_export.dart';
 import '../app/log_folder.dart';
 import '../app/log_share.dart';
+import '../app/nasne_health_monitor_controller.dart';
 import '../app/providers.dart';
 import '../app/state.dart';
 import '../app/store_directory.dart';
@@ -21,6 +22,7 @@ import '../app/ui_control_mode.dart';
 import '../core/core.dart';
 import 'antenna_monitor_screen.dart';
 import 'app_icon_screen.dart';
+import 'app_typography.dart';
 import 'dlna_browser_view.dart';
 import 'dtcp_credential_screen.dart';
 import 'epg_hidden_genres_screen.dart';
@@ -28,6 +30,8 @@ import 'error_messages.dart';
 import 'format.dart';
 import 'jikkyo_settings_screen.dart';
 import 'live_chase_policy.dart';
+import 'nasne_monitor_settings_screen.dart';
+import 'nasne_speed_test_screen.dart';
 import 'player_cache_policy.dart';
 import 'subtitle_settings_screen.dart';
 import 'widgets.dart';
@@ -100,10 +104,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final startupTab = ref.watch(startupTabPreferenceProvider);
     final autoPipOnBackground = ref.watch(autoPipOnBackgroundProvider);
     final bgIdleReleaseMinutes = ref.watch(backgroundIdleReleaseMinutesProvider);
+    final isTorneUi = ref.watch(appUiStyleProvider).isTorne;
     final dlnaServers = ref.watch(dlnaServersProvider);
-    return Scaffold(
-      appBar: AppBar(title: const Text('設定')),
-      body: ListView(
+    return AppGothicScope(
+      child: Scaffold(
+        appBar: AppBar(title: const Text('設定')),
+        body: ListView(
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         children: [
           _sectionTitle(context, '登録済み nasne'),
@@ -518,22 +524,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               onTap: () =>
                   _pickMobileBitrate(selected, mobileBitrateAsync.value),
             ),
-          if (selected != null)
-            ListTile(
-              key: const ValueKey('settings_antenna_monitor_tile'),
-              title: const Text('アンテナ受信レベル確認（リアルタイム診断）'),
-              subtitle: Text(
-                '${selected.friendlyName} の地デジ・BS・CS 受信レベルとエラー率（BER）を動くグラフで確認します',
-              ),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => Navigator.push(
-                context,
-                MaterialPageRoute<void>(
-                  builder: (_) =>
-                      AntennaMonitorScreen(initialHost: selected.host),
-                ),
-              ),
-            ),
           ListTile(
             title: const Text('録画タイムシフト終了時の録画の扱い'),
             subtitle: Text(
@@ -639,6 +629,96 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             onTap: () =>
                 _pickBackgroundIdleReleaseMinutes(bgIdleReleaseMinutes),
           ),
+          if (isTorneUi) ...[
+            const Divider(),
+            _sectionTitle(context, '録画済み'),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'サムネイル表示形状',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                  const SizedBox(height: 8),
+                  SegmentedButton<TitleThumbShape>(
+                    segments: const [
+                      ButtonSegment(
+                        value: TitleThumbShape.circle,
+                        label: Text('丸型 (t○rne風)'),
+                      ),
+                      ButtonSegment(
+                        value: TitleThumbShape.rect,
+                        label: Text('四角 (16:9)'),
+                      ),
+                    ],
+                    selected: {ref.watch(titleThumbShapeProvider)},
+                    onSelectionChanged: (selection) => ref
+                        .read(titleThumbShapeProvider.notifier)
+                        .set(selection.first),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '録画済み一覧での番組サムネイルの枠形状を切り替えます。',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (selected != null) ...[
+            const Divider(),
+            _sectionTitle(context, '診断・監視'),
+            ListTile(
+              key: const ValueKey('settings_antenna_monitor_tile'),
+              title: const Text('アンテナ受信レベル確認（簡易 / Pro モード）'),
+              subtitle: Text(
+                '${selected.friendlyName} の地デジ・BS・CS 受信レベル・推定 dBμV・BER・一括スキャンを確認します',
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) =>
+                      AntennaMonitorScreen(initialHost: selected.host),
+                ),
+              ),
+            ),
+            ListTile(
+              key: const ValueKey('settings_speed_test_tile'),
+              title: const Text('nasne スピードテスト（回線速度・応答時間）'),
+              subtitle: Text(
+                '${selected.friendlyName} との応答速度（RTT / ジッター）と実効ダウンロード速度を計測します',
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) =>
+                      NasneSpeedTestScreen(initialHost: selected.host),
+                ),
+              ),
+            ),
+            if (!ref.watch(isAndroidTvProvider) &&
+                !ref.watch(uiControlModeProvider).isTv)
+              ListTile(
+                key: const ValueKey('settings_health_monitor_tile'),
+                title: const Text('nasne 定期監視・通知'),
+                subtitle: Text(
+                  ref.watch(nasneHealthMonitorProvider).config.enabled
+                      ? '有効（${ref.watch(nasneHealthMonitorProvider).config.intervalMinutes}分間隔）'
+                      : '切断検知や空き時間スポット電波チェックの定期通知を設定します',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute<void>(
+                    builder: (_) => const NasneMonitorSettingsScreen(),
+                  ),
+                ),
+              ),
+          ],
           const Divider(),
           _sectionTitle(context, '録画再生 (DTCP-IP)'),
           ListTile(
@@ -831,6 +911,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           ),
         ],
+      ),
       ),
     );
   }
@@ -1079,58 +1160,60 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
     final chosen = await showDialog<int>(
       context: context,
-      builder: (dialogContext) => SimpleDialog(
-        title: Text(title),
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  description,
-                  style: Theme.of(dialogContext).textTheme.bodySmall,
-                ),
-                if (availableBytes != null) ...[
-                  const SizedBox(height: 6),
+      builder: (dialogContext) => AppGothicScope(
+        child: SimpleDialog(
+          title: Text(title),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
                   Text(
-                    '端末の空き容量: ${formatStorageBytes(availableBytes)}'
-                    '（安全のため 1.0 GB 以上を残します・元画質基準）',
-                    style: Theme.of(dialogContext).textTheme.bodySmall?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
+                    description,
+                    style: Theme.of(dialogContext).textTheme.bodySmall,
                   ),
-                ],
-                if (currentEval != null && !currentEval.selectable) ...[
-                  const SizedBox(height: 4),
-                  Text(
-                    '現在の設定は空き容量不足のため再生時に自動縮小されます。安全な範囲を選択してください。',
-                    style: Theme.of(dialogContext).textTheme.bodySmall?.copyWith(
-                      color: Theme.of(dialogContext).colorScheme.error,
+                  if (availableBytes != null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      '端末の空き容量: ${formatStorageBytes(availableBytes)}'
+                      '（安全のため 1.0 GB 以上を残します・元画質基準）',
+                      style: Theme.of(dialogContext).textTheme.bodySmall
+                          ?.copyWith(fontWeight: FontWeight.w600),
                     ),
-                  ),
+                  ],
+                  if (currentEval != null && !currentEval.selectable) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      '現在の設定は空き容量不足のため再生時に自動縮小されます。安全な範囲を選択してください。',
+                      style: Theme.of(dialogContext).textTheme.bodySmall
+                          ?.copyWith(
+                            color: Theme.of(dialogContext).colorScheme.error,
+                          ),
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
-          ),
-          for (final e in evals)
-            _BufferOptionTile(
-              label: formatBufferDurationLabel(e.seconds),
-              selected: e.seconds == current,
-              autofocus: e.seconds == autofocusTarget,
-              enabled: e.selectable,
-              isRecommended: e.isRecommended,
-              badge: e.isRecommended ? 'おすすめ' : null,
-              detailText: availableBytes == null
-                  ? null
-                  : (!e.selectable
-                        ? '${formatStorageBytes(e.estimatedDiskBytes)} ・ 容量不足'
-                        : (e.estimatedDiskBytes > 0
-                              ? '約 ${formatStorageBytes(e.estimatedDiskBytes)}'
-                              : null)),
-              onTap: () => Navigator.of(dialogContext).pop(e.seconds),
-            ),
-        ],
+            for (final e in evals)
+              _BufferOptionTile(
+                label: formatBufferDurationLabel(e.seconds),
+                selected: e.seconds == current,
+                autofocus: e.seconds == autofocusTarget,
+                enabled: e.selectable,
+                isRecommended: e.isRecommended,
+                badge: e.isRecommended ? 'おすすめ' : null,
+                detailText: availableBytes == null
+                    ? null
+                    : (!e.selectable
+                          ? '${formatStorageBytes(e.estimatedDiskBytes)} ・ 容量不足'
+                          : (e.estimatedDiskBytes > 0
+                                ? '約 ${formatStorageBytes(e.estimatedDiskBytes)}'
+                                : null)),
+                onTap: () => Navigator.of(dialogContext).pop(e.seconds),
+              ),
+          ],
+        ),
       ),
     );
     if (chosen != null && mounted) {
@@ -1144,27 +1227,29 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   ) async {
     final chosen = await showDialog<int>(
       context: context,
-      builder: (dialogContext) => SimpleDialog(
-        title: const Text('録画の再生前バッファ待ち'),
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
-            child: Text(
-              '再生開始前にどれだけ先読みバッファを貯めてから流し始めるか選びます。'
-              '1Mbps以下のモバイル回線では「1分」〜「3分」にすると途中で止まりにくくなります。',
-              style: Theme.of(dialogContext).textTheme.bodySmall,
+      builder: (dialogContext) => AppGothicScope(
+        child: SimpleDialog(
+          title: const Text('録画の再生前バッファ待ち'),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+              child: Text(
+                '再生開始前にどれだけ先読みバッファを貯めてから流し始めるか選びます。'
+                '1Mbps以下のモバイル回線では「1分」〜「3分」にすると途中で止まりにくくなります。',
+                style: Theme.of(dialogContext).textTheme.bodySmall,
+              ),
             ),
-          ),
-          for (final sec in recordedPreBufferWaitOptionsSeconds)
-            _BufferOptionTile(
-              label: formatRecordedPreBufferWaitLabel(sec),
-              selected: sec == currentWait,
-              autofocus: sec == currentWait,
-              isRecommended: sec == 60 || sec == 180,
-              badge: sec == 60 ? '低速推奨' : null,
-              onTap: () => Navigator.of(dialogContext).pop(sec),
-            ),
-        ],
+            for (final sec in recordedPreBufferWaitOptionsSeconds)
+              _BufferOptionTile(
+                label: formatRecordedPreBufferWaitLabel(sec),
+                selected: sec == currentWait,
+                autofocus: sec == currentWait,
+                isRecommended: sec == 60 || sec == 180,
+                badge: sec == 60 ? '低速推奨' : null,
+                onTap: () => Navigator.of(dialogContext).pop(sec),
+              ),
+          ],
+        ),
       ),
     );
     if (chosen == null || !mounted) return;
@@ -1184,39 +1269,41 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   ) async {
     final chosen = await showDialog<int>(
       context: context,
-      builder: (dialogContext) => SimpleDialog(
-        title: Text('${reg.friendlyName} のモバイル視聴モード'),
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
-            child: Text(
-              'nasne 本体のモバイル視聴モードを切り替えます。'
-              '設定変更後に新しく録画する番組のモバイル用データから反映されます'
-              '（既存の録画済み番組や LIVE 配信の最低ビットレートには影響しません）。',
-              style: Theme.of(dialogContext).textTheme.bodySmall,
+      builder: (dialogContext) => AppGothicScope(
+        child: SimpleDialog(
+          title: Text('${reg.friendlyName} のモバイル視聴モード'),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+              child: Text(
+                'nasne 本体のモバイル視聴モードを切り替えます。'
+                '設定変更後に新しく録画する番組のモバイル用データから反映されます'
+                '（既存の録画済み番組や LIVE 配信の最低ビットレートには影響しません）。',
+                style: Theme.of(dialogContext).textTheme.bodySmall,
+              ),
             ),
-          ),
-          _BufferOptionTile(
-            label: '速度優先（低ビットレート）',
-            subtitleText: '低速・不安定なモバイル回線向け（通信量も抑えます）',
-            selected: currentMode == nasneMobileBitrateSpeedPriority,
-            autofocus: currentMode != nasneMobileBitrateQualityPriority,
-            isRecommended: true,
-            badge: '低速推奨',
-            onTap: () => Navigator.of(
-              dialogContext,
-            ).pop(nasneMobileBitrateSpeedPriority),
-          ),
-          _BufferOptionTile(
-            label: '画質優先（標準）',
-            subtitleText: '宅内 Wi-Fi や高速回線向け（nasne 初期設定）',
-            selected: currentMode == nasneMobileBitrateQualityPriority,
-            autofocus: currentMode == nasneMobileBitrateQualityPriority,
-            onTap: () => Navigator.of(
-              dialogContext,
-            ).pop(nasneMobileBitrateQualityPriority),
-          ),
-        ],
+            _BufferOptionTile(
+              label: '速度優先（低ビットレート）',
+              subtitleText: '低速・不安定なモバイル回線向け（通信量も抑えます）',
+              selected: currentMode == nasneMobileBitrateSpeedPriority,
+              autofocus: currentMode != nasneMobileBitrateQualityPriority,
+              isRecommended: true,
+              badge: '低速推奨',
+              onTap: () => Navigator.of(
+                dialogContext,
+              ).pop(nasneMobileBitrateSpeedPriority),
+            ),
+            _BufferOptionTile(
+              label: '画質優先（標準）',
+              subtitleText: '宅内 Wi-Fi や高速回線向け（nasne 初期設定）',
+              selected: currentMode == nasneMobileBitrateQualityPriority,
+              autofocus: currentMode == nasneMobileBitrateQualityPriority,
+              onTap: () => Navigator.of(
+                dialogContext,
+              ).pop(nasneMobileBitrateQualityPriority),
+            ),
+          ],
+        ),
       ),
     );
     if (chosen == null || !mounted) return;
@@ -1242,27 +1329,29 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   ) async {
     final chosen = await showDialog<ChaseRecordingRetentionPolicy>(
       context: context,
-      builder: (dialogContext) => SimpleDialog(
-        title: const Text('録画タイムシフト終了時の録画の扱い'),
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
-            child: Text(
-              '視聴中に「録画タイムシフト」へ切り替えて自動録画した番組を、終了やチャンネル切替時にどう扱うか選びます。',
-              style: Theme.of(dialogContext).textTheme.bodySmall,
+      builder: (dialogContext) => AppGothicScope(
+        child: SimpleDialog(
+          title: const Text('録画タイムシフト終了時の録画の扱い'),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+              child: Text(
+                '視聴中に「録画タイムシフト」へ切り替えて自動録画した番組を、終了やチャンネル切替時にどう扱うか選びます。',
+                style: Theme.of(dialogContext).textTheme.bodySmall,
+              ),
             ),
-          ),
-          for (final policy in ChaseRecordingRetentionPolicy.values)
-            _BufferOptionTile(
-              label: policy.label,
-              subtitleText: policy.description,
-              isRecommended: policy == ChaseRecordingRetentionPolicy.ask,
-              badge: policy == ChaseRecordingRetentionPolicy.ask ? '既定' : null,
-              selected: policy == current,
-              autofocus: policy == current,
-              onTap: () => Navigator.of(dialogContext).pop(policy),
-            ),
-        ],
+            for (final policy in ChaseRecordingRetentionPolicy.values)
+              _BufferOptionTile(
+                label: policy.label,
+                subtitleText: policy.description,
+                isRecommended: policy == ChaseRecordingRetentionPolicy.ask,
+                badge: policy == ChaseRecordingRetentionPolicy.ask ? '既定' : null,
+                selected: policy == current,
+                autofocus: policy == current,
+                onTap: () => Navigator.of(dialogContext).pop(policy),
+              ),
+          ],
+        ),
       ),
     );
     if (chosen != null && mounted) {
@@ -1273,25 +1362,27 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Future<void> _pickVideoHwdecMode(VideoHwdecMode current) async {
     final chosen = await showDialog<VideoHwdecMode>(
       context: context,
-      builder: (dialogContext) => SimpleDialog(
-        title: const Text('映像デコード方式'),
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
-            child: Text(
-              'Fire TV 第1世代などで元画質 (DR) が黒画面のまま進まない場合に切り替えます。',
-              style: Theme.of(dialogContext).textTheme.bodySmall,
+      builder: (dialogContext) => AppGothicScope(
+        child: SimpleDialog(
+          title: const Text('映像デコード方式'),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+              child: Text(
+                'Fire TV 第1世代などで元画質 (DR) が黒画面のまま進まない場合に切り替えます。',
+                style: Theme.of(dialogContext).textTheme.bodySmall,
+              ),
             ),
-          ),
-          for (final mode in VideoHwdecMode.values)
-            _BufferOptionTile(
-              label: videoHwdecModeLabel(mode),
-              subtitleText: videoHwdecModeDescription(mode),
-              selected: mode == current,
-              autofocus: mode == current,
-              onTap: () => Navigator.of(dialogContext).pop(mode),
-            ),
-        ],
+            for (final mode in VideoHwdecMode.values)
+              _BufferOptionTile(
+                label: videoHwdecModeLabel(mode),
+                subtitleText: videoHwdecModeDescription(mode),
+                selected: mode == current,
+                autofocus: mode == current,
+                onTap: () => Navigator.of(dialogContext).pop(mode),
+              ),
+          ],
+        ),
       ),
     );
     if (chosen != null && mounted) {
@@ -1302,26 +1393,28 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Future<void> _pickStartupTab(StartupTabPreference current) async {
     final chosen = await showDialog<StartupTabPreference>(
       context: context,
-      builder: (dialogContext) => SimpleDialog(
-        title: const Text('起動時に開く画面'),
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
-            child: Text(
-              'アプリを起動した直後に最初に表示する画面を選びます（次回起動時から反映されます）。',
-              style: Theme.of(dialogContext).textTheme.bodySmall,
+      builder: (dialogContext) => AppGothicScope(
+        child: SimpleDialog(
+          title: const Text('起動時に開く画面'),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+              child: Text(
+                'アプリを起動した直後に最初に表示する画面を選びます（次回起動時から反映されます）。',
+                style: Theme.of(dialogContext).textTheme.bodySmall,
+              ),
             ),
-          ),
-          for (final option in StartupTabPreference.values)
-            _BufferOptionTile(
-              label: option.label,
-              isRecommended: option == StartupTabPreference.home,
-              badge: option == StartupTabPreference.home ? '標準' : null,
-              selected: option == current,
-              autofocus: option == current,
-              onTap: () => Navigator.of(dialogContext).pop(option),
-            ),
-        ],
+            for (final option in StartupTabPreference.values)
+              _BufferOptionTile(
+                label: option.label,
+                isRecommended: option == StartupTabPreference.home,
+                badge: option == StartupTabPreference.home ? '標準' : null,
+                selected: option == current,
+                autofocus: option == current,
+                onTap: () => Navigator.of(dialogContext).pop(option),
+              ),
+          ],
+        ),
       ),
     );
     if (chosen != null && mounted) {
@@ -1332,26 +1425,28 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Future<void> _pickBackgroundIdleReleaseMinutes(int current) async {
     final chosen = await showDialog<int>(
       context: context,
-      builder: (dialogContext) => SimpleDialog(
-        title: const Text('バックグラウンド一時停止の自動解放'),
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
-            child: Text(
-              'PiP を使わず別アプリへ切り替えて一時停止したまま放置したとき、自動で nasne の接続を解放するまでの時間を選びます。',
-              style: Theme.of(dialogContext).textTheme.bodySmall,
+      builder: (dialogContext) => AppGothicScope(
+        child: SimpleDialog(
+          title: const Text('バックグラウンド一時停止の自動解放'),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+              child: Text(
+                'PiP を使わず別アプリへ切り替えて一時停止したまま放置したとき、自動で nasne の接続を解放するまでの時間を選びます。',
+                style: Theme.of(dialogContext).textTheme.bodySmall,
+              ),
             ),
-          ),
-          for (final minutes in backgroundIdleReleaseMinuteChoices)
-            _BufferOptionTile(
-              label: formatBackgroundIdleReleaseLabel(minutes),
-              isRecommended: minutes == 3,
-              badge: minutes == 3 ? '標準' : null,
-              selected: minutes == current,
-              autofocus: minutes == current,
-              onTap: () => Navigator.of(dialogContext).pop(minutes),
-            ),
-        ],
+            for (final minutes in backgroundIdleReleaseMinuteChoices)
+              _BufferOptionTile(
+                label: formatBackgroundIdleReleaseLabel(minutes),
+                isRecommended: minutes == 3,
+                badge: minutes == 3 ? '標準' : null,
+                selected: minutes == current,
+                autofocus: minutes == current,
+                onTap: () => Navigator.of(dialogContext).pop(minutes),
+              ),
+          ],
+        ),
       ),
     );
     if (chosen != null && mounted) {
@@ -1368,43 +1463,45 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         : reg.host;
     final action = await showDialog<String>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(title),
-        contentPadding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (!isSelected)
+      builder: (dialogContext) => AppGothicScope(
+        child: AlertDialog(
+          title: Text(title),
+          contentPadding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (!isSelected)
+                ListTile(
+                  autofocus: true,
+                  leading: const Icon(Icons.check_circle_outline),
+                  title: const Text('この nasne を使う'),
+                  onTap: () => Navigator.of(dialogContext).pop('select'),
+                ),
               ListTile(
-                autofocus: true,
-                leading: const Icon(Icons.check_circle_outline),
-                title: const Text('この nasne を使う'),
-                onTap: () => Navigator.of(dialogContext).pop('select'),
+                autofocus: isSelected,
+                leading: const Icon(Icons.verified_outlined),
+                title: const Text('登録を検証'),
+                onTap: () => Navigator.of(dialogContext).pop('verify'),
               ),
-            ListTile(
-              autofocus: isSelected,
-              leading: const Icon(Icons.verified_outlined),
-              title: const Text('登録を検証'),
-              onTap: () => Navigator.of(dialogContext).pop('verify'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.open_in_browser),
-              title: const Text('nasneHOME を開く'),
-              onTap: () => Navigator.of(dialogContext).pop('home'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.delete_outline),
-              title: const Text('登録を解除'),
-              onTap: () => Navigator.of(dialogContext).pop('remove'),
+              ListTile(
+                leading: const Icon(Icons.open_in_browser),
+                title: const Text('nasneHOME を開く'),
+                onTap: () => Navigator.of(dialogContext).pop('home'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.delete_outline),
+                title: const Text('登録を解除'),
+                onTap: () => Navigator.of(dialogContext).pop('remove'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('閉じる'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('閉じる'),
-          ),
-        ],
       ),
     );
     if (action != null && mounted) {
@@ -1447,6 +1544,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           title: '登録を解除',
           message: '${reg.friendlyName} (${reg.host}) の登録を解除しますか？',
           confirmLabel: '解除',
+          useGothicFont: true,
         );
         if (!ok || !mounted) return;
         await ref.read(registrationsProvider.notifier).remove(reg.host);

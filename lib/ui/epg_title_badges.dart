@@ -8,6 +8,8 @@ library;
 
 import 'package:material_ui/material_ui.dart';
 
+import 'app_typography.dart';
+
 enum EpgInlineBadgeKind {
   shin('新'),
   shu('終'),
@@ -112,12 +114,14 @@ class EpgAttributeMiniBadge extends StatelessWidget {
     this.inverted = false,
     this.isDark = false,
     this.badgeScale = 1.0,
+    this.torneAccent = false,
   });
 
   final String label;
   final bool inverted;
   final bool isDark;
   final double badgeScale;
+  final bool torneAccent;
 
   @override
   Widget build(BuildContext context) {
@@ -129,12 +133,12 @@ class EpgAttributeMiniBadge extends StatelessWidget {
       borderColor = Colors.white70;
       bgColor = Colors.white.withValues(alpha: 0.14);
     } else if (label == '生') {
-      fgColor = isDark ? const Color(0xFFFF8A80) : const Color(0xFFC62828);
-      borderColor = fgColor.withValues(alpha: 0.75);
+      fgColor = isDark ? const Color(0xFFFF8A80) : const Color(0xFFDC2626);
+      borderColor = fgColor.withValues(alpha: 0.78);
       bgColor = fgColor.withValues(alpha: 0.12);
     } else if (label == '再') {
-      fgColor = isDark ? const Color(0xFF81D4FA) : const Color(0xFF0277BD);
-      borderColor = fgColor.withValues(alpha: 0.70);
+      fgColor = isDark ? const Color(0xFF81D4FA) : const Color(0xFF2563EB);
+      borderColor = fgColor.withValues(alpha: 0.75);
       bgColor = fgColor.withValues(alpha: 0.10);
     } else {
       fgColor = isDark ? Colors.white70 : Colors.black87;
@@ -157,11 +161,13 @@ class EpgAttributeMiniBadge extends StatelessWidget {
       child: Text(
         label,
         maxLines: 1,
-        style: TextStyle(
-          color: fgColor,
-          fontSize: 8.5 * badgeScale,
-          fontWeight: FontWeight.w700,
-          height: 1.05,
+        style: appGothicTextStyle(
+          TextStyle(
+            color: fgColor,
+            fontSize: 8.5 * badgeScale,
+            fontWeight: FontWeight.w700,
+            height: 1.05,
+          ),
         ),
       ),
     );
@@ -203,11 +209,13 @@ class EpgInlineTitleBadge extends StatelessWidget {
       child: Text(
         kind.label,
         maxLines: 1,
-        style: TextStyle(
-          color: fgColor,
-          fontSize: (compact ? 8.0 : 9.5) * badgeScale,
-          fontWeight: FontWeight.w800,
-          height: 1.05,
+        style: appGothicTextStyle(
+          TextStyle(
+            color: fgColor,
+            fontSize: (compact ? 8.0 : 9.5) * badgeScale,
+            fontWeight: FontWeight.w800,
+            height: 1.05,
+          ),
         ),
       ),
     );
@@ -222,6 +230,7 @@ List<InlineSpan> buildHighlightedTextSpans(
   TextStyle? baseStyle,
   required Color highlightBg,
   required Color highlightFg,
+  bool boldMatch = true,
 }) {
   final q = query?.trim() ?? '';
   if (q.isEmpty || text.isEmpty) {
@@ -246,7 +255,7 @@ List<InlineSpan> buildHighlightedTextSpans(
         style: (baseStyle ?? const TextStyle()).copyWith(
           backgroundColor: highlightBg,
           color: highlightFg,
-          fontWeight: FontWeight.bold,
+          fontWeight: boldMatch ? FontWeight.bold : null,
         ),
       ),
     );
@@ -266,6 +275,7 @@ class EpgFormattedTitleText extends StatelessWidget {
     this.compact = false,
     this.badgeScale = 1.0,
     this.highlightQuery,
+    this.useProgramTitleFont = true,
   });
 
   final ParsedBroadcastTitle parsed;
@@ -276,14 +286,18 @@ class EpgFormattedTitleText extends StatelessWidget {
   final bool compact;
   final double badgeScale;
   final String? highlightQuery;
+  final bool useProgramTitleFont;
 
   @override
   Widget build(BuildContext context) {
+    final effectiveStyle = useProgramTitleFont
+        ? appProgramTitleTextStyle(style)
+        : style;
     final hasQuery = (highlightQuery?.trim().isNotEmpty ?? false);
     if (parsed.inlineBadges.isEmpty && !hasQuery) {
       return Text(
         parsed.cleanTitle,
-        style: style,
+        style: effectiveStyle,
         maxLines: maxLines,
         textAlign: textAlign,
         overflow: TextOverflow.ellipsis,
@@ -296,7 +310,7 @@ class EpgFormattedTitleText extends StatelessWidget {
     final highlightFg = isDark ? Colors.white : Colors.black;
     return Text.rich(
       TextSpan(
-        style: style,
+        style: effectiveStyle,
         children: [
           for (final kind in parsed.inlineBadges)
             WidgetSpan(
@@ -315,14 +329,16 @@ class EpgFormattedTitleText extends StatelessWidget {
             ...buildHighlightedTextSpans(
               parsed.cleanTitle,
               highlightQuery,
-              baseStyle: style,
+              baseStyle: effectiveStyle,
               highlightBg: highlightBg,
               highlightFg: highlightFg,
+              boldMatch: !useProgramTitleFont,
             )
           else
             TextSpan(text: parsed.cleanTitle),
         ],
       ),
+      style: effectiveStyle,
       maxLines: maxLines,
       textAlign: textAlign,
       overflow: TextOverflow.ellipsis,
@@ -346,6 +362,7 @@ class BroadcastTitleLine extends StatelessWidget {
     this.badgeScale = 1.05,
     this.maxAttributeBadges = 5,
     this.highlightQuery,
+    this.useProgramTitleFont = true,
   });
 
   final String rawTitle;
@@ -358,6 +375,7 @@ class BroadcastTitleLine extends StatelessWidget {
   final double badgeScale;
   final int maxAttributeBadges;
   final String? highlightQuery;
+  final bool useProgramTitleFont;
 
   @override
   Widget build(BuildContext context) {
@@ -375,6 +393,7 @@ class BroadcastTitleLine extends StatelessWidget {
         inverted: inverted,
         badgeScale: inlineScale,
         highlightQuery: highlightQuery,
+        useProgramTitleFont: useProgramTitleFont,
       );
     }
     return Row(
@@ -395,6 +414,7 @@ class BroadcastTitleLine extends StatelessWidget {
             inverted: inverted,
             badgeScale: inlineScale,
             highlightQuery: highlightQuery,
+            useProgramTitleFont: useProgramTitleFont,
           ),
         ),
         const SizedBox(width: 6),
@@ -430,6 +450,7 @@ class BroadcastTitleHeading extends StatelessWidget {
     this.maxLines = 3,
     this.darkSurface = false,
     this.badgeScale = 1.15,
+    this.useProgramTitleFont = true,
   });
 
   final String rawTitle;
@@ -437,6 +458,7 @@ class BroadcastTitleHeading extends StatelessWidget {
   final int maxLines;
   final bool darkSurface;
   final double badgeScale;
+  final bool useProgramTitleFont;
 
   @override
   Widget build(BuildContext context) {
@@ -450,6 +472,7 @@ class BroadcastTitleHeading extends StatelessWidget {
           style: style,
           maxLines: maxLines,
           badgeScale: (badgeScale * 1.08).clamp(1.0, 1.4),
+          useProgramTitleFont: useProgramTitleFont,
         ),
         if (parsed.attributeBadges.isNotEmpty) ...[
           const SizedBox(height: 5),

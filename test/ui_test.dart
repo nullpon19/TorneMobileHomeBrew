@@ -1034,7 +1034,7 @@ void main() {
     );
     await tester.pump();
     expect(
-      find.widgetWithText(ListTile, '録画タイトルB'),
+      find.widgetWithText(TorneRemoteCardFocus, '録画タイトルB'),
       findsOneWidget,
     );
     expect(find.text('条件に合うのは 1 件'), findsOneWidget);

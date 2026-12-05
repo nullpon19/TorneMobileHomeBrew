@@ -26,7 +26,6 @@ import 'package:tmhb/app/providers.dart';
 import 'package:tmhb/app/state.dart';
 import 'package:tmhb/app/ui_control_mode.dart';
 import 'package:tmhb/core/core.dart';
-import 'package:tmhb/core/parsing/thumbnail.dart';
 import 'package:tmhb/ui/app_shell.dart';
 import 'package:tmhb/ui/home_screen.dart';
 import 'package:tmhb/ui/settings_screen.dart';

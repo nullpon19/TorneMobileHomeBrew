@@ -59,6 +59,7 @@
 library;
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -67,7 +68,9 @@ import 'package:material_ui/material_ui.dart';
 import '../app/bs_epg_providers.dart';
 import '../app/providers.dart';
 import '../app/state.dart';
+import '../app/ui_control_mode.dart';
 import '../core/core.dart';
+import 'app_typography.dart';
 import 'channel_badge.dart';
 import 'dlna_browser_view.dart';
 import 'epg_title_badges.dart';
@@ -79,6 +82,10 @@ import 'playback_launcher.dart';
 import 'player_screen.dart';
 import 'recording_stop_action.dart';
 import 'title_list_filter.dart';
+import 'titles_classic_view.dart';
+import 'titles_torne_cards.dart';
+import 'torne_theme.dart';
+import 'torne_widgets.dart';
 import 'schedules_screen.dart' show twoPaneBreakpoint;
 import 'widgets.dart';
 
@@ -134,6 +141,7 @@ Future<bool?> showResumeChoiceDialog(
       content: Text(
         '前回は ${formatDurationSeconds(resumeStart.inSeconds)} まで観ました。'
         '続きから再生しますか？',
+        style: appDateTimeTextStyle(),
       ),
       actions: [
         TextButton(
@@ -372,14 +380,18 @@ Future<RecordedTitleQuickAction?> showRecordedTitleQuickMenu({
       : 'この番組を削除';
   return showDialog<RecordedTitleQuickAction>(
     context: context,
-    builder: (dialogContext) => SimpleDialog(
-      title: Text(
-        title.title,
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
-        style: const TextStyle(fontSize: 16),
-      ),
-      children: [
+    builder: (dialogContext) => Focus(
+      skipTraversal: true,
+      canRequestFocus: false,
+      onKeyEvent: swallowActivateRepeatKeyEvent,
+      child: SimpleDialog(
+        title: Text(
+          title.title,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 16),
+        ),
+        children: [
         SimpleDialogOption(
           onPressed: () =>
               Navigator.of(dialogContext).pop(RecordedTitleQuickAction.delete),
@@ -443,6 +455,7 @@ Future<RecordedTitleQuickAction?> showRecordedTitleQuickMenu({
           ),
         ),
       ],
+      ),
     ),
   );
 }
@@ -632,6 +645,105 @@ Future<bool> setRecordedTitleProtection({
   return true;
 }
 
+/// Applies [protect] sequentially to multiple recorded titles (for batch menu).
+Future<void> setRecordedTitlesProtectionBatch({
+  required BuildContext context,
+  required WidgetRef ref,
+  required List<({RegisteredNasne reg, RecordedTitle title})> targets,
+  required bool protect,
+}) async {
+  var updated = 0;
+  var failed = 0;
+  for (final item in targets) {
+    if (item.title.recordingFlag) continue;
+    try {
+      await ref
+          .read(deviceServicesProvider(item.reg))
+          .titles
+          .setTitleProtection(item.title, protect: protect);
+      ref
+          .read(titlesProvider(item.reg).notifier)
+          .applyProtection(item.title.id, protect);
+      updated++;
+    } catch (_) {
+      failed++;
+    }
+  }
+  if (!context.mounted) return;
+  if (failed == 0) {
+    showSnack(context, '$updated件を${protect ? 'ロック' : 'ロック解除'}しました');
+  } else {
+    showSnack(context, '$updated件を更新、$failed件は変更できませんでした');
+  }
+}
+
+/// Launches playback for [title] on [reg], used by both detail view & right drawer.
+Future<void> launchRecordedTitlePlayback({
+  required BuildContext context,
+  required WidgetRef ref,
+  required RegisteredNasne reg,
+  required RecordedTitle title,
+  bool? useMobileOverride,
+  bool forceFromStart = false,
+}) async {
+  final services = ref.read(deviceServicesProvider(reg));
+  final engine = services.playback;
+  if (!engine.isSupported) {
+    await showPlaybackUnsupportedDialog(context, subject: '録画の再生');
+    return;
+  }
+  if (title.res.isEmpty) {
+    showSnack(context, '再生可能なコンテンツがありません');
+    return;
+  }
+  final bool useMobile =
+      useMobileOverride ?? ref.read(playbackQualityProvider);
+  final res = useMobile
+      ? (title.mobileRes ?? title.originalRes ?? title.res.first)
+      : (title.originalRes ?? title.mobileRes ?? title.res.first);
+
+  Duration? initialStart;
+  if (!forceFromStart) {
+    final resumePos = resumeStartOf(title);
+    if (resumePos != null) {
+      final resume = await showResumeChoiceDialog(context, resumePos);
+      if (!context.mounted || resume == null) return;
+      initialStart = resume ? resumePlaybackStartOf(title) : null;
+    }
+  }
+  if (!context.mounted) return;
+  final detailMeta = _formatRecordedDetailMeta(title);
+  final detailBody = formatProgramDetailBody(
+    description: title.description,
+    longDescription: title.longDescription,
+  );
+  final container = ProviderScope.containerOf(context, listen: false);
+  await startPlaybackAndShowPlayer(
+    context: context,
+    ref: ref,
+    start: () => engine.startPlayback(
+      title,
+      res,
+      isChaseRecording: title.recordingFlag,
+      isRecordingStillActive: title.recordingFlag
+          ? buildNasneRecordingActiveChecker(services.metadata, title.id)
+          : null,
+    ),
+    buildPlayer: (session) => _buildRecordedPlayerScreen(
+      container: container,
+      reg: reg,
+      engine: engine,
+      title: title,
+      session: session,
+      useMobile: useMobile,
+      initialStart: initialStart,
+      detailMeta: detailMeta,
+      detailBody: detailBody,
+    ),
+    unsupportedSubject: '録画の再生',
+  );
+}
+
 /// The resume report a closing player makes (plan 102), and
 /// its reflection in the loaded list (plan 104 follow-up).
 ///
@@ -738,6 +850,84 @@ Iterable<int> _recordedChannelBandCandidates(int? broadcastingType) {
     bsBroadcastingType,
     csBroadcastingType,
   ];
+}
+
+typedef RecordedChannelAssets = ({
+  List<Channel> terrestrialChannels,
+  List<Channel> bsChannels,
+  List<Channel> csChannels,
+  Map<int, List<int>> terrestrialLogos,
+  Map<int, List<int>> bsLogos,
+  Map<int, List<int>> csLogos,
+});
+
+RecordedChannelAssets watchRecordedChannelAssets(
+  WidgetRef ref,
+  RegisteredNasne owner,
+) {
+  final terrestrialChannels =
+      ref.watch(channelsProvider(owner)).value ?? const <Channel>[];
+  final bsChannels =
+      ref.watch(bsChannelsProvider(owner)).value ?? const <Channel>[];
+  final csChannels =
+      ref.watch(csChannelsProvider(owner)).value ?? const <Channel>[];
+  return (
+    terrestrialChannels: terrestrialChannels,
+    bsChannels: bsChannels,
+    csChannels: csChannels,
+    terrestrialLogos: terrestrialChannels.isNotEmpty
+        ? (ref.watch(channelLogosProvider(owner)).value ??
+              const <int, List<int>>{})
+        : const <int, List<int>>{},
+    bsLogos: bsChannels.isNotEmpty
+        ? (ref.watch(bsChannelLogosProvider(owner)).value ??
+              const <int, List<int>>{})
+        : const <int, List<int>>{},
+    csLogos: csChannels.isNotEmpty
+        ? (ref.watch(csChannelLogosProvider(owner)).value ??
+              const <int, List<int>>{})
+        : const <int, List<int>>{},
+  );
+}
+
+({String? number, Uint8List? logo}) resolveRecordedMetaFromAssets(
+  RecordedTitle title,
+  RecordedChannelAssets? assets,
+) {
+  if (assets == null) return (number: null, logo: null);
+  final serviceId = title.channel?.serviceId;
+  final channelName = title.channelName;
+  String? number;
+  Uint8List? logo;
+  for (final bandType in _recordedChannelBandCandidates(
+    title.channel?.broadcastingType,
+  )) {
+    final channels = switch (bandType) {
+      terrestrialBroadcastingType => assets.terrestrialChannels,
+      bsBroadcastingType => assets.bsChannels,
+      csBroadcastingType => assets.csChannels,
+      _ => const <Channel>[],
+    };
+    final logos = switch (bandType) {
+      terrestrialBroadcastingType => assets.terrestrialLogos,
+      bsBroadcastingType => assets.bsLogos,
+      csBroadcastingType => assets.csLogos,
+      _ => const <int, List<int>>{},
+    };
+    number ??= resolveRecordedChannelNumberLabel(
+      serviceId: serviceId,
+      channelName: channelName,
+      channels: channels,
+    );
+    logo ??= resolveRecordedChannelLogoBytes(
+      serviceId: serviceId,
+      channelName: channelName,
+      channels: channels,
+      logos: logos,
+    );
+    if (number != null && logo != null) break;
+  }
+  return (number: number, logo: logo);
 }
 
 ({String? number, Uint8List? logo}) _resolveCachedRecordedChannelMetadata(
@@ -1119,6 +1309,11 @@ class _TitlesScreenState extends ConsumerState<TitlesScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final uiStyle = ref.watch(appUiStyleProvider);
+    setAppTorneTypography(uiStyle.isTorne);
+    if (uiStyle.isClassic) {
+      return const TitlesClassicView();
+    }
     final reg = ref.watch(selectedRegistrationProvider);
     final regs =
         ref.watch(registrationsProvider).value ?? const <RegisteredNasne>[];
@@ -1227,6 +1422,7 @@ class _TitlesScreenState extends ConsumerState<TitlesScreen> {
     }
 
     final inSelection = _selectionMode && reg != null && activeDlna == null;
+    final showLegacyAppBar = reg == null || activeDlna != null;
     return PopScope(
       canPop: !inSelection,
       onPopInvokedWithResult: (didPop, _) {
@@ -1235,67 +1431,30 @@ class _TitlesScreenState extends ConsumerState<TitlesScreen> {
         }
       },
       child: Scaffold(
-        appBar: AppBar(
-          leading: inSelection
-              ? IconButton(
-                  icon: const Icon(Icons.close),
-                  tooltip: '選択モードを終了',
-                  onPressed: _exitSelectionMode,
-                )
-              : null,
-          title: Text(
-            inSelection ? '${_batchSelectedKeys.length} 件選択中' : '録画済み',
-          ),
-          actions: [
-            if (reg != null && activeDlna == null && !inSelection)
-              IconButton(
-                key: const ValueKey('titles_group_toggle_button'),
-                icon: Icon(
-                  ref.watch(groupTitlesProvider)
-                      ? Icons.folder
-                      : Icons.folder_outlined,
+        appBar: showLegacyAppBar
+            ? AppBar(
+                title: Text(
+                  '録画済み',
+                  style: appDisplayHeadingTextStyle(),
                 ),
-                style: ref.watch(groupTitlesProvider)
-                    ? IconButton.styleFrom(
-                        backgroundColor: Theme.of(
-                          context,
-                        ).colorScheme.primaryContainer,
-                        foregroundColor: Theme.of(
-                          context,
-                        ).colorScheme.onPrimaryContainer,
-                      )
-                    : null,
-                tooltip: ref.watch(groupTitlesProvider)
-                    ? '番組まとめ: ON'
-                    : '番組まとめ: OFF',
-                onPressed: () {
-                  final next = !ref.read(groupTitlesProvider);
-                  ref.read(groupTitlesProvider.notifier).set(next);
-                },
-              ),
-            if (reg != null && activeDlna == null && !inSelection)
-              IconButton(
-                key: const ValueKey('titles_multi_select_button'),
-                icon: const Icon(Icons.checklist),
-                tooltip: '複数選択して削除',
-                onPressed: () => _enterSelectionMode(),
-              ),
-            if (reg != null && activeDlna == null)
-              IconButton(
-                icon: const Icon(Icons.refresh),
-                tooltip: '更新',
-                onPressed: () =>
-                    unawaited(_refreshTitlesTabProviders(ref, activeRegs)),
-              ),
-          ],
-        ),
+                actions: [
+                  if (reg != null && activeDlna == null)
+                    IconButton(
+                      icon: const Icon(Icons.refresh),
+                      tooltip: '更新',
+                      onPressed: () =>
+                          unawaited(refreshTitlesTabProviders(ref, activeRegs)),
+                    ),
+                ],
+              )
+            : null,
         body: body,
       ),
     );
   }
 }
 
-Future<void> _refreshTitlesTabProviders(
+Future<void> refreshTitlesTabProviders(
   WidgetRef ref,
   List<RegisteredNasne> activeRegs,
 ) async {
@@ -1348,19 +1507,43 @@ class _TitleList extends ConsumerStatefulWidget {
 
 class _TitleListState extends ConsumerState<_TitleList> {
   final _searchController = TextEditingController();
+  late final PageController _pageController = PageController();
   String _query = '';
   bool _searchTitle = true;
   bool _searchDescription = true;
   TitleSortOrder _sort = TitleSortOrder.recordedNewest;
   String? _channelKey;
   String? _genre;
+  int? _weekday;
   bool _unwatchedOnly = false;
+  bool _lockedOnly = false;
   String? _nasneHostFilter;
+  int _nasnePageIdx = 0;
   final Set<String> _expandedGroups = {};
+  int _headerDropEpoch = 0;
+  int _listStaggerEpoch = 0;
+  int _sortFlipEpoch = 0;
+  Map<String, double> _preSortTopByKey = {};
+  final Map<String, BuildContext> _rowContexts = {};
+
+  void _snapshotMountedRowTops() {
+    final snap = <String, double>{};
+    for (final entry in _rowContexts.entries.toList()) {
+      final ctx = entry.value;
+      if (!ctx.mounted) continue;
+      final obj = ctx.findRenderObject();
+      if (obj is RenderBox && obj.attached && obj.hasSize) {
+        snap[entry.key] = obj.localToGlobal(Offset.zero).dy;
+      }
+    }
+    _preSortTopByKey = snap;
+  }
 
   @override
   void dispose() {
+    _rowContexts.clear();
     _searchController.dispose();
+    _pageController.dispose();
     super.dispose();
   }
 
@@ -1372,20 +1555,67 @@ class _TitleListState extends ConsumerState<_TitleList> {
       _searchDescription = true;
       _channelKey = null;
       _genre = null;
+      _weekday = null;
       _unwatchedOnly = false;
+      _lockedOnly = false;
       _nasneHostFilter = null;
+      _listStaggerEpoch++;
     });
+  }
+
+  void _cycleSortOrder() {
+    _snapshotMountedRowTops();
+    final orders = TitleSortOrder.values;
+    final nextIdx = (orders.indexOf(_sort) + 1) % orders.length;
+    setState(() {
+      _sort = orders[nextIdx];
+      _sortFlipEpoch++;
+    });
+  }
+
+  void _setNasnePage(int idx, int pageCount) {
+    final clamped = idx.clamp(0, pageCount - 1);
+    setState(() => _nasnePageIdx = clamped);
+    if (_pageController.hasClients) {
+      _pageController.animateToPage(
+        clamped,
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
+  String _unitLabel(List<RegisteredNasne> activeRegs, int unitIdx) {
+    final reg = activeRegs[unitIdx];
+    final name = reg.friendlyName.trim();
+    return name.isNotEmpty ? name : 'nasne ${unitIdx + 1}';
   }
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<int>(tabIndexProvider, (prev, next) {
+      if (prev != AppTabs.titles && next == AppTabs.titles) {
+        setState(() => _headerDropEpoch++);
+      }
+    });
+    final p = TornePalette.of(context);
+    final uiMode = ref.watch(uiControlModeProvider);
+    final thumbShape = ref.watch(titleThumbShapeProvider);
+    final historyEntries = ref.watch(titleSearchHistoryProvider);
     final reg = widget.reg;
     final activeRegs = widget.activeRegs;
     final isMultiNasne = activeRegs.length > 1;
+    final unitNumberByHost = <String, int>{
+      for (var i = 0; i < activeRegs.length; i++) activeRegs[i].host: i + 1,
+    };
 
     final List<RecordedTitle> allTitles;
     final ownerByTitle = Map<RecordedTitle, RegisteredNasne>.identity();
     final List<RecordedTitle> visibleScopeTitles;
+    final Map<String, List<RecordedTitle>> titlesByHost = {
+      for (final r in activeRegs) r.host: <RecordedTitle>[],
+    };
+    final Map<String, TitleCounts?> countsByHost = {};
     final String? countsLabel;
     final bool stillLoading;
     final bool hasAnySnapshot;
@@ -1396,10 +1626,12 @@ class _TitleListState extends ConsumerState<_TitleList> {
     if (!isMultiNasne) {
       final progress = ref.watch(titlesProvider(reg));
       final counts = ref.watch(titleCountsProvider(reg)).value;
+      countsByHost[reg.host] = counts;
       final snapshot = progress.value;
       allTitles = snapshot?.titles ?? const <RecordedTitle>[];
       for (final t in allTitles) {
         ownerByTitle[t] = reg;
+        titlesByHost[reg.host]?.add(t);
       }
       visibleScopeTitles = allTitles;
       countsLabel = counts != null
@@ -1430,6 +1662,7 @@ class _TitleListState extends ConsumerState<_TitleList> {
 
       for (final r in activeRegs) {
         final c = ref.watch(titleCountsProvider(r)).value;
+        countsByHost[r.host] = c;
         if (c != null) {
           totalCount += c.count;
           totalMax += c.max;
@@ -1442,6 +1675,7 @@ class _TitleListState extends ConsumerState<_TitleList> {
           for (final t in snapshot.titles) {
             ownerByTitle[t] = r;
             combinedAll.add(t);
+            titlesByHost[r.host]?.add(t);
             if (effectiveHostFilter == null || r.host == effectiveHostFilter) {
               combinedVisible.add(t);
             }
@@ -1476,11 +1710,8 @@ class _TitleListState extends ConsumerState<_TitleList> {
             activeRegs.any((r) => r.host == _nasneHostFilter)
         ? _nasneHostFilter
         : null;
-    final channelChoices = titleChannelChoices(visibleScopeTitles);
-    final genreChoices = titleGenreChoices(visibleScopeTitles);
-    // A chosen value can vanish when the list refreshes (its
-    // last title was deleted, say); fall back to "all" instead
-    // of filtering everything out behind the user's back.
+    final channelChoices = titleChannelChoices(allTitles);
+    final genreChoices = titleGenreChoices(allTitles);
     final channelKey =
         _channelKey != null && channelChoices.contains(_channelKey)
         ? _channelKey
@@ -1494,218 +1725,1074 @@ class _TitleListState extends ConsumerState<_TitleList> {
       searchDescription: _searchDescription,
       channelKey: channelKey,
       genre: genre,
+      weekday: _weekday,
       unwatchedOnly: _unwatchedOnly,
+      lockedOnly: _lockedOnly,
     );
     final hasAnyFilter = filter.isActive || nasneHostFilter != null;
-    final filteredCount = hasAnyFilter
+    final filteredView = hasAnyFilter
         ? applyTitleListView(visibleScopeTitles, filter: filter, sort: _sort)
-              .length
         : null;
-    return Column(
+    final filteredCount = filteredView?.length;
+
+    final channelAssetsByHost = <String, RecordedChannelAssets>{
+      for (final r in activeRegs)
+        r.host: watchRecordedChannelAssets(ref, r),
+    };
+
+    final pageCount = isMultiNasne ? activeRegs.length + 1 : 1;
+    final safePageIdx = _nasnePageIdx.clamp(0, pageCount - 1);
+    final useCarousel = isMultiNasne && !hasAnyFilter && !widget.selectionMode;
+
+    // Count strip text
+    final String stripText;
+    if (stillLoading) {
+      stripText = filteredCount != null
+          ? '読み込み中… 条件に合うのは現在 $filteredCount 件'
+          : '読み込み中… ${allTitles.length} 件を表示';
+    } else if (hasAnyFilter && filteredCount != null) {
+      stripText = '条件に合うのは $filteredCount 件';
+    } else if (useCarousel && safePageIdx > 0) {
+      final pageReg = activeRegs[safePageIdx - 1];
+      final pc = countsByHost[pageReg.host];
+      final pt = titlesByHost[pageReg.host] ?? const [];
+      stripText = pc != null
+          ? '全 ${pc.count} 件（${_unitLabel(activeRegs, safePageIdx - 1)}・上限 ${pc.max} 件）'
+          : '全 ${pt.length} 件:${_unitLabel(activeRegs, safePageIdx - 1)}';
+    } else {
+      stripText = countsLabel ?? '全 ${visibleScopeTitles.length} 件';
+    }
+
+    // Selected targets across current visible scope for floating drawer or batch delete
+    final allViewForSelection = applyTitleListView(
+      useCarousel && safePageIdx > 0
+          ? (titlesByHost[activeRegs[safePageIdx - 1].host] ?? const [])
+          : visibleScopeTitles,
+      filter: filter,
+      sort: _sort,
+    );
+    final deletableItems =
+        <({String key, RegisteredNasne reg, RecordedTitle title})>[
+          for (final t in allViewForSelection)
+            if (canBatchDeleteRecordedTitle(t))
+              (
+                key: ownedItemKey(ownerByTitle[t] ?? reg, t.id),
+                reg: ownerByTitle[t] ?? reg,
+                title: t,
+              ),
+        ];
+    final checkedTargetsAll =
+        <({String key, RegisteredNasne reg, RecordedTitle title})>[
+          for (final t in visibleScopeTitles)
+            if (widget.batchSelectedKeys.contains(
+              ownedItemKey(ownerByTitle[t] ?? reg, t.id),
+            ))
+              (
+                key: ownedItemKey(ownerByTitle[t] ?? reg, t.id),
+                reg: ownerByTitle[t] ?? reg,
+                title: t,
+              ),
+        ];
+    final selectedDeletableTargets =
+        <({RegisteredNasne reg, RecordedTitle title})>[
+          for (final d in deletableItems)
+            if (widget.batchSelectedKeys.contains(d.key))
+              (reg: d.reg, title: d.title),
+        ];
+    final allVisibleSelected =
+        deletableItems.isNotEmpty &&
+        selectedDeletableTargets.length == deletableItems.length;
+
+    final topInset = MediaQuery.paddingOf(context).top;
+    final headerTotalH = topInset + 118.0 + (failedLabels.isNotEmpty ? 22.0 : 0.0);
+
+    return DecoratedBox(
+      decoration: BoxDecoration(gradient: p.canvasGradient),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final twoPane = constraints.maxWidth >= twoPaneBreakpoint;
+
+          Future<void> openSingleDrawer(
+            RecordedTitle t,
+            RegisteredNasne owner,
+            String itemKey,
+          ) async {
+            final unitIdx = unitNumberByHost[owner.host] ?? 1;
+            await showTorneRightActionDrawer(
+              context: context,
+              actions: [
+                if (!t.recordingFlag)
+                  TorneDrawerAction(
+                    label: t.protectFlag ? 'ロック解除' : 'ロックする',
+                    icon: t.protectFlag
+                        ? Icons.lock_open_rounded
+                        : Icons.lock_rounded,
+                    onTap: () => unawaited(
+                      setRecordedTitleProtection(
+                        context: context,
+                        ref: ref,
+                        reg: owner,
+                        title: t,
+                        protect: !t.protectFlag,
+                      ),
+                    ),
+                  ),
+                TorneDrawerAction(
+                  label: '番組情報を見る',
+                  icon: Icons.info_outline_rounded,
+                  onTap: () => widget.onSelect(t, owner, isMultiNasne, twoPane),
+                ),
+                TorneDrawerAction(
+                  label: '再生する',
+                  icon: Icons.play_arrow_rounded,
+                  onTap: () => unawaited(
+                    launchRecordedTitlePlayback(
+                      context: context,
+                      ref: ref,
+                      reg: owner,
+                      title: t,
+                    ),
+                  ),
+                ),
+                if (resumeStartOf(t) != null)
+                  TorneDrawerAction(
+                    label: 'はじめから再生',
+                    icon: Icons.replay_rounded,
+                    onTap: () => unawaited(
+                      launchRecordedTitlePlayback(
+                        context: context,
+                        ref: ref,
+                        reg: owner,
+                        title: t,
+                        forceFromStart: true,
+                      ),
+                    ),
+                  ),
+                TorneDrawerAction(
+                  label: t.recordingFlag ? '録画を停止して削除' : '削除する',
+                  icon: Icons.delete_outline_rounded,
+                  onTap: () => unawaited(
+                    deleteRecordedTitle(
+                      context: context,
+                      ref: ref,
+                      reg: owner,
+                      title: t,
+                    ),
+                  ),
+                ),
+              ],
+              headerNote: isMultiNasne ? 'nasne $unitIdx' : null,
+            );
+          }
+
+          Future<void> openBatchDrawer() async {
+            if (checkedTargetsAll.isEmpty) return;
+            final nonRec = [
+              for (final x in checkedTargetsAll)
+                if (!x.title.recordingFlag)
+                  (reg: x.reg, title: x.title),
+            ];
+            final allLocked =
+                nonRec.isNotEmpty && nonRec.every((x) => x.title.protectFlag);
+            final deletable = [
+              for (final x in checkedTargetsAll)
+                if (canBatchDeleteRecordedTitle(x.title))
+                  (reg: x.reg, title: x.title),
+            ];
+            await showTorneRightActionDrawer(
+              context: context,
+              headerNote: '選択中 ${checkedTargetsAll.length}件',
+              actions: [
+                if (nonRec.isNotEmpty)
+                  TorneDrawerAction(
+                    label: allLocked ? 'ロック解除' : 'ロックする',
+                    icon: allLocked
+                        ? Icons.lock_open_rounded
+                        : Icons.lock_rounded,
+                    onTap: () => unawaited(
+                      setRecordedTitlesProtectionBatch(
+                        context: context,
+                        ref: ref,
+                        targets: nonRec,
+                        protect: !allLocked,
+                      ),
+                    ),
+                  ),
+                TorneDrawerAction(
+                  label: '選択をすべて解除',
+                  icon: Icons.check_circle_outline_rounded,
+                  onTap: widget.onExitSelectionMode,
+                ),
+                if (deletable.isNotEmpty)
+                  TorneDrawerAction(
+                    label: '削除する (${deletable.length}件)',
+                    icon: Icons.delete_outline_rounded,
+                    onTap: () => unawaited(
+                      batchDeleteRecordedTitles(
+                        context: context,
+                        ref: ref,
+                        targets: deletable,
+                        onCompleted: widget.onExitSelectionMode,
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          }
+
+          Widget buildListArea() {
+            if (loadFailed) {
+              return Padding(
+                padding: EdgeInsets.fromLTRB(12, headerTotalH + 12, 12, 12),
+                child: ErrorView(
+                  message: userMessageForError(firstError!),
+                  onRetry: () {
+                    for (final r in activeRegs) {
+                      ref.invalidate(titlesProvider(r));
+                    }
+                  },
+                ),
+              );
+            }
+            if (!hasAnySnapshot) {
+              return const Center(child: CircularProgressIndicator());
+            }
+            if (useCarousel) {
+              return PageView.builder(
+                controller: _pageController,
+                itemCount: pageCount,
+                onPageChanged: (idx) => setState(() => _nasnePageIdx = idx),
+                itemBuilder: (_, idx) {
+                  final pageList = idx == 0
+                      ? visibleScopeTitles
+                      : (titlesByHost[activeRegs[idx - 1].host] ??
+                            const <RecordedTitle>[]);
+                  return _buildTitleListScroll(
+                    reg: reg,
+                    isMultiNasne: isMultiNasne,
+                    unitNumberByHost: unitNumberByHost,
+                    thumbShape: thumbShape,
+                    uiMode: uiMode,
+                    topPadding: headerTotalH + 4,
+                    list: pageList,
+                    ownerByTitle: ownerByTitle,
+                    channelAssetsByHost: channelAssetsByHost,
+                    stillLoading: stillLoading,
+                    filter: filter,
+                    hasAnyFilter: hasAnyFilter,
+                    twoPane: twoPane,
+                    onOpenSingleDrawer: openSingleDrawer,
+                  );
+                },
+              );
+            }
+            return _buildTitleListScroll(
+              reg: reg,
+              isMultiNasne: isMultiNasne,
+              unitNumberByHost: unitNumberByHost,
+              thumbShape: thumbShape,
+              uiMode: uiMode,
+              topPadding: headerTotalH + 4,
+              list: visibleScopeTitles,
+              ownerByTitle: ownerByTitle,
+              channelAssetsByHost: channelAssetsByHost,
+              stillLoading: stillLoading,
+              filter: filter,
+              hasAnyFilter: hasAnyFilter,
+              twoPane: twoPane,
+              onOpenSingleDrawer: openSingleDrawer,
+            );
+          }
+
+          final Widget mainStack = Stack(
+            children: [
+              Positioned.fill(child: buildListArea()),
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: TorneHeaderDropEntrance(
+                  triggerEpoch: _headerDropEpoch,
+                  child: _buildTorneTopChrome(
+                    p: p,
+                    uiMode: uiMode,
+                    topInset: topInset,
+                    isMultiNasne: isMultiNasne,
+                    useCarousel: useCarousel,
+                    safePageIdx: safePageIdx,
+                    activeRegs: activeRegs,
+                    hasAnyFilter: hasAnyFilter,
+                    stripText: stripText,
+                    failedLabels: failedLabels,
+                    historyEntries: historyEntries,
+                    channelChoices: channelChoices,
+                    genreChoices: genreChoices,
+                    channelKey: channelKey,
+                    genre: genre,
+                    nasneHostFilter: nasneHostFilter,
+                  ),
+                ),
+              ),
+              if (!widget.selectionMode && widget.batchSelectedKeys.isNotEmpty)
+                Positioned(
+                  right: 12,
+                  bottom: 12,
+                  child: GestureDetector(
+                    onTap: () => unawaited(openBatchDrawer()),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 13,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.45),
+                        ),
+                        gradient: const LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [Color(0xFFE11D74), Color(0xFFB01056)],
+                        ),
+                        boxShadow: const [
+                          BoxShadow(
+                            color: Color(0x59000000),
+                            blurRadius: 12,
+                            offset: Offset(0, 4),
+                          ),
+                        ],
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '選択中 ${widget.batchSelectedKeys.length}件・操作メニュー ›',
+                            style: appGothicTextStyle(
+                              const TextStyle(
+                                color: Colors.white,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          );
+
+          final Widget leftPane = widget.selectionMode
+              ? Column(
+                  children: [
+                    Material(
+                      color: Theme.of(
+                        context,
+                      ).colorScheme.surfaceContainerHighest,
+                      child: SafeArea(
+                        bottom: false,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          child: Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              Text(
+                                '${widget.batchSelectedKeys.length} 件選択中',
+                                style: appGothicTextStyle(
+                                  const TextStyle(fontWeight: FontWeight.w700),
+                                ),
+                              ),
+                              FilledButton.icon(
+                                key: const ValueKey(
+                                  'titles_batch_delete_button',
+                                ),
+                                icon: const Icon(
+                                  Icons.delete_outline,
+                                  size: 18,
+                                ),
+                                label: Text(
+                                  '選択を削除 (${selectedDeletableTargets.length})',
+                                ),
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: Theme.of(
+                                    context,
+                                  ).colorScheme.error,
+                                  foregroundColor: Theme.of(
+                                    context,
+                                  ).colorScheme.onError,
+                                ),
+                                onPressed: selectedDeletableTargets.isEmpty
+                                    ? null
+                                    : () => unawaited(
+                                        batchDeleteRecordedTitles(
+                                          context: context,
+                                          ref: ref,
+                                          targets: selectedDeletableTargets,
+                                          onCompleted:
+                                              widget.onExitSelectionMode,
+                                        ),
+                                      ),
+                              ),
+                              OutlinedButton.icon(
+                                key: const ValueKey(
+                                  'titles_batch_toggle_all_button',
+                                ),
+                                icon: Icon(
+                                  allVisibleSelected
+                                      ? Icons.deselect
+                                      : Icons.select_all,
+                                  size: 18,
+                                ),
+                                label: Text(
+                                  allVisibleSelected
+                                      ? '全解除'
+                                      : '表示中を全選択 (${deletableItems.length})',
+                                ),
+                                onPressed: deletableItems.isEmpty
+                                    ? null
+                                    : () {
+                                        if (allVisibleSelected) {
+                                          widget.onSetBatchSelection(const {});
+                                        } else {
+                                          widget.onSetBatchSelection({
+                                            for (final d in deletableItems)
+                                              d.key,
+                                          });
+                                        }
+                                      },
+                              ),
+                              TextButton(
+                                key: const ValueKey(
+                                  'titles_batch_cancel_button',
+                                ),
+                                onPressed: widget.onExitSelectionMode,
+                                child: const Text('終了'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    const Divider(height: 1),
+                    Expanded(child: mainStack),
+                  ],
+                )
+              : mainStack;
+
+          if (!twoPane) return leftPane;
+          RecordedTitle? selected;
+          RegisteredNasne? selectedOwner;
+          final allLoadedForDetail = applyTitleListView(
+            visibleScopeTitles,
+            filter: filter,
+            sort: _sort,
+          );
+          for (final t in allLoadedForDetail) {
+            final owner = ownerByTitle[t] ?? reg;
+            if (ownedItemKey(owner, t.id) == widget.selectedKey) {
+              selected = t;
+              selectedOwner = owner;
+              break;
+            }
+          }
+          return Row(
+            children: [
+              Expanded(flex: 5, child: leftPane),
+              const VerticalDivider(thickness: 1, width: 1),
+              Expanded(
+                flex: 6,
+                child: selected == null || selectedOwner == null
+                    ? const Center(child: Text('タイトルを選択してください'))
+                    : TitleDetailView(
+                        reg: selectedOwner,
+                        title: selected,
+                        showNasneName: isMultiNasne,
+                        playFocusNode: widget.detailPlayFocusNode,
+                      ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildTorneTopChrome({
+    required TornePalette p,
+    required UiControlMode uiMode,
+    required double topInset,
+    required bool isMultiNasne,
+    required bool useCarousel,
+    required int safePageIdx,
+    required List<RegisteredNasne> activeRegs,
+    required bool hasAnyFilter,
+    required String stripText,
+    required List<String> failedLabels,
+    required List<TitleSearchHistoryEntry> historyEntries,
+    required List<String> channelChoices,
+    required List<String> genreChoices,
+    required String? channelKey,
+    required String? genre,
+    required String? nasneHostFilter,
+  }) {
+    final pageCount = isMultiNasne ? activeRegs.length + 1 : 1;
+    final pageLabels = <String>[
+      'すべてのビデオ',
+      for (var i = 0; i < activeRegs.length; i++) _unitLabel(activeRegs, i),
+    ];
+    final currentHeading = hasAnyFilter
+        ? '絞り込み結果'
+        : (useCarousel ? pageLabels[safePageIdx] : 'すべてのビデオ');
+    final prevHeading =
+        useCarousel && safePageIdx > 0 ? pageLabels[safePageIdx - 1] : null;
+    final nextHeading = useCarousel && safePageIdx < pageCount - 1
+        ? pageLabels[safePageIdx + 1]
+        : null;
+    final groupTitles = ref.watch(groupTitlesProvider);
+
+    return Stack(
+      clipBehavior: Clip.none,
       children: [
-        if (countsLabel != null)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Text(countsLabel),
+        Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Translucent top chrome bar
+            Container(
+              height: topInset + 50,
+              padding: EdgeInsets.only(top: topInset, left: 72, right: 8),
+              decoration: BoxDecoration(
+                gradient: p.chromeTopGradient,
+                border: Border(
+                  bottom: BorderSide(
+                    color: p.isDark
+                        ? Colors.black.withValues(alpha: 0.45)
+                        : Colors.white.withValues(alpha: 0.6),
+                  ),
+                ),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  SizedBox(width: hasAnyFilter ? 58 : 0),
+                  Expanded(
+                    child: AnimatedOpacity(
+                      opacity: hasAnyFilter ? 0.0 : 1.0,
+                      duration: const Duration(milliseconds: 160),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              if (isMultiNasne && useCarousel) ...[
+                                SizedBox(
+                                  width: 64,
+                                  child: prevHeading != null
+                                      ? GestureDetector(
+                                          onTap: () => _setNasnePage(
+                                            safePageIdx - 1,
+                                            pageCount,
+                                          ),
+                                          child: Text(
+                                            prevHeading,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            textAlign: TextAlign.right,
+                                            style: appGothicTextStyle(
+                                              TextStyle(
+                                                fontSize: 10.5,
+                                                color: p.textMuted.withValues(
+                                                  alpha: 0.72,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        )
+                                      : null,
+                                ),
+                                const SizedBox(width: 8),
+                              ],
+                              Flexible(
+                                child: Text(
+                                  currentHeading,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: appDisplayHeadingTextStyle(
+                                    TextStyle(
+                                      fontSize: 14,
+                                      color: p.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              if (isMultiNasne && useCarousel) ...[
+                                const SizedBox(width: 8),
+                                SizedBox(
+                                  width: 64,
+                                  child: nextHeading != null
+                                      ? GestureDetector(
+                                          onTap: () => _setNasnePage(
+                                            safePageIdx + 1,
+                                            pageCount,
+                                          ),
+                                          child: Text(
+                                            nextHeading,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            textAlign: TextAlign.left,
+                                            style: appGothicTextStyle(
+                                              TextStyle(
+                                                fontSize: 10.5,
+                                                color: p.textMuted.withValues(
+                                                  alpha: 0.72,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        )
+                                      : null,
+                                ),
+                              ],
+                            ],
+                          ),
+                          if (isMultiNasne && useCarousel) ...[
+                            const SizedBox(height: 3),
+                            TorneDebossedPageDots(
+                              count: pageCount,
+                              currentIndex: safePageIdx,
+                              onSelect: (i) => _setNasnePage(i, pageCount),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    key: const ValueKey('titles_group_toggle_button'),
+                    visualDensity: VisualDensity.compact,
+                    iconSize: 20,
+                    icon: Icon(
+                      groupTitles ? Icons.folder : Icons.folder_outlined,
+                      color: groupTitles
+                          ? Theme.of(context).colorScheme.primary
+                          : p.textSecondary,
+                    ),
+                    tooltip: groupTitles ? '番組まとめ: ON' : '番組まとめ: OFF',
+                    onPressed: () {
+                      ref.read(groupTitlesProvider.notifier).set(!groupTitles);
+                    },
+                  ),
+                  if (uiMode.isTv && !widget.selectionMode)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 2),
+                      child: Torne3DButton(
+                        key: const ValueKey('titles_multi_select_button'),
+                        height: 28,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        tooltip: '複数選択して削除',
+                        onPressed: () => widget.onEnterSelectionMode(),
+                        child: const Text(
+                          '複数選択',
+                          style: TextStyle(fontSize: 11),
+                        ),
+                      ),
+                    ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    iconSize: 20,
+                    icon: Icon(Icons.refresh, color: p.textSecondary),
+                    tooltip: '更新',
+                    onPressed: () =>
+                        unawaited(refreshTitlesTabProviders(ref, activeRegs)),
+                  ),
+                ],
+              ),
             ),
-          ),
-        if (failedLabels.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Text(
-                '一部の nasne に接続できませんでした（${failedLabels.join('、')}）',
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: Theme.of(context).colorScheme.error,
+
+            // Translucent dark count strip
+            Container(
+              height: 22,
+              decoration: BoxDecoration(
+                gradient: p.countStripGradient,
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.white.withValues(alpha: 0.30),
+                    offset: const Offset(0, 1),
+                  ),
+                ],
+              ),
+              alignment: Alignment.center,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Text(
+                  stripText,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: appCountTextStyle(
+                    TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: p.textCountStrip,
+                    ),
+                  ),
                 ),
               ),
             ),
-          ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-          child: FireTvTextInputField(
-            controller: _searchController,
-            prefixIcon: Icons.search,
-            hintText: 'タイトル・番組詳細で検索',
-            dialogTitle: 'タイトル・番組詳細で検索',
-            showClearButton: true,
-            onChanged: (value) => setState(() => _query = value),
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: Wrap(
-              spacing: 8,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Text(
-                  '検索対象:',
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+
+            // Partial failure banner if any unit failed
+            if (failedLabels.isNotEmpty)
+              Container(
+                color: Theme.of(
+                  context,
+                ).colorScheme.errorContainer.withValues(alpha: 0.9),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
+                child: Text(
+                  '一部の nasne に接続できませんでした（${failedLabels.join('、')}）',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: appGothicTextStyle(
+                    TextStyle(
+                      fontSize: 11,
+                      color: Theme.of(context).colorScheme.onErrorContainer,
+                    ),
                   ),
                 ),
-                FilterChip(
-                  key: const ValueKey('titles_search_scope_title'),
-                  label: const Text('タイトル'),
-                  visualDensity: VisualDensity.compact,
-                  selected: _searchTitle,
-                  onSelected: (value) {
-                    if (!value && !_searchDescription) return;
-                    setState(() => _searchTitle = value);
-                  },
-                ),
-                FilterChip(
-                  key: const ValueKey('titles_search_scope_description'),
-                  label: const Text('番組詳細'),
-                  visualDensity: VisualDensity.compact,
-                  selected: _searchDescription,
-                  onSelected: (value) {
-                    if (!value && !_searchTitle) return;
-                    setState(() => _searchDescription = value);
-                  },
-                ),
-              ],
-            ),
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: Wrap(
-              spacing: 12,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                if (isMultiNasne)
-                  DropdownButton<String?>(
-                    value: nasneHostFilter,
-                    items: [
-                      const DropdownMenuItem<String?>(
-                        value: null,
-                        child: Text('全 nasne'),
-                      ),
-                      for (final r in activeRegs)
-                        DropdownMenuItem<String?>(
-                          value: r.host,
-                          child: Text(nasneDisplayLabel(r)),
+              ),
+
+            // Translucent search toolbar row ([🔍 キーワード × ▼] + [•••])
+            Container(
+              height: 46,
+              padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+              decoration: BoxDecoration(
+                gradient: p.searchStripGradient,
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.12),
+                    blurRadius: 3,
+                    offset: const Offset(0, 1),
+                  ),
+                ],
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.search_rounded, size: 20, color: p.textMuted),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Builder(
+                      builder: (searchPillCtx) => Torne3DBox(
+                        height: 32,
+                        borderRadius: 6,
+                        innerRadius: 4,
+                        padding: const EdgeInsets.only(left: 10, right: 2),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: uiMode.isTv
+                                  ? FireTvTextInputField(
+                                      controller: _searchController,
+                                      hintText: 'キーワード',
+                                      dialogTitle: 'タイトル・番組詳細で検索',
+                                      showClearButton: false,
+                                      frameless: true,
+                                      onChanged: (value) {
+                                        setState(() {
+                                          _query = value;
+                                          _listStaggerEpoch++;
+                                        });
+                                        if (value.trim().isNotEmpty) {
+                                          unawaited(
+                                            ref
+                                                .read(
+                                                  titleSearchHistoryProvider
+                                                      .notifier,
+                                                )
+                                                .addSearch(value),
+                                          );
+                                        }
+                                      },
+                                    )
+                                  : TextField(
+                                      controller: _searchController,
+                                      textInputAction: TextInputAction.search,
+                                      style: appGothicTextStyle(
+                                        TextStyle(
+                                          fontSize: 13,
+                                          color: p.textPrimary,
+                                        ),
+                                      ),
+                                      decoration: InputDecoration(
+                                        hintText: 'キーワード',
+                                        hintStyle: appGothicTextStyle(
+                                          TextStyle(
+                                            fontSize: 12.5,
+                                            color: p.textMuted,
+                                          ),
+                                        ),
+                                        border: InputBorder.none,
+                                        enabledBorder: InputBorder.none,
+                                        focusedBorder: InputBorder.none,
+                                        isDense: true,
+                                        contentPadding: EdgeInsets.zero,
+                                      ),
+                                      onChanged: (value) => setState(() {
+                                        _query = value;
+                                        _listStaggerEpoch++;
+                                      }),
+                                      onSubmitted: (value) {
+                                        if (value.trim().isNotEmpty) {
+                                          unawaited(
+                                            ref
+                                                .read(
+                                                  titleSearchHistoryProvider
+                                                      .notifier,
+                                                )
+                                                .addSearch(value),
+                                          );
+                                        }
+                                      },
+                                    ),
+                            ),
+                            if (_query.isNotEmpty)
+                              GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: () {
+                                  _searchController.clear();
+                                  setState(() {
+                                    _query = '';
+                                    _listStaggerEpoch++;
+                                  });
+                                },
+                                child: SizedBox(
+                                  width: 24,
+                                  height: 28,
+                                  child: Icon(
+                                    Icons.close_rounded,
+                                    size: 16,
+                                    color: p.textMuted,
+                                  ),
+                                ),
+                              ),
+                            GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () async {
+                                final entries = [
+                                  for (final h in historyEntries)
+                                    (keyword: h.keyword, locked: h.locked),
+                                ];
+                                final res = await showTorneHistoryDropdown(
+                                  context: context,
+                                  anchorContext: searchPillCtx,
+                                  entries: entries,
+                                  currentQuery: _query,
+                                );
+                                if (res == null || !mounted) return;
+                                if (res.kind == TorneHistoryActionKind.select) {
+                                  _searchController.text = res.keyword;
+                                  setState(() {
+                                    _query = res.keyword;
+                                    _listStaggerEpoch++;
+                                  });
+                                } else {
+                                  unawaited(
+                                    ref
+                                        .read(
+                                          titleSearchHistoryProvider.notifier,
+                                        )
+                                        .toggleLock(res.keyword),
+                                  );
+                                }
+                              },
+                              child: Tooltip(
+                                message: '検索履歴を表示',
+                                child: SizedBox(
+                                  width: 28,
+                                  height: 28,
+                                  child: Center(
+                                    child: Text(
+                                      '▼',
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        color: p.textMuted,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
-                    ],
-                    onChanged: (value) =>
-                        setState(() => _nasneHostFilter = value),
+                      ),
+                    ),
                   ),
-                DropdownButton<TitleSortOrder>(
-                  value: _sort,
-                  items: [
-                    for (final order in TitleSortOrder.values)
-                      DropdownMenuItem(value: order, child: Text(order.label)),
-                  ],
-                  onChanged: (value) {
-                    if (value != null) setState(() => _sort = value);
-                  },
-                ),
-                DropdownButton<String?>(
-                  value: channelKey,
-                  items: [
-                    const DropdownMenuItem(value: null, child: Text('全チャンネル')),
-                    for (final choice in channelChoices)
-                      DropdownMenuItem(value: choice, child: Text(choice)),
-                  ],
-                  onChanged: (value) => setState(() => _channelKey = value),
-                ),
-                DropdownButton<String?>(
-                  value: genre,
-                  items: [
-                    const DropdownMenuItem(value: null, child: Text('全ジャンル')),
-                    for (final choice in genreChoices)
-                      DropdownMenuItem(value: choice, child: Text(choice)),
-                  ],
-                  onChanged: (value) => setState(() => _genre = value),
-                ),
-                FilterChip(
-                  label: const Text('未視聴のみ'),
-                  selected: _unwatchedOnly,
-                  onSelected: (value) => setState(() => _unwatchedOnly = value),
-                ),
-                if (hasAnyFilter) ...[
-                  TextButton(
-                    onPressed: _clearFilters,
-                    child: const Text('条件をクリア'),
+                  const SizedBox(width: 6),
+                  Torne3DButton(
+                    width: 44,
+                    height: 32,
+                    borderRadius: 6,
+                    innerRadius: 4,
+                    padding: EdgeInsets.zero,
+                    tooltip: '検索条件設定',
+                    onPressed: () {
+                      unawaited(
+                        showTorneTitleFilterDialog(
+                          context: context,
+                          channelChoices: channelChoices,
+                          genreChoices: genreChoices,
+                          activeRegs: activeRegs,
+                          initialChannelKey: channelKey,
+                          initialGenre: genre,
+                          initialWeekday: _weekday,
+                          initialNasneHost: nasneHostFilter,
+                          initialUnwatchedOnly: _unwatchedOnly,
+                          initialLockedOnly: _lockedOnly,
+                          initialSearchTitle: _searchTitle,
+                          initialSearchDescription: _searchDescription,
+                          initialGroupTitles: groupTitles,
+                          onUpdate: ({
+                            String? channelKey,
+                            String? genre,
+                            int? weekday,
+                            String? nasneHost,
+                            bool? unwatchedOnly,
+                            bool? lockedOnly,
+                            bool? searchTitle,
+                            bool? searchDescription,
+                            bool? groupTitles,
+                            bool resetAll = false,
+                          }) {
+                            if (resetAll) {
+                              _clearFilters();
+                              return;
+                            }
+                            if (groupTitles != null &&
+                                groupTitles != ref.read(groupTitlesProvider)) {
+                              ref
+                                  .read(groupTitlesProvider.notifier)
+                                  .set(groupTitles);
+                            }
+                            setState(() {
+                              _channelKey = channelKey;
+                              _genre = genre;
+                              _weekday = weekday;
+                              _nasneHostFilter = nasneHost;
+                              if (unwatchedOnly != null) {
+                                _unwatchedOnly = unwatchedOnly;
+                              }
+                              if (lockedOnly != null) {
+                                _lockedOnly = lockedOnly;
+                              }
+                              if (searchTitle != null) {
+                                _searchTitle = searchTitle;
+                              }
+                              if (searchDescription != null) {
+                                _searchDescription = searchDescription;
+                              }
+                              _listStaggerEpoch++;
+                            });
+                          },
+                        ),
+                      );
+                    },
+                    child: const Text(
+                      '•••',
+                      style: TextStyle(fontSize: 12, letterSpacing: 1),
+                    ),
                   ),
-                  if (filteredCount != null && !stillLoading)
-                    Text('条件に合うのは $filteredCount 件'),
                 ],
-                // While the load is incomplete (plan 100), the
-                // counts beside the filters are provisional and
-                // say so; the filtered count is phrased as "so
-                // far" so it cannot read as the final answer.
-                if (stillLoading) ...[
-                  const SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+            ),
+          ],
+        ),
+
+        // Left-top glossy black Sort Tab (60×56)
+        Positioned(
+          top: topInset,
+          left: 8,
+          child: TorneDarkTab(
+            width: 60,
+            height: 56,
+            padding: const EdgeInsets.fromLTRB(3, 12, 3, 5),
+            tooltip: 'ソート順を切り替え',
+            onPressed: _cycleSortOrder,
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              children: [
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    _sort.torneLabel,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: appGothicTextStyle(
+                      const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        height: 1.1,
+                      ),
+                    ),
                   ),
-                  Text(
-                    filteredCount != null
-                        ? '読み込み中… 条件に合うのは現在 $filteredCount 件'
-                        : '読み込み中… ${allTitles.length} 件を表示',
+                ),
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    'ソート順',
+                    maxLines: 1,
+                    softWrap: false,
+                    style: appGothicTextStyle(
+                      TextStyle(
+                        fontSize: 9,
+                        color: p.sortTabText.withValues(alpha: 0.9),
+                        height: 1.1,
+                      ),
+                    ),
                   ),
-                ],
+                ),
               ],
             ),
           ),
         ),
-        Expanded(
-          child: loadFailed
-              ? Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: ErrorView(
-                    message: userMessageForError(firstError!),
-                    onRetry: () {
-                      for (final r in activeRegs) {
-                        ref.invalidate(titlesProvider(r));
-                      }
-                    },
-                  ),
-                )
-              : !hasAnySnapshot
-              ? const Padding(
-                  padding: EdgeInsets.all(24),
-                  child: Center(child: CircularProgressIndicator()),
-                )
-              : _titleListBody(
-                  reg: reg,
-                  isMultiNasne: isMultiNasne,
-                  list: visibleScopeTitles,
-                  ownerByTitle: ownerByTitle,
-                  stillLoading: stillLoading,
-                  filter: filter,
-                  hasAnyFilter: hasAnyFilter,
-                ),
+
+        // Sliding Gold Active-Filter Tab (54×56)
+        Positioned(
+          top: topInset,
+          left: 72,
+          child: TorneGoldFilterTab(
+            visible: hasAnyFilter,
+            onPressed: _clearFilters,
+          ),
         ),
       ],
     );
   }
 
-  /// The list itself, over one stage of the progressive load
-  /// (plan 100). [stillLoading] separates "nothing (yet)" from
-  /// "nothing, finally": an empty list or an empty filtered
-  /// result while later pages are still coming shows as
-  /// loading, not as the settled answer.
-  Widget _titleListBody({
+  /// Scrollable card list for one pane (handles progressive loading per plan 100).
+  Widget _buildTitleListScroll({
     required RegisteredNasne reg,
     required bool isMultiNasne,
+    required Map<String, int> unitNumberByHost,
+    required TitleThumbShape thumbShape,
+    required UiControlMode uiMode,
+    required double topPadding,
     required List<RecordedTitle> list,
     required Map<RecordedTitle, RegisteredNasne> ownerByTitle,
+    required Map<String, RecordedChannelAssets> channelAssetsByHost,
     required bool stillLoading,
     required TitleListFilter filter,
     required bool hasAnyFilter,
+    required bool twoPane,
+    required Future<void> Function(
+      RecordedTitle title,
+      RegisteredNasne owner,
+      String itemKey,
+    )
+    onOpenSingleDrawer,
   }) {
     if (list.isEmpty) {
       if (stillLoading) {
@@ -1718,7 +2805,9 @@ class _TitleListState extends ConsumerState<_TitleList> {
             children: [
               const Text('条件に合うタイトルがありません'),
               const SizedBox(height: 8),
-              TextButton(
+              Torne3DButton(
+                width: 140,
+                height: 34,
                 onPressed: _clearFilters,
                 child: const Text('条件をクリア'),
               ),
@@ -1728,6 +2817,7 @@ class _TitleListState extends ConsumerState<_TitleList> {
       }
       return const Center(child: Text('録画済みのタイトルはありません'));
     }
+
     final view = applyTitleListView(list, filter: filter, sort: _sort);
     if (view.isEmpty) {
       if (stillLoading) {
@@ -1739,517 +2829,360 @@ class _TitleListState extends ConsumerState<_TitleList> {
           children: [
             const Text('条件に合うタイトルがありません'),
             const SizedBox(height: 8),
-            TextButton(onPressed: _clearFilters, child: const Text('条件をクリア')),
+            Torne3DButton(
+              width: 140,
+              height: 34,
+              onPressed: _clearFilters,
+              child: const Text('条件をクリア'),
+            ),
           ],
         ),
       );
     }
+
     final groupTitles = ref.watch(groupTitlesProvider);
-    final List<_TitleListEntry> entries;
+    final List<Object> rows;
     if (groupTitles) {
       final groups = groupRecordedTitles(view, sort: _sort);
-      entries = [
+      rows = [
         for (final group in groups)
-          if (group.isFolder) ...[
-            _FolderTitleEntry(group),
-            if (_expandedGroups.contains(group.key))
-              for (final child in group.titles)
-                _ItemTitleEntry(child, indented: true),
-          ] else
-            _ItemTitleEntry(group.titles.first),
+          group.isFolder ? group : group.titles.first,
       ];
     } else {
-      entries = [for (final t in view) _ItemTitleEntry(t)];
+      rows = [for (final t in view) t];
     }
 
-    final deletableItems = <({String key, RegisteredNasne reg, RecordedTitle title})>[
-      for (final t in view)
-        if (canBatchDeleteRecordedTitle(t))
-          (
-            key: ownedItemKey(ownerByTitle[t] ?? reg, t.id),
-            reg: ownerByTitle[t] ?? reg,
-            title: t,
-          ),
-    ];
-    final selectedTargets = <({RegisteredNasne reg, RecordedTitle title})>[
-      for (final d in deletableItems)
-        if (widget.batchSelectedKeys.contains(d.key))
-          (reg: d.reg, title: d.title),
-    ];
-    final allVisibleSelected =
-        deletableItems.isNotEmpty &&
-        selectedTargets.length == deletableItems.length;
+    final showCheckCircle = !uiMode.isTv || widget.selectionMode;
 
-    Future<void> openQuickMenu(
-      RecordedTitle t,
-      RegisteredNasne owner,
-      String itemKey,
-    ) async {
-      final action = await showRecordedTitleQuickMenu(
-        context: context,
-        title: t,
+    Widget buildSingleCardWidget(RecordedTitle t, {bool indented = false}) {
+      final owner = ownerByTitle[t] ?? reg;
+      final itemKey = ownedItemKey(owner, t.id);
+      final channelMeta = resolveRecordedMetaFromAssets(
+        t,
+        channelAssetsByHost[owner.host],
       );
-      if (action == null || !mounted) return;
-      switch (action) {
-        case RecordedTitleQuickAction.delete:
-          await deleteRecordedTitle(
-            context: context,
-            ref: ref,
-            reg: owner,
-            title: t,
-          );
-        case RecordedTitleQuickAction.multiSelect:
-          if (canBatchDeleteRecordedTitle(t)) {
-            widget.onEnterSelectionMode(initialKey: itemKey);
+      final deletable = canBatchDeleteRecordedTitle(t);
+      final isChecked = widget.batchSelectedKeys.contains(itemKey);
+      final unitIdx = unitNumberByHost[owner.host] ?? 1;
+      final detailSnippet =
+          filter.searchDescription && filter.query.trim().isNotEmpty
+          ? extractTitleDetailSearchSnippet(t, filter.query)
+          : null;
+
+      void handleTap() {
+        if (widget.selectionMode) {
+          if (deletable) {
+            widget.onToggleBatchSelection(itemKey);
           } else {
-            widget.onEnterSelectionMode();
-            if (mounted) {
-              showSnack(
-                context,
-                t.recordingFlag
-                    ? '録画中の番組は一括削除の対象外です（他の番組を選択できます）'
-                    : '保護中の番組は一括削除の対象外です（他の番組を選択できます）',
-              );
-            }
+            showSnack(
+              context,
+              t.recordingFlag
+                  ? '録画中の番組は一括削除できません'
+                  : '保護されている番組は一括削除できません',
+            );
           }
-        case RecordedTitleQuickAction.toggleProtect:
-          await setRecordedTitleProtection(
-            context: context,
-            ref: ref,
-            reg: owner,
-            title: t,
-            protect: !t.protectFlag,
-          );
+          return;
+        }
+        widget.onSelect(t, owner, isMultiNasne, twoPane);
       }
+
+      void handleToggleCheck() {
+        if (widget.selectionMode && !deletable) {
+          handleTap();
+          return;
+        }
+        widget.onToggleBatchSelection(itemKey);
+      }
+
+      return TorneSingleTitleCard(
+        key: ValueKey('title:$itemKey'),
+        reg: owner,
+        title: t,
+        unitNumber: unitIdx,
+        showNasneBadge: isMultiNasne,
+        thumbShape: thumbShape,
+        channelLogo: channelMeta.logo,
+        channelNumber: channelMeta.number,
+        selected: !widget.selectionMode && itemKey == widget.selectedKey,
+        checked: isChecked,
+        showCheckCircle: showCheckCircle,
+        deletableInSelection: deletable,
+        selectionMode: widget.selectionMode,
+        searchQuery: filter.query,
+        searchTitle: filter.searchTitle,
+        detailSnippet: detailSnippet,
+        indentedChild: indented,
+        onTap: handleTap,
+        onLongPress: widget.selectionMode
+            ? handleTap
+            : () => unawaited(onOpenSingleDrawer(t, owner, itemKey)),
+        onToggleCheck: handleToggleCheck,
+      );
     }
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final twoPane = constraints.maxWidth >= twoPaneBreakpoint;
-        final listView = RefreshIndicator(
-          onRefresh: () =>
-              _refreshTitlesTabProviders(ref, widget.activeRegs),
-          child: ListView.builder(
-            physics: const AlwaysScrollableScrollPhysics(),
-            itemCount: entries.length,
-          itemBuilder: (context, i) {
-            final entry = entries[i];
-            switch (entry) {
-              case _FolderTitleEntry(:final group):
-                final expanded = _expandedGroups.contains(group.key);
-                return _TitleGroupTile(
-                  key: ValueKey('group:${group.key}'),
-                  group: group,
-                  expanded: expanded,
-                  onTap: () {
-                    setState(() {
-                      if (!_expandedGroups.add(group.key)) {
-                        _expandedGroups.remove(group.key);
-                      }
-                    });
-                  },
-                );
-              case _ItemTitleEntry(:final title, :final indented):
-                final t = title;
-                final owner = ownerByTitle[t] ?? reg;
-                final itemKey = ownedItemKey(owner, t.id);
-                final ownerSuffix =
-                    isMultiNasne ? ' · ${nasneDisplayLabel(owner)}' : '';
-                final deletable = canBatchDeleteRecordedTitle(t);
-                final isBatchChecked =
-                    widget.selectionMode &&
-                    deletable &&
-                    widget.batchSelectedKeys.contains(itemKey);
-
-                void handleTap() {
-                  if (widget.selectionMode) {
-                    if (deletable) {
-                      widget.onToggleBatchSelection(itemKey);
-                    } else {
-                      showSnack(
-                        context,
-                        t.recordingFlag
-                            ? '録画中の番組は一括削除できません'
-                            : '保護されている番組は一括削除できません',
-                      );
+    return RefreshIndicator(
+      edgeOffset: topPadding,
+      onRefresh: () => refreshTitlesTabProviders(ref, widget.activeRegs),
+      child: ListView.builder(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: EdgeInsets.fromLTRB(4, topPadding, 4, 72),
+        itemCount: rows.length,
+        itemBuilder: (context, i) {
+          final row = rows[i];
+          if (row is TitleGroup) {
+            final rowKey = 'group:${row.key}';
+            final expanded = _expandedGroups.contains(row.key);
+            final childKeys = <String>[
+              for (final child in row.titles)
+                if (!widget.selectionMode || canBatchDeleteRecordedTitle(child))
+                  ownedItemKey(ownerByTitle[child] ?? reg, child.id),
+            ];
+            final folderChecked =
+                childKeys.isNotEmpty &&
+                childKeys.every(widget.batchSelectedKeys.contains);
+            return _TorneAnimatedListRow(
+              key: ValueKey('anim:$rowKey'),
+              rowKey: rowKey,
+              index: i,
+              flipEpoch: _sortFlipEpoch,
+              staggerEpoch: _listStaggerEpoch,
+              preSortTopByKey: _preSortTopByKey,
+              rowContexts: _rowContexts,
+              child: TorneFolderTitleCard(
+                key: ValueKey(rowKey),
+                group: row,
+                expanded: expanded,
+                checked: folderChecked,
+                showCheckCircle: showCheckCircle,
+                onTap: () {
+                  setState(() {
+                    if (!_expandedGroups.add(row.key)) {
+                      _expandedGroups.remove(row.key);
                     }
-                    return;
+                  });
+                },
+                onToggleCheck: () {
+                  final next = Set<String>.from(widget.batchSelectedKeys);
+                  if (folderChecked) {
+                    next.removeAll(childKeys);
+                  } else {
+                    next.addAll(childKeys);
                   }
-                  widget.onSelect(t, owner, isMultiNasne, twoPane);
-                }
-
-                final tile = ListTile(
-                  key: indented ? null : ValueKey('title:$itemKey'),
-                  selected: widget.selectionMode
-                      ? isBatchChecked
-                      : itemKey == widget.selectedKey,
-                  leading: widget.selectionMode
-                      ? Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            ExcludeFocus(
-                              child: Checkbox(
-                                value: isBatchChecked,
-                                onChanged: deletable
-                                    ? (_) =>
-                                          widget.onToggleBatchSelection(itemKey)
-                                    : null,
+                  widget.onSetBatchSelection(next);
+                },
+                onLongPress: () {
+                  final targets = [
+                    for (final child in row.titles)
+                      if (!child.recordingFlag)
+                        (reg: ownerByTitle[child] ?? reg, title: child),
+                  ];
+                  final allLocked =
+                      targets.isNotEmpty &&
+                      targets.every((x) => x.title.protectFlag);
+                  final firstChild = row.titles.first;
+                  final firstOwner = ownerByTitle[firstChild] ?? reg;
+                  unawaited(
+                    showTorneRightActionDrawer(
+                      context: context,
+                      actions: [
+                        if (targets.isNotEmpty)
+                          TorneDrawerAction(
+                            label: allLocked ? 'ロック解除' : 'ロックする',
+                            icon: allLocked
+                                ? Icons.lock_open_rounded
+                                : Icons.lock_rounded,
+                            onTap: () => unawaited(
+                              setRecordedTitlesProtectionBatch(
+                                context: context,
+                                ref: ref,
+                                targets: targets,
+                                protect: !allLocked,
                               ),
                             ),
-                            _TitleLeading(reg: owner, title: t),
-                          ],
-                        )
-                      : _TitleLeading(reg: owner, title: t),
-                  title: Opacity(
-                    opacity: widget.selectionMode && !deletable ? 0.55 : 1.0,
-                    child: BroadcastTitleLine(
-                      rawTitle: t.title,
-                      maxLines: 2,
-                      darkSurface:
-                          Theme.of(context).brightness == Brightness.dark,
-                      highlightQuery: filter.searchTitle ? filter.query : null,
-                    ),
-                  ),
-                  subtitle: () {
-                    final baseMeta =
-                        '${t.scheduledStart != null ? formatDateTimeJst(t.scheduledStart!) : ''}'
-                        '${t.scheduledDurationSeconds != null ? ' (${formatDurationSeconds(t.scheduledDurationSeconds!)})' : ''}'
-                        '${t.channelName != null ? ' ${t.channelName}' : ''}'
-                        '$ownerSuffix'
-                        '${widget.selectionMode && !deletable ? (t.recordingFlag ? ' · 録画中（選択不可）' : ' · 保護中（選択不可）') : ''}';
-                    final detailSnippet =
-                        filter.searchDescription && filter.query.trim().isNotEmpty
-                        ? extractTitleDetailSearchSnippet(t, filter.query)
-                        : null;
-                    if (detailSnippet == null) return Text(baseMeta);
-                    final theme = Theme.of(context);
-                    final isDark = theme.brightness == Brightness.dark;
-                    final snippetStyle = theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    );
-                    return Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(baseMeta),
-                        const SizedBox(height: 2),
-                        Text.rich(
-                          TextSpan(
-                            children: buildHighlightedTextSpans(
-                              detailSnippet,
-                              filter.query,
-                              baseStyle: snippetStyle,
-                              highlightBg: isDark
-                                  ? const Color(
-                                      0xFFFFD54F,
-                                    ).withValues(alpha: 0.38)
-                                  : const Color(0xFFFFF176),
-                              highlightFg: isDark ? Colors.white : Colors.black,
+                          ),
+                        TorneDrawerAction(
+                          label: '連続再生する',
+                          icon: Icons.play_arrow_rounded,
+                          onTap: () => unawaited(
+                            launchRecordedTitlePlayback(
+                              context: context,
+                              ref: ref,
+                              reg: firstOwner,
+                              title: firstChild,
                             ),
                           ),
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
+                        ),
+                        TorneDrawerAction(
+                          label: expanded ? 'フォルダを閉じる' : 'フォルダを開く',
+                          icon: expanded
+                              ? Icons.folder_open_rounded
+                              : Icons.folder_rounded,
+                          onTap: () {
+                            setState(() {
+                              if (!_expandedGroups.add(row.key)) {
+                                _expandedGroups.remove(row.key);
+                              }
+                            });
+                          },
                         ),
                       ],
-                    );
-                  }(),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (t.protectFlag) const Icon(Icons.lock, size: 16),
-                      if (t.newFlag)
-                        const Padding(
-                          padding: EdgeInsets.only(left: 4),
-                          child: Icon(Icons.fiber_new, size: 18),
-                        ),
-                      if (t.copyCountRemaining != null)
-                        Padding(
-                          padding: const EdgeInsets.only(left: 6),
-                          child: Text('残り ${t.copyCountRemaining} 回'),
-                        ),
-                    ],
-                  ),
-                  onTap: handleTap,
-                  onLongPress: widget.selectionMode
-                      ? handleTap
-                      : () => unawaited(openQuickMenu(t, owner, itemKey)),
-                );
-                final wrappedTile = _TitleRowActionWrapper(
-                  selectionMode: widget.selectionMode,
-                  onShortActivate: handleTap,
-                  onOpenQuickMenu: () =>
-                      unawaited(openQuickMenu(t, owner, itemKey)),
-                  child: tile,
-                );
-                if (!indented) return wrappedTile;
-                return Padding(
-                  key: ValueKey('title:$itemKey'),
-                  padding: const EdgeInsets.only(left: 20),
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      border: Border(
-                        left: BorderSide(
-                          color: Theme.of(context).colorScheme.outlineVariant,
-                          width: 2,
-                        ),
-                      ),
                     ),
-                    child: wrappedTile,
-                  ),
-                );
-            }
-          },
-          ),
-        );
-        final Widget listSection = widget.selectionMode
-            ? Column(
-                children: [
-                  Material(
-                    color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                      child: Wrap(
-                        spacing: 8,
-                        runSpacing: 6,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          FilledButton.icon(
-                            key: const ValueKey('titles_batch_delete_button'),
-                            icon: const Icon(Icons.delete_outline, size: 18),
-                            label: Text('選択を削除 (${selectedTargets.length})'),
-                            style: FilledButton.styleFrom(
-                              backgroundColor: Theme.of(
-                                context,
-                              ).colorScheme.error,
-                              foregroundColor: Theme.of(
-                                context,
-                              ).colorScheme.onError,
-                            ),
-                            onPressed: selectedTargets.isEmpty
-                                ? null
-                                : () => unawaited(
-                                    batchDeleteRecordedTitles(
-                                      context: context,
-                                      ref: ref,
-                                      targets: selectedTargets,
-                                      onCompleted: widget.onExitSelectionMode,
-                                    ),
-                                  ),
-                          ),
-                          OutlinedButton.icon(
-                            key: const ValueKey(
-                              'titles_batch_toggle_all_button',
-                            ),
-                            icon: Icon(
-                              allVisibleSelected
-                                  ? Icons.deselect
-                                  : Icons.select_all,
-                              size: 18,
-                            ),
-                            label: Text(
-                              allVisibleSelected
-                                  ? '全解除'
-                                  : '表示中を全選択 (${deletableItems.length})',
-                            ),
-                            onPressed: deletableItems.isEmpty
-                                ? null
-                                : () {
-                                    if (allVisibleSelected) {
-                                      widget.onSetBatchSelection(const {});
-                                    } else {
-                                      widget.onSetBatchSelection({
-                                        for (final d in deletableItems) d.key,
-                                      });
-                                    }
-                                  },
-                          ),
-                          TextButton(
-                            key: const ValueKey('titles_batch_cancel_button'),
-                            onPressed: widget.onExitSelectionMode,
-                            child: const Text('終了'),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const Divider(height: 1),
-                  Expanded(child: listView),
+                  );
+                },
+                childrenBuilder: () => [
+                  for (final child in row.titles)
+                    buildSingleCardWidget(child, indented: true),
                 ],
-              )
-            : listView;
-        if (!twoPane) return listSection;
-        RecordedTitle? selected;
-        RegisteredNasne? selectedOwner;
-        for (final t in view) {
-          final owner = ownerByTitle[t] ?? reg;
-          if (ownedItemKey(owner, t.id) == widget.selectedKey) {
-            selected = t;
-            selectedOwner = owner;
-            break;
+              ),
+            );
           }
-        }
-        return Row(
-          children: [
-            Expanded(flex: 5, child: listSection),
-            const VerticalDivider(thickness: 1, width: 1),
-            Expanded(
-              flex: 6,
-              child: selected == null || selectedOwner == null
-                  ? const Center(child: Text('タイトルを選択してください'))
-                  : TitleDetailView(
-                      reg: selectedOwner,
-                      title: selected,
-                      showNasneName: isMultiNasne,
-                      playFocusNode: widget.detailPlayFocusNode,
-                    ),
-            ),
-          ],
-        );
-      },
+          final title = row as RecordedTitle;
+          final singleRowKey =
+              'title:${ownedItemKey(ownerByTitle[title] ?? reg, title.id)}';
+          return _TorneAnimatedListRow(
+            key: ValueKey('anim:$singleRowKey'),
+            rowKey: singleRowKey,
+            index: i,
+            flipEpoch: _sortFlipEpoch,
+            staggerEpoch: _listStaggerEpoch,
+            preSortTopByKey: _preSortTopByKey,
+            rowContexts: _rowContexts,
+            child: buildSingleCardWidget(title),
+          );
+        },
+      ),
     );
   }
 }
 
-/// Wraps a recorded-title row so Fire TV D-pad select-hold (~500ms),
-/// remote Menu key (`contextMenu`), and desktop right-click open the quick
-/// action menu while short presses open the title detail as usual.
-class _TitleRowActionWrapper extends StatefulWidget {
-  const _TitleRowActionWrapper({
-    required this.selectionMode,
-    required this.onShortActivate,
-    required this.onOpenQuickMenu,
+/// Coordinates Sort FLIP flying-cards interpolation and Filter stagger entrance
+/// without raw Timers so animations dispose cleanly in runtime and widget tests.
+class _TorneAnimatedListRow extends StatefulWidget {
+  const _TorneAnimatedListRow({
+    super.key,
+    required this.rowKey,
+    required this.index,
+    required this.flipEpoch,
+    required this.staggerEpoch,
+    required this.preSortTopByKey,
+    required this.rowContexts,
     required this.child,
   });
 
-  final bool selectionMode;
-  final VoidCallback onShortActivate;
-  final VoidCallback onOpenQuickMenu;
+  final String rowKey;
+  final int index;
+  final int flipEpoch;
+  final int staggerEpoch;
+  final Map<String, double> preSortTopByKey;
+  final Map<String, BuildContext> rowContexts;
   final Widget child;
 
   @override
-  State<_TitleRowActionWrapper> createState() => _TitleRowActionWrapperState();
+  State<_TorneAnimatedListRow> createState() => _TorneAnimatedListRowState();
 }
 
-class _TitleRowActionWrapperState extends State<_TitleRowActionWrapper> {
-  static const Duration _holdDuration = Duration(milliseconds: 500);
+class _TorneAnimatedListRowState extends State<_TorneAnimatedListRow>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 220),
+    value: 1.0,
+  );
+  double _flipDy = 0.0;
+  bool _modeFlip = false;
+  int _staggerDelayMs = 0;
 
-  Timer? _holdTimer;
-  bool _holdingActivateKey = false;
-  bool _longPressFired = false;
+  @override
+  void initState() {
+    super.initState();
+    widget.rowContexts[widget.rowKey] = context;
+    if (widget.flipEpoch == 0 && widget.staggerEpoch > 0) {
+      _startStagger();
+    }
+  }
 
-  void _cancelHold() {
-    _holdTimer?.cancel();
-    _holdTimer = null;
-    _holdingActivateKey = false;
-    _longPressFired = false;
+  @override
+  void didUpdateWidget(covariant _TorneAnimatedListRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.rowKey != widget.rowKey) {
+      if (widget.rowContexts[oldWidget.rowKey] == context) {
+        widget.rowContexts.remove(oldWidget.rowKey);
+      }
+      widget.rowContexts[widget.rowKey] = context;
+    }
+    if (widget.flipEpoch != oldWidget.flipEpoch) {
+      final preTop = widget.preSortTopByKey[widget.rowKey];
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final obj = context.findRenderObject();
+        if (obj is! RenderBox || !obj.attached || !obj.hasSize) return;
+        final afterTop = obj.localToGlobal(Offset.zero).dy;
+        final dy = ((preTop ?? (afterTop - 110.0)) - afterTop).clamp(
+          -900.0,
+          900.0,
+        );
+        if (dy.abs() <= 1.0) return;
+        setState(() {
+          _modeFlip = true;
+          _flipDy = dy;
+        });
+        _controller.duration = const Duration(milliseconds: 340);
+        unawaited(_controller.forward(from: 0.0));
+      });
+    } else if (widget.staggerEpoch != oldWidget.staggerEpoch) {
+      _startStagger();
+    }
+  }
+
+  void _startStagger() {
+    _modeFlip = false;
+    _flipDy = 0.0;
+    _staggerDelayMs = math.min(widget.index, 8) * 18;
+    _controller.duration = Duration(milliseconds: 220 + _staggerDelayMs);
+    unawaited(_controller.forward(from: 0.0));
   }
 
   @override
   void dispose() {
-    _cancelHold();
+    if (widget.rowContexts[widget.rowKey] == context) {
+      widget.rowContexts.remove(widget.rowKey);
+    }
+    _controller.dispose();
     super.dispose();
-  }
-
-  bool _isActivateKey(LogicalKeyboardKey key) =>
-      key == LogicalKeyboardKey.select ||
-      key == LogicalKeyboardKey.enter ||
-      key == LogicalKeyboardKey.gameButtonA;
-
-  bool _isMenuKey(LogicalKeyboardKey key) =>
-      key == LogicalKeyboardKey.contextMenu ||
-      key == LogicalKeyboardKey.f10 ||
-      key == LogicalKeyboardKey.keyM;
-
-  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
-    final key = event.logicalKey;
-    if (_isMenuKey(key)) {
-      if (event is KeyDownEvent && !widget.selectionMode) {
-        _cancelHold();
-        widget.onOpenQuickMenu();
-      }
-      return KeyEventResult.handled;
-    }
-    if (widget.selectionMode || !_isActivateKey(key)) {
-      return KeyEventResult.ignored;
-    }
-    if (event is KeyDownEvent) {
-      if (_holdingActivateKey) return KeyEventResult.handled;
-      _holdingActivateKey = true;
-      _longPressFired = false;
-      _holdTimer?.cancel();
-      _holdTimer = Timer(_holdDuration, () {
-        if (!mounted || !_holdingActivateKey) return;
-        _longPressFired = true;
-        widget.onOpenQuickMenu();
-      });
-      return KeyEventResult.handled;
-    }
-    if (event is KeyRepeatEvent) {
-      return KeyEventResult.handled;
-    }
-    if (event is KeyUpEvent) {
-      final wasHolding = _holdingActivateKey;
-      final fired = _longPressFired;
-      _cancelHold();
-      if (wasHolding && !fired) {
-        widget.onShortActivate();
-      }
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
   }
 
   @override
   Widget build(BuildContext context) {
-    return Focus(
-      skipTraversal: true,
-      canRequestFocus: false,
-      onFocusChange: (focused) {
-        if (!focused) _cancelHold();
+    return AnimatedBuilder(
+      animation: _controller,
+      builder: (_, child) {
+        if (_controller.value >= 0.999) return child!;
+        if (_modeFlip) {
+          final t = const Cubic(
+            0.22,
+            1.0,
+            0.36,
+            1.0,
+          ).transform(_controller.value);
+          return Transform.translate(
+            offset: Offset(0, _flipDy * (1.0 - t)),
+            child: child,
+          );
+        }
+        final totalMs = 220.0 + _staggerDelayMs;
+        final startRatio = (_staggerDelayMs / totalMs).clamp(0.0, 0.8);
+        final rawT = ((_controller.value - startRatio) / (1.0 - startRatio))
+            .clamp(0.0, 1.0);
+        final t = const Cubic(0.22, 1.0, 0.36, 1.0).transform(rawT);
+        return Opacity(
+          opacity: t,
+          child: Transform.translate(
+            offset: Offset(0, 10.0 * (1.0 - t)),
+            child: child,
+          ),
+        );
       },
-      onKeyEvent: _handleKeyEvent,
-      child: GestureDetector(
-        behavior: HitTestBehavior.translucent,
-        onSecondaryTap: widget.selectionMode ? null : widget.onOpenQuickMenu,
-        child: widget.child,
-      ),
-    );
-  }
-}
-
-/// A title's leading visual (plan 86.6): the thumbnail when the
-/// unit provides one, else the movie icon. A title still being
-/// recorded keeps the red recording icon — its state matters
-/// more than a picture, and its thumbnail may not exist yet.
-class _TitleLeading extends ConsumerWidget {
-  const _TitleLeading({required this.reg, required this.title});
-
-  final RegisteredNasne reg;
-  final RecordedTitle title;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final fallback = Icon(
-      title.recordingFlag ? Icons.fiber_manual_record : Icons.movie_outlined,
-      color: title.recordingFlag ? Theme.of(context).colorScheme.error : null,
-    );
-    if (title.recordingFlag) return fallback;
-    final bytes = ref
-        .watch(titleThumbnailProvider((reg: reg, titleId: title.id)))
-        .value;
-    if (bytes == null) return fallback;
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(4),
-      child: Image.memory(
-        bytes,
-        width: 64,
-        height: 36,
-        fit: BoxFit.cover,
-        errorBuilder: (_, _, _) => fallback,
-      ),
+      child: widget.child,
     );
   }
 }
@@ -2305,8 +3238,8 @@ class _TitleCompactThumbnail extends ConsumerWidget {
       borderRadius: BorderRadius.circular(8),
       child: AspectRatio(
         aspectRatio: 16 / 9,
-        child: Image.memory(
-          bytes,
+        child: NasneThumbnailImage(
+          bytes: bytes,
           fit: BoxFit.cover,
           errorBuilder: (_, _, _) => placeholder,
         ),
@@ -2549,7 +3482,13 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
   Widget build(BuildContext context) {
     final t = title;
     final protectValue = t.protectFlag;
-    final channels = ref.watch(channelsProvider(reg)).value;
+    final channelAssets = watchRecordedChannelAssets(ref, reg);
+    final allChannels = <Channel>[
+      ...channelAssets.terrestrialChannels,
+      ...channelAssets.bsChannels,
+      ...channelAssets.csChannels,
+    ];
+    final detailMeta = resolveRecordedMetaFromAssets(t, channelAssets);
     final credentialSummary = ref.watch(credentialSummaryProvider);
     final credentialsMissing =
         credentialSummary.hasValue && credentialSummary.value == null;
@@ -2560,7 +3499,8 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
     final originalLabel = originalRes?.quality == null
         ? '元画質'
         : '元画質 (${resQualityLabel(originalRes!.quality)})';
-    final channelText = t.channelName ?? channelDisplayName(channels, t.channel);
+    final channelText =
+        t.channelName ?? channelDisplayName(allChannels, t.channel);
     final metaParts = <String>[
       if (widget.showNasneName) nasneDisplayLabel(reg),
       if (t.scheduledStart != null)
@@ -2591,6 +3531,53 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  if (detailMeta.logo != null ||
+                      detailMeta.number != null ||
+                      channelText.isNotEmpty) ...[
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        if (detailMeta.logo != null) ...[
+                          ChannelLogoPlate(
+                            bytes: detailMeta.logo!,
+                            width: 36,
+                            height: 20,
+                            darkSurface:
+                                Theme.of(context).brightness == Brightness.dark,
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                        if (detailMeta.number != null) ...[
+                          Text(
+                            detailMeta.number!,
+                            style: appChannelNumberTextStyle(
+                              Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                fontSize: 13.5,
+                                height: 1.15,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                        if (channelText.isNotEmpty)
+                          Expanded(
+                            child: Text(
+                              channelText,
+                              style: appChannelNameTextStyle(
+                                Theme.of(context).textTheme.bodySmall?.copyWith(
+                                  color: Theme.of(
+                                    context,
+                                  ).colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                  ],
                   BroadcastTitleHeading(
                     rawTitle: t.title,
                     style: Theme.of(context).textTheme.titleLarge,
@@ -2600,8 +3587,10 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
                   const SizedBox(height: 6),
                   Text(
                     metaParts.join(' ・ '),
-                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    style: appDateTimeTextStyle(
+                      Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
                     ),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
@@ -2612,6 +3601,7 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
                     FieldRow(
                       label: '再開位置',
                       value: formatDurationSeconds(t.resumePointSeconds!),
+                      valueStyle: appDateTimeTextStyle(),
                     ),
                   ],
                   if (t.recordingFlag)
@@ -2722,9 +3712,9 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
             child: Text(
               key: const ValueKey('title_detail_program_body'),
               fullDetailBody,
-              style: Theme.of(
-                context,
-              ).textTheme.bodyMedium?.copyWith(height: 1.5),
+              style: appDetailBodyTextStyle(
+                Theme.of(context).textTheme.bodyMedium?.copyWith(height: 1.5),
+              ),
             ),
           ),
         ],
@@ -2734,147 +3724,17 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
 
   Future<void> _play(BuildContext context, WidgetRef ref) async {
     if (_starting) return;
-    final services = ref.read(deviceServicesProvider(reg));
-    final engine = services.playback;
-    if (!engine.isSupported) {
-      await showPlaybackUnsupportedDialog(context, subject: '録画の再生');
-      return;
-    }
-    if (title.res.isEmpty) {
-      showSnack(context, '再生可能なコンテンツがありません');
-      return;
-    }
-    final bool useMobile =
-        _useMobileChoice ?? ref.read(playbackQualityProvider);
-    final res = useMobile
-        ? (title.mobileRes ?? title.originalRes ?? title.res.first)
-        : (title.originalRes ?? title.mobileRes ?? title.res.first);
     setState(() => _starting = true);
     try {
-      // Resume (plan 86): a title the viewer stopped midway offers
-      // its recorded position. Ask before starting — beginning a
-      // session is the expensive step, and the choice belongs
-      // before it, not after.
-      var initialStart = resumeStartOf(title);
-      if (initialStart != null) {
-        final resume = await showResumeChoiceDialog(context, initialStart);
-        if (!context.mounted) return;
-        if (resume == null) return;
-        // Continuing opens a little before the recorded position:
-        // the context rewind of resumeRewind (plan 98 / 102).
-        initialStart = resume ? resumePlaybackStartOf(title) : null;
-      }
-      final detailMeta = _formatRecordedDetailMeta(title);
-      final detailBody = formatProgramDetailBody(
-        description: title.description,
-        longDescription: title.longDescription,
-      );
-      final container = ProviderScope.containerOf(context, listen: false);
-      await startPlaybackAndShowPlayer(
+      await launchRecordedTitlePlayback(
         context: context,
         ref: ref,
-        start: () => engine.startPlayback(
-          title,
-          res,
-          isChaseRecording: title.recordingFlag,
-          isRecordingStillActive: title.recordingFlag
-              ? buildNasneRecordingActiveChecker(services.metadata, title.id)
-              : null,
-        ),
-        buildPlayer: (session) => _buildRecordedPlayerScreen(
-          container: container,
-          reg: reg,
-          engine: engine,
-          title: title,
-          session: session,
-          useMobile: useMobile,
-          initialStart: initialStart,
-          detailMeta: detailMeta,
-          detailBody: detailBody,
-        ),
-        unsupportedSubject: '録画の再生',
+        reg: reg,
+        title: title,
+        useMobileOverride: _useMobileChoice,
       );
     } finally {
       if (mounted) setState(() => _starting = false);
     }
-  }
-}
-
-sealed class _TitleListEntry {
-  const _TitleListEntry();
-}
-
-final class _FolderTitleEntry extends _TitleListEntry {
-  const _FolderTitleEntry(this.group);
-  final TitleGroup group;
-}
-
-final class _ItemTitleEntry extends _TitleListEntry {
-  const _ItemTitleEntry(this.title, {this.indented = false});
-  final RecordedTitle title;
-  final bool indented;
-}
-
-class _TitleGroupTile extends StatelessWidget {
-  const _TitleGroupTile({
-    super.key,
-    required this.group,
-    required this.expanded,
-    required this.onTap,
-  });
-
-  final TitleGroup group;
-  final bool expanded;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final earliest = group.earliestStart;
-    final latest = group.latestStart;
-    final String? dateRange;
-    if (earliest != null && latest != null) {
-      final earliestText = formatDateJst(earliest);
-      final latestText = formatDateJst(latest);
-      dateRange = earliestText == latestText
-          ? earliestText
-          : '$earliestText 〜 $latestText';
-    } else {
-      dateRange = null;
-    }
-
-    return ListTile(
-      leading: SizedBox(
-        width: 48,
-        height: 36,
-        child: Center(
-          child: Icon(
-            expanded ? Icons.folder_open : Icons.folder,
-            color: colorScheme.primary,
-          ),
-        ),
-      ),
-      title: Text(group.label, maxLines: 2, overflow: TextOverflow.ellipsis),
-      subtitle: dateRange != null ? Text(dateRange) : null,
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (group.allProtected)
-            const Padding(
-              padding: EdgeInsets.only(right: 4),
-              child: Icon(Icons.lock, size: 16),
-            ),
-          if (group.hasUnwatched)
-            const Padding(
-              padding: EdgeInsets.only(right: 6),
-              child: Icon(Icons.fiber_new, size: 18),
-            ),
-          Text('全 ${group.titles.length} 本'),
-          const SizedBox(width: 4),
-          Icon(expanded ? Icons.expand_less : Icons.expand_more),
-        ],
-      ),
-      onTap: onTap,
-    );
   }
 }

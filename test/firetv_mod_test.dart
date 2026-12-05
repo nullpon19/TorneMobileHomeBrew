@@ -25,6 +25,7 @@ import 'package:tmhb/core/core.dart';
 import 'package:tmhb/core/dtcp/arib_ts_caption_tap.dart';
 import 'package:tmhb/main.dart';
 import 'package:tmhb/ui/app_shell.dart';
+import 'package:tmhb/ui/app_typography.dart';
 import 'package:tmhb/ui/channel_badge.dart';
 import 'package:tmhb/ui/dtcp_credential_screen.dart';
 import 'package:tmhb/ui/epg_screen.dart';
@@ -8766,7 +8767,7 @@ void main() {
 
           final shellCtx = tester.element(find.byType(AppShell));
           final bodyStyle = Theme.of(shellCtx).textTheme.bodyMedium!;
-          expect(bodyStyle.fontFamily, 'GoogleSans');
+          expect(bodyStyle.fontFamily, appBaseFontFamily);
           expect(bodyStyle.fontFamilyFallback, contains('LINESeedJP'));
           expect(tester.takeException(), isNull);
         },
@@ -13552,6 +13553,308 @@ void main() {
       expect(container.read(autoPlayNextEpisodeProvider), isTrue);
       await container.read(autoPlayNextEpisodeProvider.notifier).set(false);
       expect(await kv.read('firetv_auto_play_next_episode'), 'false');
+    });
+  });
+
+  group('Phase 42: mode-scoped typography roles, EPG cells & Schedules/Titles layouts', () {
+    testWidgets('typography helpers enforce Classic (GoogleSans+LINESeedJP) by default and torne fonts when enabled', (
+      tester,
+    ) async {
+      addTearDown(() => setAppTorneTypography(false));
+      setAppTorneTypography(false);
+
+      expect(appBaseFontFamily, 'GoogleSans');
+      expect(appBaseFontFallback, contains('LINESeedJP'));
+
+      final classicTitleStyle = appProgramTitleTextStyle(
+        const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+      );
+      expect(classicTitleStyle.fontFamily, 'GoogleSans');
+      expect(classicTitleStyle.fontFamilyFallback, contains('LINESeedJP'));
+      expect(classicTitleStyle.fontWeight, FontWeight.w700);
+
+      final classicNumStyle = appChannelNumberTextStyle();
+      expect(classicNumStyle.fontFamily, 'GoogleSans');
+      expect(classicNumStyle.fontFamilyFallback, contains('LINESeedJP'));
+      expect(classicNumStyle.fontWeight, FontWeight.w700);
+
+      final classicHeadingStyle = appDetailHeadingTextStyle(
+        const TextStyle(fontWeight: FontWeight.w700),
+      );
+      expect(classicHeadingStyle.fontFamily, 'GoogleSans');
+      expect(classicHeadingStyle.fontFamilyFallback, contains('LINESeedJP'));
+
+      for (final s in [
+        appDateTimeTextStyle(),
+        appCountTextStyle(),
+        appDetailBodyTextStyle(),
+      ]) {
+        expect(s.fontFamily, 'GoogleSans');
+        expect(s.fontFamilyFallback, contains('LINESeedJP'));
+      }
+
+      setAppTorneTypography(true);
+
+      final titleStyle = appProgramTitleTextStyle(
+        const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+      );
+      expect(titleStyle.fontFamily, 'LogoTypeGothic');
+      expect(titleStyle.fontWeight, FontWeight.w400);
+
+      final numStyle = appChannelNumberTextStyle();
+      expect(numStyle.fontFamily, 'GoogleSans');
+      expect(numStyle.fontWeight, FontWeight.w700);
+      expect(numStyle.fontFamilyFallback, contains('KosugiMaru'));
+      expect(numStyle.fontFeatures, contains(const FontFeature.tabularFigures()));
+
+      final headingStyle = appDetailHeadingTextStyle(
+        const TextStyle(fontWeight: FontWeight.w700),
+      );
+      expect(headingStyle.fontFamily, 'GoogleSans');
+      expect(headingStyle.fontFamilyFallback, contains('KosugiMaru'));
+      expect(headingStyle.fontWeight, FontWeight.w400);
+
+      final dtStyle = appDateTimeTextStyle();
+      final cntStyle = appCountTextStyle();
+      final bodyStyle = appDetailBodyTextStyle();
+      for (final s in [dtStyle, cntStyle, bodyStyle]) {
+        expect(s.fontFamily, 'GoogleSans');
+        expect(s.fontFamilyFallback, contains('KosugiMaru'));
+      }
+
+      BuildContext? scopedCtx;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(
+            fontFamily: appBaseFontFamily,
+            fontFamilyFallback: appBaseFontFallback,
+          ),
+          home: Scaffold(
+            body: Column(
+              children: [
+                const EpgInlineTitleBadge(kind: EpgInlineBadgeKind.shin),
+                const EpgAttributeMiniBadge(label: '字'),
+                const BroadcastTitleLine(rawTitle: '[終]サンプル番組[字]'),
+                AppGothicScope(
+                  child: Builder(
+                    builder: (ctx) {
+                      scopedCtx = ctx;
+                      return const Text('設定項目');
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final attrText = tester.widget<Text>(find.text('字').first);
+      expect(attrText.style?.fontFamily, 'GoogleSans');
+      expect(attrText.style?.fontFamilyFallback, contains('LINESeedJP'));
+
+      final shinText = tester.widget<Text>(find.text('新'));
+      expect(shinText.style?.fontFamily, 'GoogleSans');
+      expect(shinText.style?.fontFamilyFallback, contains('LINESeedJP'));
+
+      final richTitle = tester.widget<RichText>(
+        find.byWidgetPredicate(
+          (w) => w is RichText && w.text.toPlainText().contains('サンプル番組'),
+        ),
+      );
+      expect(richTitle.text.style?.fontFamily, 'LogoTypeGothic');
+      expect(richTitle.text.style?.fontWeight, FontWeight.w400);
+
+      final scopedBody = Theme.of(scopedCtx!).textTheme.bodyMedium!;
+      expect(scopedBody.fontFamily, 'GoogleSans');
+      expect(scopedBody.fontFamilyFallback, contains('LINESeedJP'));
+    });
+
+    testWidgets('SchedulesScreen shows inline channel logo, bold 001, Regular LogoTypeGothic title, DR pill, and rounded time in torne mode', (
+      tester,
+    ) async {
+      addTearDown(() => setAppTorneTypography(false));
+      const reg = RegisteredNasne(
+        host: '192.0.2.55',
+        udn: 'uuid:sched-logo',
+        friendlyName: 'nasne-sched',
+        macAddr: '00:11:22:33:44:55',
+      );
+      const ch = Channel(
+        broadcastingType: 2,
+        networkId: 30848,
+        transportStreamId: 1,
+        serviceId: 56832,
+        serviceType: 1,
+        channelNumber: 1,
+        serviceName: 'ＮＨＫ総合１',
+      );
+      final sched = RecordSchedule(
+        id: 's1',
+        start: DateTime.parse('2026-12-06T21:00:00+09:00'),
+        durationSeconds: 3600,
+        conditionId: '1',
+        channel: const ScheduleChannel(
+          broadcastingType: 2,
+          channelType: 2,
+          serviceId: 56832,
+        ),
+        desiredQualityMode: 100,
+        desiredMatchingId: 'm1',
+        reservationCreatorId: '2000',
+        priorityFlag: 1,
+        recordDestinationId: 'HDD',
+        title: '[新][字]サンプル予約番組',
+      );
+      final logoPng = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+      );
+      final kv = InMemoryKeyValueStore();
+      await kv.write(AppUiStyleNotifier.storageKey, 'true');
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            keyValueStoreProvider.overrideWithValue(kv),
+            registrationStoreProvider.overrideWithValue(
+              InMemoryRegistrationStore(const [reg]),
+            ),
+            schedulesProvider.overrideWith((ref, r) async => [sched]),
+            recNgProvider.overrideWith((ref, r) async => const <RecNgItem>[]),
+            channelsProvider.overrideWith((ref, r) async => const [ch]),
+            channelLogosProvider.overrideWith(
+              (ref, r) async => {56832: logoPng},
+            ),
+          ],
+          child: MaterialApp(
+            theme: ThemeData(
+              fontFamily: appBaseFontFamily,
+              fontFamilyFallback: appBaseFontFallback,
+            ),
+            home: const SchedulesScreen(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(ListTile), findsOneWidget);
+      expect(find.byType(ChannelLogoPlate), findsOneWidget);
+      final chNumText = tester.widget<Text>(find.text('001'));
+      expect(chNumText.style?.fontFamily, 'GoogleSans');
+      expect(chNumText.style?.fontWeight, FontWeight.w700);
+      expect(find.text('DR'), findsOneWidget);
+      expect(find.byType(EpgInlineTitleBadge), findsOneWidget);
+      expect(find.byType(EpgAttributeMiniBadge), findsOneWidget);
+      expect(find.textContaining('サンプル予約番組', findRichText: true), findsOneWidget);
+
+      final timeText = tester.widget<Text>(find.textContaining('2026/12/06'));
+      expect(timeText.style?.fontFamily, 'GoogleSans');
+      expect(timeText.style?.fontFamilyFallback, contains('KosugiMaru'));
+    });
+
+    testWidgets('EpgScreen cell renders minute pill, Regular LogoTypeGothic title, inline badges, and rounded excerpt without overflow in torne mode', (
+      tester,
+    ) async {
+      addTearDown(() => setAppTorneTypography(false));
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      const reg = RegisteredNasne(
+        host: '192.0.2.56',
+        udn: 'uuid:epg-torne-cell',
+        friendlyName: 'nasne-epg',
+        macAddr: '00:11:22:33:44:55',
+      );
+      const ch = Channel(
+        broadcastingType: 2,
+        networkId: 30848,
+        transportStreamId: 1,
+        serviceId: 56832,
+        serviceType: 1,
+        channelNumber: 1,
+        serviceName: 'ＮＨＫ総合１',
+      );
+      final nowJst = DateTime.now().toUtc().add(const Duration(hours: 9));
+      final longStart = DateTime.utc(
+        nowJst.year,
+        nowJst.month,
+        nowJst.day,
+        nowJst.hour,
+        5,
+      ).subtract(const Duration(hours: 9));
+      final shortStart = nowJst.hour < 23
+          ? longStart.add(const Duration(minutes: 60))
+          : longStart.subtract(const Duration(minutes: 10));
+      final guide = EpgGuide(
+        broadcastingType: 2,
+        services: [
+          EpgServiceGuide(
+            channel: ch,
+            events: [
+              EpgEvent(
+                eventId: 501,
+                start: longStart,
+                duration: const Duration(minutes: 55),
+                title: 'トルネ風テスト番組[字][解]',
+                shortText: '丸ゴシックで表示される番組概要テキスト',
+                genreLevel1: 0,
+              ),
+              EpgEvent(
+                eventId: 502,
+                start: shortStart,
+                duration: const Duration(minutes: 5),
+                title: '極短枠ニュース[字]',
+                shortText: '5分枠では概要がはみ出さないこと',
+                genreLevel1: 0,
+              ),
+            ],
+          ),
+        ],
+      );
+      final kv = InMemoryKeyValueStore();
+      await kv.write(AppUiStyleNotifier.storageKey, 'true');
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            registrationStoreProvider.overrideWithValue(
+              InMemoryRegistrationStore(const [reg]),
+            ),
+            keyValueStoreProvider.overrideWithValue(kv),
+            epgGuideProvider.overrideWith((ref, r) async => guide),
+            schedulesProvider.overrideWith((ref, r) async => const []),
+            channelLogosProvider.overrideWith(
+              (ref, r) async => const <int, List<int>>{},
+            ),
+          ],
+          child: MaterialApp(
+            theme: ThemeData(
+              fontFamily: appBaseFontFamily,
+              fontFamilyFallback: appBaseFontFallback,
+            ),
+            home: const EpgScreen(),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('05'), findsWidgets);
+      expect(find.textContaining('トルネ風テスト番組', findRichText: true), findsOneWidget);
+      final titleRich = tester.widget<RichText>(
+        find.byWidgetPredicate(
+          (w) => w is RichText && w.text.toPlainText().contains('トルネ風テスト番組'),
+        ),
+      );
+      expect(titleRich.text.style?.fontFamily, 'LogoTypeGothic');
+      expect(titleRich.text.style?.fontWeight, FontWeight.w400);
+
+      final excerptText = tester.widget<Text>(find.text('丸ゴシックで表示される番組概要テキスト'));
+      expect(excerptText.style?.fontFamily, 'GoogleSans');
+      expect(excerptText.style?.fontFamilyFallback, contains('KosugiMaru'));
     });
   });
 }

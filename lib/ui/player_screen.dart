@@ -188,6 +188,7 @@ import '../app/mpv_compat.dart';
 import '../app/pip_controller.dart';
 import '../app/playback_event_ring_log.dart';
 import '../app/ui_control_mode.dart';
+import 'app_typography.dart';
 import 'channel_badge.dart';
 import '../app/providers.dart';
 import '../core/core.dart';
@@ -1215,13 +1216,17 @@ class LiveChannelSwitchPreviewCard extends StatelessWidget {
                                                         if (timeRange != null)
                                                           Text(
                                                             timeRange,
-                                                            style: TextStyle(
-                                                              color: metaColor,
-                                                              fontSize:
-                                                                  compactCard
-                                                                  ? 10
-                                                                  : 12,
-                                                            ),
+                                                            style:
+                                                                appDateTimeTextStyle(
+                                                                  TextStyle(
+                                                                    color:
+                                                                        metaColor,
+                                                                    fontSize:
+                                                                        compactCard
+                                                                        ? 10
+                                                                        : 12,
+                                                                  ),
+                                                                ),
                                                           ),
                                                         for (final tag
                                                             in attrBadges)
@@ -1410,11 +1415,8 @@ class LiveSwitchingChannelOverlay extends StatelessWidget {
                   if (hasNumber) ...[
                     Text(
                       meta.channelNumber!.trim(),
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
-                        fontFeatures: [FontFeature.tabularFigures()],
+                      style: appChannelNumberTextStyle(
+                        const TextStyle(color: Colors.white, fontSize: 15),
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -1424,10 +1426,8 @@ class LiveSwitchingChannelOverlay extends StatelessWidget {
                       meta.channelName,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 14,
-                        fontWeight: FontWeight.w500,
+                      style: appChannelNameTextStyle(
+                        const TextStyle(color: Colors.white, fontSize: 14),
                       ),
                     ),
                   ),
@@ -1440,7 +1440,6 @@ class LiveSwitchingChannelOverlay extends StatelessWidget {
                   style: TextStyle(
                     color: Colors.white,
                     fontSize: compact ? 18 : 21,
-                    fontWeight: FontWeight.w600,
                     height: 1.3,
                   ),
                   maxLines: 2,
@@ -1454,10 +1453,11 @@ class LiveSwitchingChannelOverlay extends StatelessWidget {
                 Text(
                   meta.timeRangeWithDuration!,
                   textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    color: Colors.white70,
-                    fontSize: 13,
-                    fontFeatures: [FontFeature.tabularFigures()],
+                  style: appDateTimeTextStyle(
+                    const TextStyle(
+                      color: Colors.white70,
+                      fontSize: 13,
+                    ),
                   ),
                 ),
               ],
@@ -2411,6 +2411,7 @@ class PlayerOsdClockOverlay extends StatelessWidget {
       formatTimeJst(now),
       style: TextStyle(
         fontFamily: 'GoogleSans',
+        fontFamilyFallback: appRoundedFontFallback,
         color: Colors.white,
         fontSize: fontSize,
         fontWeight: FontWeight.w500,
@@ -2617,10 +2618,11 @@ class LiveProgramProgressBar extends StatelessWidget {
                 state.rewindableSeconds >= 2
                     ? '戻れる範囲: 最大 -${_formatOverlaySeconds(state.rewindableSeconds)}'
                     : '戻れる範囲: キャッシュ蓄積中',
-                style: const TextStyle(
-                  color: Colors.white70,
-                  fontSize: 12,
-                  fontFeatures: [FontFeature.tabularFigures()],
+                style: appDateTimeTextStyle(
+                  const TextStyle(
+                    color: Colors.white70,
+                    fontSize: 12,
+                  ),
                 ),
               ),
               const Spacer(),
@@ -2637,11 +2639,12 @@ class LiveProgramProgressBar extends StatelessWidget {
                 state.lagSeconds <= 1
                     ? '現在位置 (LIVE)'
                     : '現在位置から -${_formatOverlaySeconds(state.lagSeconds)}',
-                style: TextStyle(
-                  color: state.lagSeconds <= 1 ? Colors.redAccent : Colors.white,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  fontFeatures: const [FontFeature.tabularFigures()],
+                style: appDateTimeTextStyle(
+                  TextStyle(
+                    color: state.lagSeconds <= 1 ? Colors.redAccent : Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ],
@@ -2709,17 +2712,17 @@ class LiveOsdProgramSection extends StatelessWidget {
             style: const TextStyle(
               color: Colors.white,
               fontSize: 15,
-              fontWeight: FontWeight.w600,
             ),
           ),
           if (timeRangeLabel != null) ...[
             const SizedBox(height: 3),
             Text(
               timeRangeLabel,
-              style: const TextStyle(
-                color: Colors.white70,
-                fontSize: 12,
-                fontFeatures: [FontFeature.tabularFigures()],
+              style: appDateTimeTextStyle(
+                const TextStyle(
+                  color: Colors.white70,
+                  fontSize: 12,
+                ),
               ),
             ),
           ],
@@ -2735,7 +2738,6 @@ class LiveOsdProgramSection extends StatelessWidget {
                   style: const TextStyle(
                     color: Colors.white,
                     fontSize: 15,
-                    fontWeight: FontWeight.w600,
                   ),
                 ),
               ),
@@ -2743,10 +2745,11 @@ class LiveOsdProgramSection extends StatelessWidget {
                 const SizedBox(width: 12),
                 Text(
                   timeRangeLabel,
-                  style: const TextStyle(
-                    color: Colors.white70,
-                    fontSize: 13,
-                    fontFeatures: [FontFeature.tabularFigures()],
+                  style: appDateTimeTextStyle(
+                    const TextStyle(
+                      color: Colors.white70,
+                      fontSize: 13,
+                    ),
                   ),
                 ),
               ],
@@ -2792,10 +2795,11 @@ class LiveOsdProgramSection extends StatelessWidget {
               if (info.nextTimeRange != null) ...[
                 Text(
                   info.nextTimeRange!,
-                  style: const TextStyle(
-                    color: Colors.white70,
-                    fontSize: 12,
-                    fontFeatures: [FontFeature.tabularFigures()],
+                  style: appDateTimeTextStyle(
+                    const TextStyle(
+                      color: Colors.white70,
+                      fontSize: 12,
+                    ),
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -2852,17 +2856,17 @@ class RecordedOsdProgramSection extends StatelessWidget {
             style: const TextStyle(
               color: Colors.white,
               fontSize: 15,
-              fontWeight: FontWeight.w600,
             ),
           ),
           if (hasRange) ...[
             const SizedBox(height: 3),
             Text(
               broadcastTimeRange!,
-              style: const TextStyle(
-                color: Colors.white70,
-                fontSize: 12,
-                fontFeatures: [FontFeature.tabularFigures()],
+              style: appDateTimeTextStyle(
+                const TextStyle(
+                  color: Colors.white70,
+                  fontSize: 12,
+                ),
               ),
             ),
           ],
@@ -2880,7 +2884,6 @@ class RecordedOsdProgramSection extends StatelessWidget {
             style: const TextStyle(
               color: Colors.white,
               fontSize: 15,
-              fontWeight: FontWeight.w600,
             ),
           ),
         ),
@@ -2888,10 +2891,11 @@ class RecordedOsdProgramSection extends StatelessWidget {
           const SizedBox(width: 12),
           Text(
             broadcastTimeRange!,
-            style: const TextStyle(
-              color: Colors.white70,
-              fontSize: 13,
-              fontFeatures: [FontFeature.tabularFigures()],
+            style: appDateTimeTextStyle(
+              const TextStyle(
+                color: Colors.white70,
+                fontSize: 13,
+              ),
             ),
           ),
         ],
@@ -3350,7 +3354,6 @@ class ProgramDetailOverlayPanel extends StatelessWidget {
                             style: const TextStyle(
                               color: Colors.white,
                               fontSize: 17,
-                              fontWeight: FontWeight.bold,
                             ),
                           ),
                           if (meta != null && meta!.isNotEmpty) ...[
@@ -3359,9 +3362,11 @@ class ProgramDetailOverlayPanel extends StatelessWidget {
                               meta!,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: Colors.white70,
-                                fontSize: 12,
+                              style: appDateTimeTextStyle(
+                                const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12,
+                                ),
                               ),
                             ),
                           ],
@@ -3401,10 +3406,12 @@ class ProgramDetailOverlayPanel extends StatelessWidget {
                       padding: const EdgeInsets.only(right: 12),
                       child: Text(
                         body,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 15,
-                          height: 1.5,
+                        style: appDetailBodyTextStyle(
+                          const TextStyle(
+                            color: Colors.white,
+                            fontSize: 15,
+                            height: 1.5,
+                          ),
                         ),
                       ),
                     ),
@@ -7339,7 +7346,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             statusText,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(color: Colors.white70, fontSize: 12.5),
+            style: appDateTimeTextStyle(
+              const TextStyle(color: Colors.white70, fontSize: 12.5),
+            ),
           ),
         ),
         if (showMismatch) ...[
@@ -13716,12 +13725,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               const SizedBox(height: 16),
               const Divider(color: Colors.white24),
               const SizedBox(height: 8),
-              const Text(
+              Text(
                 '番組詳細',
-                style: TextStyle(
-                  color: Colors.white70,
-                  fontSize: 12,
-                  fontWeight: FontWeight.bold,
+                style: appDetailHeadingTextStyle(
+                  const TextStyle(color: Colors.white70, fontSize: 12),
                 ),
               ),
               const SizedBox(height: 6),
@@ -13729,9 +13736,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   portraitDetail.meta!.trim().isNotEmpty) ...[
                 Text(
                   portraitDetail.meta!,
-                  style: const TextStyle(
-                    color: Colors.white60,
-                    fontSize: 12,
+                  style: appDateTimeTextStyle(
+                    const TextStyle(
+                      color: Colors.white60,
+                      fontSize: 12,
+                    ),
                   ),
                 ),
                 const SizedBox(height: 8),
@@ -13739,10 +13748,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               if (portraitDetail.hasBody)
                 Text(
                   portraitDetail.body!,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 14,
-                    height: 1.5,
+                  style: appDetailBodyTextStyle(
+                    const TextStyle(
+                      color: Colors.white,
+                      fontSize: 14,
+                      height: 1.5,
+                    ),
                   ),
                 )
               else
@@ -13928,10 +13939,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   const SizedBox(width: 6),
                   Text(
                     '次のエピソード（あと $remainingSeconds秒）',
-                    style: const TextStyle(
-                      color: Colors.lightBlueAccent,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w700,
+                    style: appDateTimeTextStyle(
+                      const TextStyle(
+                        color: Colors.lightBlueAccent,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
                   ),
                 ],
@@ -14023,10 +14036,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               const SizedBox(width: 5),
               Text(
                 label,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
+                style: appDateTimeTextStyle(
+                  const TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ],
@@ -14399,17 +14414,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   dur > Duration.zero
                       ? '${_formatClock(clampedPos)} / ${_formatClock(dur)}'
                       : _formatClock(clampedPos),
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
+                  style: appDateTimeTextStyle(
+                    const TextStyle(
+                      color: Colors.white,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
                 const Spacer(),
                 if (dur > Duration.zero)
                   Text(
                     '残り -${_formatClock(remaining)}',
-                    style: const TextStyle(color: Colors.white70, fontSize: 13),
+                    style: appDateTimeTextStyle(
+                      const TextStyle(color: Colors.white70, fontSize: 13),
+                    ),
                   ),
               ],
             ),
@@ -14580,10 +14599,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                       liveInfo!.remainingMinutes != null
                           ? '${liveInfo.currentTimeRange}（残り ${liveInfo.remainingMinutes}分）'
                           : liveInfo.currentTimeRange!,
-                      style: const TextStyle(
-                        color: Colors.white70,
-                        fontSize: 13,
-                        fontFeatures: [FontFeature.tabularFigures()],
+                      style: appDateTimeTextStyle(
+                        const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 13,
+                        ),
                       ),
                     ),
                   ],
@@ -15730,9 +15750,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         const SizedBox(height: 2),
         Text(
           countdownText,
-          style: const TextStyle(
-            color: Colors.amberAccent,
-            fontSize: 13,
+          style: appDateTimeTextStyle(
+            const TextStyle(
+              color: Colors.amberAccent,
+              fontSize: 13,
+            ),
           ),
         ),
         if (_interruptDetail != null)

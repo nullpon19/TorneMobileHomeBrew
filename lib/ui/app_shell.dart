@@ -11,12 +11,15 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../app/nasne_health_monitor_controller.dart';
 import '../app/providers.dart';
 import '../app/state.dart';
 import '../core/core.dart';
+import 'antenna_monitor_screen.dart';
 import 'epg_screen.dart';
 import 'home_screen.dart';
 import 'live_screen.dart';
+import 'nasne_monitor_settings_screen.dart';
 import 'schedules_screen.dart';
 import 'settings_screen.dart';
 import 'tailscale_guard.dart';
@@ -93,7 +96,8 @@ class AppShell extends ConsumerStatefulWidget {
 
 }
 
-class _AppShellState extends ConsumerState<AppShell> {
+class _AppShellState extends ConsumerState<AppShell>
+    with WidgetsBindingObserver {
   static const _destinations = AppShell._destinations;
   static const int _assistantTapThreshold = 5;
   static const Duration _assistantTapWindow = Duration(milliseconds: 2500);
@@ -103,6 +107,8 @@ class _AppShellState extends ConsumerState<AppShell> {
   final Set<int> _mountedTabs = <int>{};
   int _homeTapCount = 0;
   Timer? _homeTapResetTimer;
+  int _settingsTapCount = 0;
+  Timer? _settingsTapResetTimer;
   final FocusNode _railFocusNode = FocusNode(debugLabel: 'appShellRail');
   final FocusNode _rightPaneFocusNode = FocusNode(
     debugLabel: 'appShellRightPane',
@@ -115,6 +121,7 @@ class _AppShellState extends ConsumerState<AppShell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _initialTab = ref.read(tabIndexProvider);
     _mountedTabs.add(_initialTab);
     _railFocusNode.addListener(_handleRailFocusChange);
@@ -123,6 +130,8 @@ class _AppShellState extends ConsumerState<AppShell> {
       unawaited(
         cleanupPendingChaseRecordings(ProviderScope.containerOf(context)),
       );
+      ref.read(nasneHealthMonitorProvider);
+      unawaited(_checkPendingMonitorLaunchRoute());
       if (!ref.read(uiControlModeProvider).isTv) return;
       if (_railFocusNode.context != null && !_railFocusNode.hasFocus) {
         _focusSelectedRailDestination(ref.read(tabIndexProvider));
@@ -131,8 +140,40 @@ class _AppShellState extends ConsumerState<AppShell> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(ref.read(nasneHealthMonitorProvider.notifier).refreshFromDisk());
+      unawaited(_checkPendingMonitorLaunchRoute());
+    }
+  }
+
+  Future<void> _checkPendingMonitorLaunchRoute() async {
+    final route = await ref
+        .read(nasneHealthMonitorBridgeProvider)
+        .consumePendingLaunchRoute();
+    if (!mounted || route == null) return;
+    if (route == 'health_monitor') {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => const NasneMonitorSettingsScreen(),
+        ),
+      );
+      return;
+    }
+    if (route == 'antenna_monitor') {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => const AntennaMonitorScreen(),
+        ),
+      );
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _homeTapResetTimer?.cancel();
+    _settingsTapResetTimer?.cancel();
     _railFocusNode.removeListener(_handleRailFocusChange);
     _railFocusNode.dispose();
     _rightPaneFocusNode.dispose();
@@ -317,6 +358,46 @@ class _AppShellState extends ConsumerState<AppShell> {
     _homeTapCount = 0;
   }
 
+  void _resetSettingsTapCounter() {
+    _settingsTapResetTimer?.cancel();
+    _settingsTapResetTimer = null;
+    _settingsTapCount = 0;
+  }
+
+  Future<void> _toggleTorneUiStyle() async {
+    final next = await ref
+        .read(appUiStyleProvider.notifier)
+        .toggleFromEasterEgg();
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.clearSnackBars();
+    messenger?.showSnackBar(
+      SnackBar(
+        content: Text(
+          next.isTorne
+              ? 't○rne風 UI に切り替えました'
+              : 'クラシック UI に戻しました',
+        ),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  void _recordSettingsReselectTap() {
+    _settingsTapResetTimer?.cancel();
+    _settingsTapCount++;
+    if (_settingsTapCount >= _assistantTapThreshold) {
+      _settingsTapCount = 0;
+      _settingsTapResetTimer = null;
+      unawaited(_toggleTorneUiStyle());
+      return;
+    }
+    _settingsTapResetTimer = Timer(_assistantTapWindow, () {
+      _settingsTapCount = 0;
+      _settingsTapResetTimer = null;
+    });
+  }
+
   void _recordHomeReselectTap() {
     _homeTapResetTimer?.cancel();
     _homeTapCount++;
@@ -342,6 +423,7 @@ class _AppShellState extends ConsumerState<AppShell> {
     final tab = ref.watch(tabIndexProvider);
     _mountedTabs.add(tab);
     final uiMode = ref.watch(uiControlModeProvider);
+    final torneStyle = ref.watch(appUiStyleProvider).isTorne;
     final showTailscaleButton =
         ref.watch(tailscaleInstalledProvider).value ?? false;
     ref.listen<AsyncValue<List<RegisteredNasne>>>(
@@ -364,11 +446,21 @@ class _AppShellState extends ConsumerState<AppShell> {
       final prevTab = ref.read(tabIndexProvider);
       final isHomeReselect = prevTab == AppTabs.home && index == AppTabs.home;
       if (isHomeReselect) {
+        _resetSettingsTapCounter();
         _recordHomeReselectTap();
         // Keep TV rail focus on Home during rapid taps; ArrowRight enters pane.
         return;
       }
+      final isSettingsReselect =
+          prevTab == AppTabs.settings && index == AppTabs.settings;
+      if (isSettingsReselect) {
+        _resetHomeTapCounter();
+        _recordSettingsReselectTap();
+        // Keep TV rail focus on Settings during rapid taps; ArrowRight enters pane.
+        return;
+      }
       _resetHomeTapCounter();
+      _resetSettingsTapCounter();
       if (index == _initialTab) {
         _userMovedIntoInitialPane = true;
       }
@@ -411,7 +503,12 @@ class _AppShellState extends ConsumerState<AppShell> {
                   ExcludeFocus(
                     excluding: i != tab,
                     child: _mountedTabs.contains(i)
-                        ? screens[i]
+                        ? _TabEntranceTransition(
+                            active: i == tab,
+                            animateOnFirstMount: i != _initialTab,
+                            torneStyle: torneStyle,
+                            child: screens[i],
+                          )
                         : const SizedBox.shrink(),
                   ),
               ],
@@ -833,5 +930,78 @@ class _ShellStartupPrefetcherState
       }
     }
     return widget.child;
+  }
+}
+
+class _TabEntranceTransition extends StatefulWidget {
+  const _TabEntranceTransition({
+    required this.active,
+    required this.animateOnFirstMount,
+    required this.torneStyle,
+    required this.child,
+  });
+
+  final bool active;
+  final bool animateOnFirstMount;
+  final bool torneStyle;
+  final Widget child;
+
+  @override
+  State<_TabEntranceTransition> createState() => _TabEntranceTransitionState();
+}
+
+class _TabEntranceTransitionState extends State<_TabEntranceTransition>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 140),
+  );
+  late final CurvedAnimation _curved = CurvedAnimation(
+    parent: _controller,
+    curve: const Cubic(0.22, 1.0, 0.36, 1.0),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.active && widget.animateOnFirstMount) {
+      unawaited(_controller.forward(from: 0.0));
+    } else {
+      _controller.value = 1.0;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _TabEntranceTransition oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) {
+      unawaited(_controller.forward(from: 0.0));
+    }
+  }
+
+  @override
+  void dispose() {
+    _curved.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _curved,
+      builder: (_, child) {
+        final t = _curved.value;
+        final opacity = widget.torneStyle ? t : (0.45 + 0.55 * t);
+        final scale = widget.torneStyle
+            ? (1.022 - 0.022 * t)
+            : (0.985 + 0.015 * t);
+        return Opacity(
+          opacity: opacity.clamp(0.0, 1.0),
+          child: Transform.scale(scale: scale, child: child),
+        );
+      },
+      child: widget.child,
+    );
   }
 }

@@ -13,6 +13,7 @@
 library;
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import '../endpoints.dart';
 import '../json_util.dart';
@@ -167,6 +168,50 @@ class AntennaProbeProgress {
   }
 }
 
+/// Physical RF signal conversions & professional broadcast reception thresholds.
+
+/// Converts nasne `/status/channelPhysicalInfoGet` `strength` (0.01 dBm units)
+/// to dBm (e.g. `-7533` -> `-75.33` dBm).
+double strengthToDbm(int strength) => strength / 100.0;
+
+/// Converts nasne `strength` (0.01 dBm units) to estimated dBμV in a 75-ohm
+/// TV/satellite coax system (`dBμV = dBm + 108.75`).
+double strengthToDbuv(int strength) => strengthToDbm(strength) + 108.75;
+
+/// Formats a Bit Error Rate into standard engineering exponential notation
+/// (e.g. `0.00E+0`, `2.21E-2`).
+String formatBerScientific(double ber) {
+  if (!ber.isFinite) return '-';
+  if (ber <= 0) return '0.00E+0';
+  return ber.toStringAsExponential(2).toUpperCase();
+}
+
+/// Industry-standard BER quality band (`<= 2.0E-4` healthy, `< 1.0E-3` caution,
+/// `>= 1.0E-3` poor/breakdown).
+enum BerQuality { good, caution, poor }
+
+BerQuality evaluateBerQuality(double ber) {
+  if (ber <= 2.0e-4) return BerQuality.good;
+  if (ber < 1.0e-3) return BerQuality.caution;
+  return BerQuality.poor;
+}
+
+/// Estimated RF input power band in 75-ohm dBμV.
+enum SignalPowerQuality { low, marginThin, optimal, high }
+
+SignalPowerQuality evaluateSignalPowerQuality({
+  required double dbuv,
+  required int broadcastingType,
+}) {
+  final minUsable = broadcastingType == 2 ? 34.0 : 48.0;
+  final recommendedMin = broadcastingType == 2 ? 47.0 : 50.0;
+  const maxRecommended = 81.0;
+  if (dbuv < minUsable) return SignalPowerQuality.low;
+  if (dbuv < recommendedMin) return SignalPowerQuality.marginThin;
+  if (dbuv > maxRecommended) return SignalPowerQuality.high;
+  return SignalPowerQuality.optimal;
+}
+
 /// One timestamped physical antenna reading for live time-series graphing.
 class AntennaSignalSample {
   const AntennaSignalSample({
@@ -182,6 +227,10 @@ class AntennaSignalSample {
   final int maxAntennaLevel;
   final double? ber;
   final int? strength;
+
+  double? get dbm => strength == null ? null : strengthToDbm(strength!);
+
+  double? get dbuv => strength == null ? null : strengthToDbuv(strength!);
 }
 
 /// Real-time tuner reception snapshot from `/status/channelPhysicalInfoGet`.
@@ -198,6 +247,8 @@ class AntennaMeasurement {
     this.maxBer,
     this.sampleCount = 1,
     this.levelSamples = const [],
+    this.minStrength,
+    this.maxStrength,
   });
 
   /// WebAPI broadcastingType: 2 = terrestrial (DTTB), 3 = BS, 4 = CS.
@@ -216,7 +267,7 @@ class AntennaMeasurement {
   /// severe corruption / demodulation breakdown).
   final double? ber;
 
-  /// Optional raw signal strength reported by nasne.
+  /// Optional raw signal strength reported by nasne (in 0.01 dBm units).
   final int? strength;
 
   /// Lowest level observed across multi-sample measurement (defaults to
@@ -236,6 +287,12 @@ class AntennaMeasurement {
   /// Sequence of antenna levels observed during probing.
   final List<int> levelSamples;
 
+  /// Minimum raw strength observed across the session.
+  final int? minStrength;
+
+  /// Maximum (peak) raw strength observed across the session.
+  final int? maxStrength;
+
   int get minLevel => minAntennaLevel ?? antennaLevel;
 
   int get maxLevel => maxMeasuredAntennaLevel ?? antennaLevel;
@@ -243,6 +300,44 @@ class AntennaMeasurement {
   double? get worstBer => maxBer ?? ber;
 
   int get levelSwing => maxLevel - minLevel;
+
+  double? get dbm => strength == null ? null : strengthToDbm(strength!);
+
+  double? get dbuv => strength == null ? null : strengthToDbuv(strength!);
+
+  double? get peakDbm {
+    final raw = maxStrength ?? strength;
+    return raw == null ? null : strengthToDbm(raw);
+  }
+
+  double? get peakDbuv {
+    final raw = maxStrength ?? strength;
+    return raw == null ? null : strengthToDbuv(raw);
+  }
+
+  int get deltaFromPeakLevel => antennaLevel - maxLevel;
+
+  double? get deltaFromPeakDbuv {
+    final cur = dbuv;
+    final peak = peakDbuv;
+    if (cur == null || peak == null) return null;
+    return cur - peak;
+  }
+
+  BerQuality? get berQuality =>
+      worstBer == null ? null : evaluateBerQuality(worstBer!);
+
+  BerQuality? get currentBerQuality =>
+      ber == null ? null : evaluateBerQuality(ber!);
+
+  SignalPowerQuality? get powerQuality {
+    final v = dbuv;
+    if (v == null) return null;
+    return evaluateSignalPowerQuality(
+      dbuv: v,
+      broadcastingType: broadcastingType,
+    );
+  }
 
   /// Healthy reception target floor (`45` for terrestrial, `35` for BS/CS).
   int get recommendedLevel => broadcastingType == 2 ? 45 : 35;
@@ -281,6 +376,37 @@ class AntennaMeasurement {
     final berLabel = hasRange ? '最大エラー率(BER)' : 'エラー率(BER)';
     return '$physicalChannelLabel・$levelText・$berLabel $berPct%';
   }
+}
+
+/// Builds a two-axis (RF power dBμV × signal quality/BER) diagnostic note for Pro mode.
+String buildProReceptionDiagnosticNote(AntennaMeasurement m) {
+  final power = m.powerQuality;
+  final bq = m.currentBerQuality ?? m.berQuality;
+  final dbuvText = m.dbuv == null ? null : '${m.dbuv!.toStringAsFixed(1)} dBμV';
+  final berText = m.ber == null ? null : formatBerScientific(m.ber!);
+  final rangeHint = m.broadcastingType == 2
+      ? '地デジ目安 47〜81 dBμV・BER 2.00E-4 以下'
+      : 'BS/CS目安 50〜81 dBμV・BER 2.00E-4 以下';
+
+  if (power != null) {
+    switch (power) {
+      case SignalPowerQuality.low:
+        return '電力低下（参考 $dbuvText）：信号の絶対量自体が不足しています。同軸ケーブルの減衰・分配器/分波器のロス・アンテナ向き・ブースター電源を確認してください（$rangeHint）。';
+      case SignalPowerQuality.high:
+        return '過入力の恐れ（参考 $dbuvText）：電波が強すぎてチューナーが飽和している可能性があります。ブースターの利得調整やアッテネーターの挿入を検討してください（$rangeHint）。';
+      case SignalPowerQuality.marginThin:
+      case SignalPowerQuality.optimal:
+        if (m.isPoorSignal || (bq != null && bq != BerQuality.good)) {
+          return '電力は適正範囲（参考 $dbuvText）ですが信号品質が低下しています${berText != null ? '（BER $berText）' : ''}。アンテナ角度の追い込み不足・反射波（マルチパス）・周辺ノイズ・過増幅による歪みを確認してください。';
+        }
+        return '電力（参考 $dbuvText）・信号品質ともに適正範囲で良好です（$rangeHint）。';
+    }
+  }
+
+  if (m.isPoorSignal) {
+    return '信号品質が低下しています${berText != null ? '（BER $berText）' : ''}。アンテナの向き・接続状態・天候の影響を確認してください。';
+  }
+  return '受信品質は安定しています${berText != null ? '（BER $berText）' : ''}。';
 }
 
 /// User-facing diagnosis result for a live playback failure or reception test.
@@ -424,6 +550,11 @@ class AntennaMonitorState {
     this.totalSampleCount = 0,
     this.diagnosis,
     this.stopReason,
+    this.startedAt,
+    this.autoStopDuration = const Duration(minutes: 5),
+    this.bsPowerSupplyEnabled,
+    this.nextScheduleWarning,
+    this.sessionMaxStrength,
   });
 
   final AntennaMonitorPhase phase;
@@ -437,6 +568,11 @@ class AntennaMonitorState {
   final int totalSampleCount;
   final LiveFailureDiagnosis? diagnosis;
   final String? stopReason;
+  final DateTime? startedAt;
+  final Duration autoStopDuration;
+  final bool? bsPowerSupplyEnabled;
+  final String? nextScheduleWarning;
+  final int? sessionMaxStrength;
 
   bool get isActive =>
       phase == AntennaMonitorPhase.checking ||
@@ -464,6 +600,7 @@ class AntennaMonitorState {
       maxBer: sessionWorstBer ?? latest.ber,
       sampleCount: totalSampleCount > 0 ? totalSampleCount : samples.length,
       levelSamples: [for (final s in samples) s.antennaLevel],
+      maxStrength: sessionMaxStrength ?? latest.strength,
     );
   }
 }
@@ -483,8 +620,10 @@ class AntennaSignalMonitor {
     this.settleDelay = const Duration(milliseconds: 900),
     this.pollInterval = const Duration(milliseconds: 1000),
     this.maxHistorySamples = 60,
-    this.autoStopDuration = const Duration(minutes: 5),
-  });
+    Duration autoStopDuration = const Duration(minutes: 5),
+    this.loadNextScheduleStart,
+    // ignore: prefer_initializing_formals
+  }) : _autoStopDuration = autoStopDuration;
 
   final WebApiTransport plain;
   final WebApiTransport authed;
@@ -496,7 +635,9 @@ class AntennaSignalMonitor {
   final Duration settleDelay;
   final Duration pollInterval;
   final int maxHistorySamples;
-  final Duration autoStopDuration;
+  Duration _autoStopDuration;
+  Duration get autoStopDuration => _autoStopDuration;
+  final Future<DateTime?> Function()? loadNextScheduleStart;
 
   static Future<void> _defaultDelay(Duration d) => Future<void>.delayed(d);
 
@@ -509,12 +650,74 @@ class AntennaSignalMonitor {
   Map<String, String>? _activePhysicalParams;
   Future<void>? _activeRunFuture;
   Future<void>? _stopInFlight;
+  bool _resetStatsRequested = false;
+  bool? _bsPowerSupplyEnabled;
+  String? _nextScheduleWarning;
+  bool _stage1HasNextSchedule = false;
 
   void _emit(AntennaMonitorState next) {
     _state = next;
     if (!_disposed) {
       onStateChanged?.call(next);
     }
+  }
+
+  /// Dynamically updates the auto-stop duration (`Duration.zero` = continuous).
+  void updateAutoStopDuration(Duration duration) {
+    _autoStopDuration = duration;
+    if (_disposed) return;
+    _emit(
+      AntennaMonitorState(
+        phase: _state.phase,
+        broadcastingType: _state.broadcastingType,
+        physicalChannelLabel: _state.physicalChannelLabel,
+        maxAntennaLevel: _state.maxAntennaLevel,
+        samples: _state.samples,
+        sessionMinLevel: _state.sessionMinLevel,
+        sessionMaxLevel: _state.sessionMaxLevel,
+        sessionWorstBer: _state.sessionWorstBer,
+        totalSampleCount: _state.totalSampleCount,
+        diagnosis: _state.diagnosis,
+        stopReason: _state.stopReason,
+        startedAt: _state.startedAt,
+        autoStopDuration: _autoStopDuration,
+        bsPowerSupplyEnabled: _state.bsPowerSupplyEnabled,
+        nextScheduleWarning: _state.nextScheduleWarning,
+        sessionMaxStrength: _state.sessionMaxStrength,
+      ),
+    );
+  }
+
+  /// Extends the active auto-stop timer by [delta] when timed mode is active.
+  void extendAutoStop(Duration delta) {
+    if (_autoStopDuration <= Duration.zero || delta <= Duration.zero) return;
+    updateAutoStopDuration(_autoStopDuration + delta);
+  }
+
+  /// Clears collected session statistics/peaks without stopping the tuner loop.
+  void resetStatistics() {
+    _resetStatsRequested = true;
+    if (_disposed) return;
+    _emit(
+      AntennaMonitorState(
+        phase: _state.phase,
+        broadcastingType: _state.broadcastingType,
+        physicalChannelLabel: _state.physicalChannelLabel,
+        maxAntennaLevel: _state.maxAntennaLevel,
+        samples: const [],
+        sessionMinLevel: null,
+        sessionMaxLevel: null,
+        sessionWorstBer: null,
+        totalSampleCount: 0,
+        diagnosis: null,
+        stopReason: _state.stopReason,
+        startedAt: _state.startedAt,
+        autoStopDuration: _autoStopDuration,
+        bsPowerSupplyEnabled: _state.bsPowerSupplyEnabled,
+        nextScheduleWarning: _state.nextScheduleWarning,
+        sessionMaxStrength: null,
+      ),
+    );
   }
 
   /// Resolves [channel] and starts continuous monitoring after Stage 1 safety
@@ -694,6 +897,11 @@ class AntennaSignalMonitor {
             totalSampleCount: _state.totalSampleCount,
             diagnosis: _state.diagnosis,
             stopReason: reason,
+            startedAt: _state.startedAt,
+            autoStopDuration: _autoStopDuration,
+            bsPowerSupplyEnabled: _state.bsPowerSupplyEnabled,
+            nextScheduleWarning: _state.nextScheduleWarning,
+            sessionMaxStrength: _state.sessionMaxStrength,
           ),
         );
       }
@@ -723,6 +931,11 @@ class AntennaSignalMonitor {
             totalSampleCount: _state.totalSampleCount,
             diagnosis: _state.diagnosis,
             stopReason: reason ?? _state.stopReason,
+            startedAt: _state.startedAt,
+            autoStopDuration: _autoStopDuration,
+            bsPowerSupplyEnabled: _state.bsPowerSupplyEnabled,
+            nextScheduleWarning: _state.nextScheduleWarning,
+            sessionMaxStrength: _state.sessionMaxStrength,
           ),
         );
       }
@@ -800,9 +1013,11 @@ class AntennaSignalMonitor {
       }
     }
 
+    _stage1HasNextSchedule = false;
     final timerInfo = boxStatus['tvTimerInfoStatus'];
     if (timerInfo is Map) {
-      final nowId = optString(timerInfo.cast<String, dynamic>(), 'nowId');
+      final timerMap = timerInfo.cast<String, dynamic>();
+      final nowId = optString(timerMap, 'nowId');
       if (nowId != null && nowId.trim().isNotEmpty) {
         return const LiveFailureDiagnosis(
           cause: LiveFailureCause.tunerBusy,
@@ -810,6 +1025,8 @@ class AntennaSignalMonitor {
           guidance: '現在 nasne のチューナーが録画に使用されています。録画終了後にお試しください。',
         );
       }
+      final nextId = optString(timerMap, 'nextId');
+      _stage1HasNextSchedule = nextId != null && nextId.trim().isNotEmpty;
     }
 
     var activeClients = 0;
@@ -831,6 +1048,49 @@ class AntennaSignalMonitor {
     return null;
   }
 
+  Future<bool> _checkUpcomingScheduleStop() async {
+    final loader = loadNextScheduleStart;
+    if (loader == null) {
+      _nextScheduleWarning = null;
+      return false;
+    }
+    try {
+      final nextStart = await loader().timeout(const Duration(seconds: 3));
+      if (nextStart == null) {
+        _nextScheduleWarning = null;
+        return false;
+      }
+      final diff = nextStart.difference(now());
+      if (diff <= const Duration(minutes: 1) &&
+          diff >= const Duration(seconds: -30)) {
+        _nextScheduleWarning = 'まもなく録画予約が開始されます';
+        return true;
+      }
+      if (diff <= const Duration(minutes: 3) && diff > const Duration(minutes: 1)) {
+        final mins = math.max(1, diff.inMinutes);
+        _nextScheduleWarning = 'まもなく（約$mins分後）録画予約が開始されます';
+      } else {
+        _nextScheduleWarning = null;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  Future<bool?> _probeBsPowerSupply(int broadcastingType) async {
+    if (broadcastingType != 3 && broadcastingType != 4) return null;
+    try {
+      final res = await plain.getJson(
+        WebApiEndpoints.bsPowerSupplyGet,
+        timeoutOverride: const Duration(seconds: 2),
+        maxAttempts: 1,
+      );
+      final enable = optInt(res, 'enable');
+      if (enable == 1) return true;
+      if (enable == 0) return false;
+    } catch (_) {}
+    return null;
+  }
+
   Future<void> _startPhysicalLoop({
     required int gen,
     required int broadcastingType,
@@ -846,7 +1106,39 @@ class AntennaSignalMonitor {
     final maxScale = broadcastingType == 2 ? 80 : 60;
     final label = formatPhysicalChannelLabel(broadcastingType, physicalValue);
 
+    _bsPowerSupplyEnabled = null;
+    _nextScheduleWarning = null;
+    _resetStatsRequested = false;
+
+    final bsPowerFuture = _probeBsPowerSupply(broadcastingType);
+    final scheduleStopFuture = (_stage1HasNextSchedule || loadNextScheduleStart != null)
+        ? _checkUpcomingScheduleStop()
+        : Future<bool>.value(false);
+
     if (!await _cancellableDelay(tunerReleaseDelay, gen)) return;
+
+    _bsPowerSupplyEnabled = await bsPowerFuture;
+    final shouldAbortForSchedule = await scheduleStopFuture;
+    if (_disposed || gen != _generation) return;
+    if (shouldAbortForSchedule) {
+      _emit(
+        AntennaMonitorState(
+          phase: AntennaMonitorPhase.blocked,
+          broadcastingType: broadcastingType,
+          physicalChannelLabel: label,
+          maxAntennaLevel: maxScale,
+          bsPowerSupplyEnabled: _bsPowerSupplyEnabled,
+          nextScheduleWarning: _nextScheduleWarning,
+          autoStopDuration: _autoStopDuration,
+          diagnosis: const LiveFailureDiagnosis(
+            cause: LiveFailureCause.tunerBusy,
+            headline: 'まもなく録画予約が開始されるため計測を控えました',
+            guidance: '1分以内に録画予約が予定されています。録画に備えてチューナーを解放しました。',
+          ),
+        ),
+      );
+      return;
+    }
 
     final loopFuture = () async {
       final startedAt = now();
@@ -865,6 +1157,9 @@ class AntennaSignalMonitor {
               broadcastingType: broadcastingType,
               physicalChannelLabel: label,
               maxAntennaLevel: maxScale,
+              bsPowerSupplyEnabled: _bsPowerSupplyEnabled,
+              nextScheduleWarning: _nextScheduleWarning,
+              autoStopDuration: _autoStopDuration,
               diagnosis: LiveFailureDiagnosis(
                 cause: LiveFailureCause.streamNoData,
                 headline: isReceptionCheckOnly
@@ -891,6 +1186,10 @@ class AntennaSignalMonitor {
           broadcastingType: broadcastingType,
           physicalChannelLabel: label,
           maxAntennaLevel: maxScale,
+          startedAt: startedAt,
+          autoStopDuration: _autoStopDuration,
+          bsPowerSupplyEnabled: _bsPowerSupplyEnabled,
+          nextScheduleWarning: _nextScheduleWarning,
         ),
       );
 
@@ -898,6 +1197,8 @@ class AntennaSignalMonitor {
       int? minLevel;
       int? maxLevel;
       double? worstBer;
+      int? minStrength;
+      int? maxStrength;
       var totalCount = 0;
       var consecutiveFailures = 0;
 
@@ -908,8 +1209,8 @@ class AntennaSignalMonitor {
           firstSample = false;
           if (!await _cancellableDelay(waitDur, gen)) break;
 
-          if (autoStopDuration > Duration.zero &&
-              now().difference(startedAt) >= autoStopDuration) {
+          if (_autoStopDuration > Duration.zero &&
+              now().difference(startedAt) >= _autoStopDuration) {
             await _sendPhysicalStopIfStarted();
             if (!_disposed && gen == _generation) {
               _emit(
@@ -924,11 +1225,47 @@ class AntennaSignalMonitor {
                   sessionWorstBer: worstBer,
                   totalSampleCount: totalCount,
                   diagnosis: _state.diagnosis,
-                  stopReason: 'チューナー保護のため ${autoStopDuration.inMinutes} 分で自動停止しました',
+                  stopReason: 'チューナー保護のため ${_autoStopDuration.inMinutes} 分で自動停止しました',
+                  startedAt: startedAt,
+                  autoStopDuration: _autoStopDuration,
+                  bsPowerSupplyEnabled: _bsPowerSupplyEnabled,
+                  nextScheduleWarning: _nextScheduleWarning,
+                  sessionMaxStrength: maxStrength,
                 ),
               );
             }
             return;
+          }
+
+          if (totalCount > 0 && totalCount % 30 == 0) {
+            final stopForSchedule = await _checkUpcomingScheduleStop();
+            if (_disposed || gen != _generation) break;
+            if (stopForSchedule) {
+              await _sendPhysicalStopIfStarted();
+              if (!_disposed && gen == _generation) {
+                _emit(
+                  AntennaMonitorState(
+                    phase: AntennaMonitorPhase.stopped,
+                    broadcastingType: broadcastingType,
+                    physicalChannelLabel: label,
+                    maxAntennaLevel: maxScale,
+                    samples: List.unmodifiable(samples),
+                    sessionMinLevel: minLevel,
+                    sessionMaxLevel: maxLevel,
+                    sessionWorstBer: worstBer,
+                    totalSampleCount: totalCount,
+                    diagnosis: _state.diagnosis,
+                    stopReason: 'まもなく録画予約が開始されるため、チューナーを自動解放しました',
+                    startedAt: startedAt,
+                    autoStopDuration: _autoStopDuration,
+                    bsPowerSupplyEnabled: _bsPowerSupplyEnabled,
+                    nextScheduleWarning: _nextScheduleWarning,
+                    sessionMaxStrength: maxStrength,
+                  ),
+                );
+              }
+              return;
+            }
           }
 
           try {
@@ -944,6 +1281,16 @@ class AntennaSignalMonitor {
               consecutiveFailures++;
             } else {
               consecutiveFailures = 0;
+              if (_resetStatsRequested) {
+                samples.clear();
+                minLevel = null;
+                maxLevel = null;
+                worstBer = null;
+                minStrength = null;
+                maxStrength = null;
+                totalCount = 0;
+                _resetStatsRequested = false;
+              }
               final berRaw = info['BER'];
               final ber = berRaw is num
                   ? berRaw.toDouble()
@@ -966,6 +1313,14 @@ class AntennaSignalMonitor {
               if (ber != null && (worstBer == null || ber > worstBer)) {
                 worstBer = ber;
               }
+              if (strength != null) {
+                minStrength = minStrength == null || strength < minStrength
+                    ? strength
+                    : minStrength;
+                maxStrength = maxStrength == null || strength > maxStrength
+                    ? strength
+                    : maxStrength;
+              }
               final measurement = AntennaMeasurement(
                 broadcastingType: broadcastingType,
                 physicalChannelLabel: label,
@@ -978,6 +1333,8 @@ class AntennaSignalMonitor {
                 maxBer: worstBer,
                 sampleCount: totalCount,
                 levelSamples: [for (final s in samples) s.antennaLevel],
+                minStrength: minStrength,
+                maxStrength: maxStrength,
               );
               final diagnosis = buildAntennaMeasurementDiagnosis(
                 measurement,
@@ -995,6 +1352,11 @@ class AntennaSignalMonitor {
                   sessionWorstBer: worstBer,
                   totalSampleCount: totalCount,
                   diagnosis: diagnosis,
+                  startedAt: startedAt,
+                  autoStopDuration: _autoStopDuration,
+                  bsPowerSupplyEnabled: _bsPowerSupplyEnabled,
+                  nextScheduleWarning: _nextScheduleWarning,
+                  sessionMaxStrength: maxStrength,
                 ),
               );
             }
@@ -1027,6 +1389,11 @@ class AntennaSignalMonitor {
                   totalSampleCount: totalCount,
                   diagnosis: interruptCause ?? _state.diagnosis,
                   stopReason: reason,
+                  startedAt: startedAt,
+                  autoStopDuration: _autoStopDuration,
+                  bsPowerSupplyEnabled: _bsPowerSupplyEnabled,
+                  nextScheduleWarning: _nextScheduleWarning,
+                  sessionMaxStrength: maxStrength,
                 ),
               );
             }
@@ -1368,5 +1735,371 @@ class LiveStartDiagnosticsService {
         } catch (_) {}
       }
     }
+  }
+}
+
+/// One scanned physical channel entry returned by [AntennaBandScanner].
+class AntennaBandScanItem {
+  const AntennaBandScanItem({
+    required this.channel,
+    required this.maxLevel,
+    this.level,
+    this.ber,
+    this.strength,
+    this.error,
+  });
+
+  final PhysicalAntennaChannel channel;
+  final int maxLevel;
+  final int? level;
+  final double? ber;
+  final int? strength;
+  final String? error;
+
+  double? get dbm => strength == null ? null : strengthToDbm(strength!);
+
+  double? get dbuv => strength == null ? null : strengthToDbuv(strength!);
+
+  bool get isPoor {
+    if (error != null || level == null) return true;
+    if (ber != null && ber! >= 1e-3) return true;
+    final poorFloor = channel.broadcastingType == 2 ? 38 : 25;
+    return level! <= poorFloor;
+  }
+
+  bool get isCaution {
+    if (isPoor || level == null) return false;
+    final goodFloor = channel.broadcastingType == 2 ? 45 : 35;
+    if (level! < goodFloor) return true;
+    if (ber != null && evaluateBerQuality(ber!) == BerQuality.caution) {
+      return true;
+    }
+    return false;
+  }
+}
+
+/// Tilt (low-frequency vs high-frequency attenuation) summary across a scanned band.
+class AntennaTiltSummary {
+  const AntennaTiltSummary({
+    required this.lowestChannelLabel,
+    required this.highestChannelLabel,
+    required this.healthyCount,
+    required this.cautionOrPoorCount,
+    required this.totalCount,
+    this.tiltDbuv,
+    this.tiltLevelDiff,
+    required this.diagnosticNote,
+  });
+
+  final String lowestChannelLabel;
+  final String highestChannelLabel;
+  final int healthyCount;
+  final int cautionOrPoorCount;
+  final int totalCount;
+
+  /// Highest-frequency channel dBμV minus lowest-frequency channel dBμV.
+  final double? tiltDbuv;
+
+  /// Highest-frequency channel level minus lowest-frequency channel level.
+  final int? tiltLevelDiff;
+  final String diagnosticNote;
+}
+
+/// Live progress snapshot emitted by [AntennaBandScanner].
+class AntennaBandScanProgress {
+  const AntennaBandScanProgress({
+    required this.completedCount,
+    required this.totalCount,
+    required this.currentChannel,
+    required this.items,
+  });
+
+  final int completedCount;
+  final int totalCount;
+  final PhysicalAntennaChannel currentChannel;
+  final List<AntennaBandScanItem> items;
+}
+
+/// Final result of [AntennaBandScanner.scan].
+class AntennaBandScanResult {
+  const AntennaBandScanResult({
+    required this.items,
+    this.tiltSummary,
+    this.blockedDiagnosis,
+    this.cancelled = false,
+  });
+
+  final List<AntennaBandScanItem> items;
+  final AntennaTiltSummary? tiltSummary;
+  final LiveFailureDiagnosis? blockedDiagnosis;
+  final bool cancelled;
+}
+
+/// Sequential full-band physical channel scanner for tilt & multi-channel checks.
+class AntennaBandScanner {
+  AntennaBandScanner({
+    required this.plain,
+    required this.authed,
+    this.delay = _defaultDelay,
+    this.settleDelay = const Duration(milliseconds: 900),
+    this.interChannelDelay = const Duration(milliseconds: 200),
+  });
+
+  final WebApiTransport plain;
+  final WebApiTransport authed;
+  final Future<void> Function(Duration) delay;
+  final Duration settleDelay;
+  final Duration interChannelDelay;
+
+  bool _cancelled = false;
+
+  static Future<void> _defaultDelay(Duration d) => Future<void>.delayed(d);
+
+  void cancel() {
+    _cancelled = true;
+  }
+
+  Future<bool> _wait(Duration d) async {
+    if (d <= Duration.zero) return !_cancelled;
+    const step = Duration(milliseconds: 100);
+    var rem = d;
+    while (rem > Duration.zero) {
+      if (_cancelled) return false;
+      final slice = rem > step ? step : rem;
+      await delay(slice);
+      rem -= slice;
+    }
+    return !_cancelled;
+  }
+
+  Future<LiveFailureDiagnosis?> _checkStage1({
+    required bool tailscaleRelevant,
+    required bool vpnActive,
+  }) async {
+    Map<String, dynamic> boxStatus;
+    try {
+      boxStatus = await plain.getJson(
+        WebApiEndpoints.boxStatusListGet,
+        timeoutOverride: const Duration(seconds: 4),
+        maxAttempts: 1,
+      );
+    } catch (_) {
+      return buildNetworkUnreachableDiagnosis(
+        tailscaleRelevant: tailscaleRelevant,
+        vpnActive: vpnActive,
+      );
+    }
+    final bcas = boxStatus['BCASCardInsertStatus'];
+    if (bcas is Map) {
+      final status = optInt(bcas.cast<String, dynamic>(), 'status');
+      if (status != null && status != 1) {
+        return const LiveFailureDiagnosis(
+          cause: LiveFailureCause.bcasError,
+          headline: 'B-CAS カードが認識されていません',
+          guidance: 'nasne 本体の B-CAS カードが正しく挿入されているかご確認ください。',
+        );
+      }
+    }
+    final timerInfo = boxStatus['tvTimerInfoStatus'];
+    if (timerInfo is Map) {
+      final nowId = optString(timerInfo.cast<String, dynamic>(), 'nowId');
+      if (nowId != null && nowId.trim().isNotEmpty) {
+        return const LiveFailureDiagnosis(
+          cause: LiveFailureCause.tunerBusy,
+          headline: 'nasne が録画中のため一括スキャンできません',
+          guidance: '現在録画にチューナーが使用されています。録画終了後にお試しください。',
+        );
+      }
+    }
+    var activeClients = 0;
+    try {
+      final clients = await plain.getJson(
+        WebApiEndpoints.dtcpipClientListGet,
+        timeoutOverride: const Duration(seconds: 3),
+        maxAttempts: 1,
+      );
+      activeClients = optInt(clients, 'number') ?? 0;
+    } catch (_) {}
+    if (activeClients > 0) {
+      return const LiveFailureDiagnosis(
+        cause: LiveFailureCause.tunerBusy,
+        headline: '他の端末が nasne を視聴中のため一括スキャンできません',
+        guidance: '別の端末の視聴が終了してからもう一度お試しください。',
+      );
+    }
+    return null;
+  }
+
+  Future<AntennaBandScanResult> scan({
+    required List<PhysicalAntennaChannel> channels,
+    required int broadcastingType,
+    bool tailscaleRelevant = false,
+    bool vpnActive = false,
+    void Function(AntennaBandScanProgress progress)? onProgress,
+  }) async {
+    _cancelled = false;
+    final blocked = await _checkStage1(
+      tailscaleRelevant: tailscaleRelevant,
+      vpnActive: vpnActive,
+    );
+    if (blocked != null) {
+      return AntennaBandScanResult(items: const [], blockedDiagnosis: blocked);
+    }
+    if (authed.tokenProvider == null) {
+      return const AntennaBandScanResult(
+        items: [],
+        blockedDiagnosis: LiveFailureDiagnosis(
+          cause: LiveFailureCause.streamNoData,
+          headline: '一括スキャンを開始できませんでした',
+          guidance: 'この nasne の認証情報（MAC アドレス）が未登録です。',
+        ),
+      );
+    }
+
+    final maxScale = broadcastingType == 2 ? 80 : 60;
+    final paramKey = broadcastingType == 2 ? 'freqChannelNo' : 'tp';
+    final items = <AntennaBandScanItem>[];
+
+    for (var i = 0; i < channels.length; i++) {
+      if (_cancelled) {
+        return AntennaBandScanResult(
+          items: List.unmodifiable(items),
+          tiltSummary: _buildTiltSummary(items),
+          cancelled: true,
+        );
+      }
+      final ch = channels[i];
+      final params = <String, String>{
+        'broadcastingType': '$broadcastingType',
+        paramKey: ch.physicalValue,
+      };
+      var started = false;
+      try {
+        await authed.postJson(
+          WebApiEndpoints.channelPhysicalInfoGetStart,
+          form: params,
+        );
+        started = true;
+        if (!await _wait(settleDelay)) {
+          return AntennaBandScanResult(
+            items: List.unmodifiable(items),
+            tiltSummary: _buildTiltSummary(items),
+            cancelled: true,
+          );
+        }
+        final info = await plain.getJson(
+          WebApiEndpoints.channelPhysicalInfoGet,
+          params: params,
+          timeoutOverride: const Duration(seconds: 4),
+          maxAttempts: 1,
+        );
+        final level = optInt(info, 'antennaLevel');
+        final berRaw = info['BER'];
+        final ber = berRaw is num
+            ? berRaw.toDouble()
+            : (berRaw is String ? double.tryParse(berRaw) : null);
+        final strength = optInt(info, 'strength');
+        items.add(
+          AntennaBandScanItem(
+            channel: ch,
+            maxLevel: maxScale,
+            level: level,
+            ber: ber,
+            strength: strength,
+            error: level == null ? '取得失敗' : null,
+          ),
+        );
+      } catch (_) {
+        items.add(
+          AntennaBandScanItem(
+            channel: ch,
+            maxLevel: maxScale,
+            error: '計測エラー',
+          ),
+        );
+      } finally {
+        if (started) {
+          try {
+            await authed
+                .postJson(
+                  WebApiEndpoints.channelPhysicalInfoGetStop,
+                  form: params,
+                )
+                .timeout(const Duration(seconds: 3));
+          } catch (_) {}
+        }
+      }
+      onProgress?.call(
+        AntennaBandScanProgress(
+          completedCount: i + 1,
+          totalCount: channels.length,
+          currentChannel: ch,
+          items: List.unmodifiable(items),
+        ),
+      );
+      if (i + 1 < channels.length && !_cancelled) {
+        if (!await _wait(interChannelDelay)) {
+          return AntennaBandScanResult(
+            items: List.unmodifiable(items),
+            tiltSummary: _buildTiltSummary(items),
+            cancelled: true,
+          );
+        }
+      }
+    }
+
+    return AntennaBandScanResult(
+      items: List.unmodifiable(items),
+      tiltSummary: _buildTiltSummary(items),
+    );
+  }
+
+  static AntennaTiltSummary? _buildTiltSummary(
+    List<AntennaBandScanItem> items,
+  ) {
+    final valid = [for (final it in items) if (it.level != null) it];
+    if (valid.isEmpty) return null;
+    final healthyCount = valid.where((e) => !e.isPoor && !e.isCaution).length;
+    final cautionOrPoorCount = items.length - healthyCount;
+    final lowest = valid.first;
+    final highest = valid.last;
+    final withDbuv = [for (final it in valid) if (it.dbuv != null) it];
+    double? tiltDbuv;
+    if (withDbuv.length >= 2) {
+      tiltDbuv = withDbuv.last.dbuv! - withDbuv.first.dbuv!;
+    }
+    final tiltLevelDiff = valid.length >= 2
+        ? highest.level! - lowest.level!
+        : null;
+
+    String note;
+    if (tiltDbuv != null) {
+      final absTilt = tiltDbuv.abs();
+      final sign = tiltDbuv >= 0 ? '+' : '';
+      if (absTilt >= 8.0) {
+        note = tiltDbuv < 0
+            ? '高域減衰チルトあり（高ch側が $sign${tiltDbuv.toStringAsFixed(1)} dB）。長い同軸ケーブルや分配器の高周波減衰・チルト調整を確認してください。'
+            : '逆チルト傾向あり（高ch側が $sign${tiltDbuv.toStringAsFixed(1)} dB）。ブースターのチルト特性や周辺障害の影響を確認してください。';
+      } else {
+        note =
+            '周波数帯全体のバランスは良好です（高ch−低ch差 $sign${tiltDbuv.toStringAsFixed(1)} dB）。';
+      }
+    } else if (tiltLevelDiff != null) {
+      final sign = tiltLevelDiff >= 0 ? '+' : '';
+      note = '高ch−低ch レベル差 $sign$tiltLevelDiff（良好 $healthyCount/${items.length} ch）';
+    } else {
+      note = '良好 $healthyCount/${items.length} ch';
+    }
+
+    return AntennaTiltSummary(
+      lowestChannelLabel: lowest.channel.physicalLabel,
+      highestChannelLabel: highest.channel.physicalLabel,
+      healthyCount: healthyCount,
+      cautionOrPoorCount: cautionOrPoorCount,
+      totalCount: items.length,
+      tiltDbuv: tiltDbuv,
+      tiltLevelDiff: tiltLevelDiff,
+      diagnosticNote: note,
+    );
   }
 }

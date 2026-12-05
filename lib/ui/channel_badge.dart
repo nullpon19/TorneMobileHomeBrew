@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'package:material_ui/material_ui.dart';
 
 import '../core/core.dart';
+import 'app_typography.dart';
 
 /// Formats a broadcast channel number as a 3-digit zero-padded string
 /// (`031`, `101`, `296`), or `null` when absent / outside 1..999 (which ignores
@@ -260,12 +261,12 @@ class ChannelNumberBadge extends StatelessWidget {
       ),
       child: Text(
         label,
-        style: TextStyle(
-          color: fgColor,
-          fontSize: compact ? 10.5 : 12,
-          fontWeight: FontWeight.w700,
-          height: 1.15,
-          fontFeatures: const [FontFeature.tabularFigures()],
+        style: appChannelNumberTextStyle(
+          TextStyle(
+            color: fgColor,
+            fontSize: compact ? 10.5 : 12,
+            height: 1.15,
+          ),
         ),
       ),
     );

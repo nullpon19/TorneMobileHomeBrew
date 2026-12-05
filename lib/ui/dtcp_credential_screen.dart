@@ -32,6 +32,7 @@ import 'package:material_ui/material_ui.dart';
 import '../app/firetv_helper.dart';
 import '../app/providers.dart';
 import '../core/core.dart';
+import 'app_typography.dart';
 import 'widgets.dart';
 
 class DtcpCredentialScreen extends ConsumerStatefulWidget {
@@ -86,7 +87,8 @@ class _DtcpCredentialScreenState extends ConsumerState<DtcpCredentialScreen> {
     if (helper.isAndroid && ref.read(uiControlModeProvider).isTv) {
       final result = await showDialog<_FireTvPickResult>(
         context: context,
-        builder: (_) => _FireTvFilePickerDialog(helper: helper),
+        builder: (_) =>
+            AppGothicScope(child: _FireTvFilePickerDialog(helper: helper)),
       );
       if (result == null) return null;
       if (result.useSystemPicker) {
@@ -210,20 +212,24 @@ class _DtcpCredentialScreenState extends ConsumerState<DtcpCredentialScreen> {
   Future<void> _delete() async {
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('資格情報を削除'),
-        content: const Text('保存済みの証明書と秘密鍵を端末の金庫から削除します。削除すると録画の再生はできなくなります。'),
-        actions: [
-          TextButton(
-            autofocus: true,
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('キャンセル'),
+      builder: (context) => AppGothicScope(
+        child: AlertDialog(
+          title: const Text('資格情報を削除'),
+          content: const Text(
+            '保存済みの証明書と秘密鍵を端末の金庫から削除します。削除すると録画の再生はできなくなります。',
           ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('削除'),
-          ),
-        ],
+          actions: [
+            TextButton(
+              autofocus: true,
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('キャンセル'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('削除'),
+            ),
+          ],
+        ),
       ),
     );
     if (confirmed != true) return;
@@ -239,8 +245,9 @@ class _DtcpCredentialScreenState extends ConsumerState<DtcpCredentialScreen> {
   Widget build(BuildContext context) {
     final summary = ref.watch(credentialSummaryProvider);
     final theme = Theme.of(context);
-    return Scaffold(
-      appBar: AppBar(title: const Text('DTCP-IP 資格情報')),
+    return AppGothicScope(
+      child: Scaffold(
+        appBar: AppBar(title: const Text('DTCP-IP 資格情報')),
       body: ListView(
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         padding: const EdgeInsets.all(16),
@@ -353,6 +360,7 @@ class _DtcpCredentialScreenState extends ConsumerState<DtcpCredentialScreen> {
             ],
           ),
         ],
+      ),
       ),
     );
   }

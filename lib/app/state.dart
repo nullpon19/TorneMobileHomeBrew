@@ -476,6 +476,7 @@ void invalidateDeviceData(
   ref.invalidate(csChannelsProvider(reg));
   ref.invalidate(epgGuideProvider(reg));
   ref.invalidate(bsEpgGuideProvider(reg));
+  ref.invalidate(csEpgGuideProvider(reg));
   if (clearLogos) {
     unawaited(invalidateChannelLogosWithCacheReset(ref, reg));
   }

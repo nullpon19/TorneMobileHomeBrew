@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app/providers.dart';
 import '../core/jikkyo/jikkyo_models.dart';
+import 'app_typography.dart';
 import 'jikkyo_overlay.dart';
 import 'widgets.dart';
 
@@ -70,8 +71,9 @@ class _JikkyoSettingsScreenState extends ConsumerState<JikkyoSettingsScreen> {
     final overrides = settings.channelOverrides.entries.toList()
       ..sort((a, b) => a.key.compareTo(b.key));
 
-    return Scaffold(
-      appBar: AppBar(
+    return AppGothicScope(
+      child: Scaffold(
+        appBar: AppBar(
         title: const Text('ニコニコ実況設定'),
         actions: [
           TextButton.icon(
@@ -383,6 +385,7 @@ class _JikkyoSettingsScreenState extends ConsumerState<JikkyoSettingsScreen> {
             ),
           ),
         ],
+      ),
       ),
     );
   }

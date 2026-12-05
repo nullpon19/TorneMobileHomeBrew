@@ -6,16 +6,21 @@
 library;
 
 import '../core/models/title.dart';
+import 'format.dart';
 
 /// Sort orders offered above the title list.
 enum TitleSortOrder {
-  recordedNewest('新しい順'),
-  recordedOldest('古い順'),
-  titleAsc('番組名順');
+  recordedNewest('新しい順', '放送日新'),
+  recordedOldest('古い順', '放送日古'),
+  titleAsc('番組名順', '番組名');
 
-  const TitleSortOrder(this.label);
+  const TitleSortOrder(this.label, this.torneLabel);
 
+  /// Classic UI label.
   final String label;
+
+  /// Compact label shown inside the torne top Sort tab.
+  final String torneLabel;
 }
 
 /// The user's search / filter choices for the title list.
@@ -26,7 +31,9 @@ class TitleListFilter {
     this.searchDescription = true,
     this.channelKey,
     this.genre,
+    this.weekday,
     this.unwatchedOnly = false,
+    this.lockedOnly = false,
   });
 
   /// Substring to match (case-insensitive); empty matches all.
@@ -44,14 +51,22 @@ class TitleListFilter {
   /// DIDL genre text; null = all.
   final String? genre;
 
+  /// JST weekday filter (`DateTime.monday`..`DateTime.sunday`); null = all.
+  final int? weekday;
+
   /// Only titles the unit still flags as new (unwatched).
   final bool unwatchedOnly;
+
+  /// Only titles marked protected (`protectFlag == true`).
+  final bool lockedOnly;
 
   bool get isActive =>
       query.trim().isNotEmpty ||
       channelKey != null ||
       genre != null ||
-      unwatchedOnly;
+      weekday != null ||
+      unwatchedOnly ||
+      lockedOnly;
 }
 
 /// Checks whether [title] matches normalized lowercase [query] according to
@@ -148,7 +163,11 @@ List<RecordedTitle> applyTitleListView(
           (filter.channelKey == null ||
               titleChannelKey(t) == filter.channelKey) &&
           (filter.genre == null || t.genre == filter.genre) &&
-          (!filter.unwatchedOnly || t.newFlag))
+          (filter.weekday == null ||
+              (t.scheduledStart != null &&
+                  jstWallClock(t.scheduledStart!).weekday == filter.weekday)) &&
+          (!filter.unwatchedOnly || t.newFlag) &&
+          (!filter.lockedOnly || t.protectFlag))
         t,
   ];
   int byTitle(RecordedTitle a, RecordedTitle b) {

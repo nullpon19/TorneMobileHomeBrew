@@ -26,6 +26,7 @@ import '../app/bs_epg_providers.dart';
 import '../app/providers.dart';
 import '../app/state.dart';
 import '../core/core.dart';
+import 'app_typography.dart';
 import 'channel_badge.dart';
 import 'epg_genre.dart';
 import 'epg_screen.dart' show findMatchingOwnedSchedule, showEpgEventDetail;
@@ -218,7 +219,7 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
         : (reg != null ? [reg] : const <RegisteredNasne>[]);
     return Scaffold(
       appBar: AppBar(
-        title: const Text('TV視聴'),
+        title: Text('TV視聴', style: appDisplayHeadingTextStyle()),
         actions: [
           if (reg != null)
             IconButton(
@@ -346,12 +347,12 @@ class _LiveChannelListTile extends StatelessWidget {
               const SizedBox(height: 3),
               Text(
                 channelNumber!,
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: theme.colorScheme.onSurface.withValues(alpha: 0.88),
-                  fontSize: 14.5,
-                  fontWeight: FontWeight.w700,
-                  height: 1.15,
-                  fontFeatures: const [FontFeature.tabularFigures()],
+                style: appChannelNumberTextStyle(
+                  theme.textTheme.bodyMedium?.copyWith(
+                    color: theme.colorScheme.onSurface.withValues(alpha: 0.88),
+                    fontSize: 14.5,
+                    height: 1.15,
+                  ),
                 ),
               ),
             ],
@@ -360,6 +361,9 @@ class _LiveChannelListTile extends StatelessWidget {
       ),
       title: Text(
         channel.channelName ?? display.programTitle,
+        style: channel.channelName != null
+            ? appChannelNameTextStyle()
+            : appProgramTitleTextStyle(),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
       ),
@@ -374,7 +378,7 @@ class _LiveChannelListTile extends StatelessWidget {
                     display.programEnd != null) ...[
                   Text(
                     '${formatTimeJst(display.programStart!)}–${formatTimeJst(display.programEnd!)}',
-                    style: subtitleStyle,
+                    style: appDateTimeTextStyle(subtitleStyle),
                   ),
                   const SizedBox(width: 6),
                 ],
@@ -432,7 +436,7 @@ class _LiveChannelListTile extends StatelessWidget {
                 ),
                 const SizedBox(width: 6),
                 if (nextRange != null) ...[
-                  Text(nextRange, style: metaStyle),
+                  Text(nextRange, style: appDateTimeTextStyle(metaStyle)),
                   const SizedBox(width: 6),
                 ],
                 Expanded(
@@ -1849,7 +1853,12 @@ class _LiveChannelDetailViewState extends ConsumerState<LiveChannelDetailView> {
                   ChannelNumberBadge(label: channelNumber),
                   const SizedBox(width: 8),
                 ],
-                Expanded(child: Text(ch.channelName ?? '')),
+                Expanded(
+                  child: Text(
+                    ch.channelName ?? '',
+                    style: appChannelNameTextStyle(),
+                  ),
+                ),
               ],
             ),
           ),
@@ -1858,6 +1867,7 @@ class _LiveChannelDetailViewState extends ConsumerState<LiveChannelDetailView> {
             label: '放送時間',
             value:
                 '${formatDateTimeWithWeekdayJst(start)}–${formatTimeJst(end)}',
+            valueStyle: appDateTimeTextStyle(),
           ),
         if (display.genre != null && display.genre!.isNotEmpty)
           FieldRow(label: 'ジャンル', value: display.genre!),
@@ -1892,15 +1902,18 @@ class _LiveChannelDetailViewState extends ConsumerState<LiveChannelDetailView> {
           const SizedBox(height: 8),
           Text(
             '番組詳細',
-            style: Theme.of(context).textTheme.labelMedium?.copyWith(
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-              fontWeight: FontWeight.w700,
+            style: appDetailHeadingTextStyle(
+              Theme.of(context).textTheme.labelMedium?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
             ),
           ),
           const SizedBox(height: 6),
           Text(
             detailBody,
-            style: Theme.of(context).textTheme.bodyMedium?.copyWith(height: 1.5),
+            style: appDetailBodyTextStyle(
+              Theme.of(context).textTheme.bodyMedium?.copyWith(height: 1.5),
+            ),
           ),
         ],
       ],

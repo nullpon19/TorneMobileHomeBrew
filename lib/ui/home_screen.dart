@@ -11,6 +11,7 @@ import 'package:material_ui/material_ui.dart';
 import '../app/providers.dart';
 import '../app/state.dart';
 import '../core/core.dart';
+import 'app_typography.dart';
 import 'format.dart';
 import 'home_assistant_overlay.dart';
 import 'multi_nasne_policy.dart';
@@ -309,7 +310,12 @@ class _DeviceSection extends ConsumerWidget {
               label: 'ソフトウェア',
               value: softwareVersionLabel(d.softwareVersion),
             ),
-            if (d.currDate != null) FieldRow(label: '本体時刻', value: d.currDate!),
+            if (d.currDate != null)
+              FieldRow(
+                label: '本体時刻',
+                value: d.currDate!,
+                valueStyle: appDateTimeTextStyle(),
+              ),
             if (d.pref != null || d.areaIdentifierCode != null)
               FieldRow(
                 label: '地域',
@@ -434,9 +440,17 @@ class _LiveSection extends ConsumerWidget {
           children: [
             if (eit.populated) ...[
               if (eit.present != null)
-                FieldRow(label: '現在の番組', value: _programText(eit.present!)),
+                FieldRow(
+                  label: '現在の番組',
+                  value: _programText(eit.present!),
+                  valueStyle: appDateTimeTextStyle(),
+                ),
               if (eit.following != null)
-                FieldRow(label: '次の番組', value: _programText(eit.following!)),
+                FieldRow(
+                  label: '次の番組',
+                  value: _programText(eit.following!),
+                  valueStyle: appDateTimeTextStyle(),
+                ),
             ] else
               const Text('現在・次の番組情報は取得できませんでした'),
             const SizedBox(height: 4),
@@ -498,9 +512,23 @@ class _RecNgSection extends ConsumerWidget {
                     for (final item in visible)
                       Padding(
                         padding: const EdgeInsets.symmetric(vertical: 2),
-                        child: Text(
-                          '${item.startTime != null ? formatDateTimeJst(item.startTime!) : ''}'
-                          ' ${item.title ?? '(タイトルなし)'}',
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (item.startTime != null) ...[
+                              Text(
+                                formatDateTimeJst(item.startTime!),
+                                style: appDateTimeTextStyle(),
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            Expanded(
+                              child: Text(
+                                item.title ?? '(タイトルなし)',
+                                style: appProgramTitleTextStyle(),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                   ],

@@ -16,6 +16,7 @@ import 'package:http/io_client.dart';
 import 'package:material_ui/material_ui.dart' show ThemeMode;
 
 import '../core/core.dart';
+import '../ui/app_typography.dart';
 import '../ui/live_chase_policy.dart';
 import '../ui/player_cache_policy.dart';
 import '../ui/subtitle_style_policy.dart';
@@ -620,6 +621,151 @@ class GroupTitlesNotifier extends Notifier<bool> {
 final groupTitlesProvider = NotifierProvider<GroupTitlesNotifier, bool>(
   GroupTitlesNotifier.new,
 );
+
+/// Thumbnail presentation style on the Recorded Titles screen.
+enum TitleThumbShape { circle, rect }
+
+/// Persisted preference for Recorded Titles thumbnail geometry (default circle).
+class TitleThumbShapeNotifier extends Notifier<TitleThumbShape> {
+  static const _key = 'torne_title_thumb_shape';
+  bool _dirty = false;
+
+  @override
+  TitleThumbShape build() {
+    _dirty = false;
+    final store = ref.watch(keyValueStoreProvider);
+    Future.microtask(() async {
+      final raw = await store.read(_key);
+      if (!ref.mounted || _dirty) return;
+      if (raw == TitleThumbShape.rect.name && state != TitleThumbShape.rect) {
+        state = TitleThumbShape.rect;
+      } else if (raw == TitleThumbShape.circle.name &&
+          state != TitleThumbShape.circle) {
+        state = TitleThumbShape.circle;
+      }
+    });
+    return TitleThumbShape.circle;
+  }
+
+  Future<void> set(TitleThumbShape shape) async {
+    _dirty = true;
+    state = shape;
+    await ref.read(keyValueStoreProvider).write(_key, shape.name);
+  }
+}
+
+final titleThumbShapeProvider =
+    NotifierProvider<TitleThumbShapeNotifier, TitleThumbShape>(
+      TitleThumbShapeNotifier.new,
+    );
+
+/// One saved keyword entry in the Recorded Titles search history.
+class TitleSearchHistoryEntry {
+  const TitleSearchHistoryEntry({required this.keyword, this.locked = false});
+
+  final String keyword;
+  final bool locked;
+
+  TitleSearchHistoryEntry copyWith({String? keyword, bool? locked}) =>
+      TitleSearchHistoryEntry(
+        keyword: keyword ?? this.keyword,
+        locked: locked ?? this.locked,
+      );
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'keyword': keyword,
+    'locked': locked,
+  };
+
+  static TitleSearchHistoryEntry? fromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    final kw = (raw['keyword'] as String? ?? '').trim();
+    if (kw.isEmpty) return null;
+    return TitleSearchHistoryEntry(
+      keyword: kw,
+      locked: raw['locked'] == true,
+    );
+  }
+}
+
+/// Persisted keyword search history for Recorded Titles (with pin/lock support).
+class TitleSearchHistoryNotifier extends Notifier<List<TitleSearchHistoryEntry>> {
+  static const _key = 'torne_title_search_history';
+  static const int maxEntries = 15;
+  bool _dirty = false;
+
+  @override
+  List<TitleSearchHistoryEntry> build() {
+    _dirty = false;
+    final store = ref.watch(keyValueStoreProvider);
+    Future.microtask(() async {
+      final raw = await store.read(_key);
+      if (!ref.mounted || _dirty || raw == null || raw.isEmpty) return;
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          final parsed = [
+            for (final item in decoded) ?TitleSearchHistoryEntry.fromJson(item),
+          ];
+          if (ref.mounted && !_dirty) {
+            state = List.unmodifiable(parsed);
+          }
+        }
+      } catch (_) {
+        // Ignore corrupt persisted history payloads.
+      }
+    });
+    return const <TitleSearchHistoryEntry>[];
+  }
+
+  Future<void> _persist(List<TitleSearchHistoryEntry> next) async {
+    state = List.unmodifiable(next);
+    final encoded = jsonEncode([for (final e in next) e.toJson()]);
+    await ref.read(keyValueStoreProvider).write(_key, encoded);
+  }
+
+  Future<void> addSearch(String keyword) async {
+    final trimmed = keyword.trim();
+    if (trimmed.isEmpty) return;
+    _dirty = true;
+    final lower = trimmed.toLowerCase();
+    final existingIdx = state.indexWhere((e) => e.keyword.toLowerCase() == lower);
+    final wasLocked = existingIdx >= 0 ? state[existingIdx].locked : false;
+    final rest = [
+      for (var i = 0; i < state.length; i++)
+        if (i != existingIdx) state[i],
+    ];
+    final next = <TitleSearchHistoryEntry>[
+      TitleSearchHistoryEntry(keyword: trimmed, locked: wasLocked),
+      ...rest,
+    ];
+    while (next.length > maxEntries) {
+      final dropIdx = next.lastIndexWhere((e) => !e.locked);
+      if (dropIdx < 0) break;
+      next.removeAt(dropIdx);
+    }
+    await _persist(next);
+  }
+
+  Future<void> toggleLock(String keyword) async {
+    final lower = keyword.trim().toLowerCase();
+    if (lower.isEmpty) return;
+    _dirty = true;
+    final next = [
+      for (final e in state)
+        if (e.keyword.toLowerCase() == lower)
+          e.copyWith(locked: !e.locked)
+        else
+          e,
+    ];
+    await _persist(next);
+  }
+}
+
+final titleSearchHistoryProvider =
+    NotifierProvider<TitleSearchHistoryNotifier, List<TitleSearchHistoryEntry>>(
+      TitleSearchHistoryNotifier.new,
+    );
 
 /// Visual style for scheduled/reserved programme tiles in the EPG grid.
 enum EpgReservedStyle { fill, border }
@@ -1423,6 +1569,62 @@ final homeAssistantProvider =
       HomeAssistantNotifier.new,
     );
 
+/// Global UI presentation style:
+/// - [AppUiStyle.classic]: default Material 3 UI (`GoogleSans` + `LINESeedJP`).
+/// - [AppUiStyle.torne]: hidden torne-inspired UI (`LogoTypeGothic` + `KosugiMaru`
+///   with torne layouts for Recorded Titles, EPG, and EPG Search).
+enum AppUiStyle {
+  classic,
+  torne;
+
+  bool get isClassic => this == AppUiStyle.classic;
+  bool get isTorne => this == AppUiStyle.torne;
+}
+
+/// Persisted UI style Easter egg (`easter_egg_torne_ui_enabled`), defaulting
+/// to [AppUiStyle.classic] and toggled by tapping/selecting the Settings tab
+/// 5 times rapidly (mirroring the Home 5-tap trigger for ナスカ).
+class AppUiStyleNotifier extends Notifier<AppUiStyle> {
+  static const storageKey = 'easter_egg_torne_ui_enabled';
+  bool _dirty = false;
+
+  @override
+  AppUiStyle build() {
+    _dirty = false;
+    setAppTorneTypography(false);
+    ref.onDispose(() => setAppTorneTypography(false));
+    final store = ref.watch(keyValueStoreProvider);
+    Future.microtask(() async {
+      final raw = await store.read(storageKey);
+      if (!ref.mounted || _dirty) return;
+      if (raw == 'true') {
+        setAppTorneTypography(true);
+        state = AppUiStyle.torne;
+      }
+    });
+    return AppUiStyle.classic;
+  }
+
+  Future<AppUiStyle> toggleFromEasterEgg() async {
+    final next = state.isTorne ? AppUiStyle.classic : AppUiStyle.torne;
+    await setStyle(next);
+    return next;
+  }
+
+  Future<void> setStyle(AppUiStyle style) async {
+    _dirty = true;
+    setAppTorneTypography(style.isTorne);
+    state = style;
+    await ref
+        .read(keyValueStoreProvider)
+        .write(storageKey, style.isTorne ? 'true' : 'false');
+  }
+}
+
+final appUiStyleProvider = NotifierProvider<AppUiStyleNotifier, AppUiStyle>(
+  AppUiStyleNotifier.new,
+);
+
 /// Persisted player volume (`0.0..100.0`, defaults to `100.0`).
 class PlayerVolumeNotifier extends Notifier<double> {
   static const _key = 'player_volume';
@@ -1645,6 +1847,110 @@ class AppIconChoiceNotifier extends Notifier<AppIconChoice> {
 final appIconChoiceProvider =
     NotifierProvider<AppIconChoiceNotifier, AppIconChoice>(
       AppIconChoiceNotifier.new,
+    );
+
+/// Display unit style in Pro antenna monitor mode.
+enum AntennaDisplayUnit { combined, tester, nasne }
+
+/// Persisted toggle for Pro mode on the antenna reception check screen
+/// (default `false` = simple mode).
+class AntennaProModeNotifier extends Notifier<bool> {
+  static const _key = 'antenna_pro_mode';
+  bool _dirty = false;
+
+  @override
+  bool build() {
+    _dirty = false;
+    final store = ref.watch(keyValueStoreProvider);
+    Future.microtask(() async {
+      final raw = await store.read(_key);
+      if (!ref.mounted || _dirty || raw == null) return;
+      final parsed = raw == 'true';
+      if (state != parsed) state = parsed;
+    });
+    return false;
+  }
+
+  Future<void> set(bool enabled) async {
+    _dirty = true;
+    state = enabled;
+    await ref.read(keyValueStoreProvider).write(_key, enabled ? 'true' : 'false');
+  }
+}
+
+final antennaProModeProvider =
+    NotifierProvider<AntennaProModeNotifier, bool>(AntennaProModeNotifier.new);
+
+/// Persisted display unit mode for Pro antenna monitor mode.
+class AntennaDisplayUnitNotifier extends Notifier<AntennaDisplayUnit> {
+  static const _key = 'antenna_display_unit';
+  bool _dirty = false;
+
+  @override
+  AntennaDisplayUnit build() {
+    _dirty = false;
+    final store = ref.watch(keyValueStoreProvider);
+    Future.microtask(() async {
+      final raw = await store.read(_key);
+      if (!ref.mounted || _dirty || raw == null) return;
+      for (final unit in AntennaDisplayUnit.values) {
+        if (unit.name == raw && state != unit) {
+          state = unit;
+          return;
+        }
+      }
+    });
+    return AntennaDisplayUnit.combined;
+  }
+
+  Future<void> set(AntennaDisplayUnit unit) async {
+    _dirty = true;
+    state = unit;
+    await ref.read(keyValueStoreProvider).write(_key, unit.name);
+  }
+}
+
+final antennaDisplayUnitProvider =
+    NotifierProvider<AntennaDisplayUnitNotifier, AntennaDisplayUnit>(
+      AntennaDisplayUnitNotifier.new,
+    );
+
+/// Supported auto-stop timer durations in minutes (`0` = continuous).
+const List<int> antennaAutoStopMinutesOptions = [5, 15, 30, 0];
+
+/// Persisted auto-stop duration in minutes for the antenna monitor screen.
+class AntennaAutoStopMinutesNotifier extends Notifier<int> {
+  static const _key = 'antenna_auto_stop_minutes';
+  bool _dirty = false;
+
+  @override
+  int build() {
+    _dirty = false;
+    final store = ref.watch(keyValueStoreProvider);
+    Future.microtask(() async {
+      final raw = await store.read(_key);
+      if (!ref.mounted || _dirty || raw == null) return;
+      final parsed = int.tryParse(raw);
+      if (parsed != null &&
+          antennaAutoStopMinutesOptions.contains(parsed) &&
+          state != parsed) {
+        state = parsed;
+      }
+    });
+    return 5;
+  }
+
+  Future<void> set(int minutes) async {
+    if (!antennaAutoStopMinutesOptions.contains(minutes)) return;
+    _dirty = true;
+    state = minutes;
+    await ref.read(keyValueStoreProvider).write(_key, '$minutes');
+  }
+}
+
+final antennaAutoStopMinutesProvider =
+    NotifierProvider<AntennaAutoStopMinutesNotifier, int>(
+      AntennaAutoStopMinutesNotifier.new,
     );
 
 /// Platform helper for Fire TV (volume max, Tailscale, local file scan).

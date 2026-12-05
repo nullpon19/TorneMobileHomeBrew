@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app/providers.dart';
+import 'app_typography.dart';
 import 'subtitle_overlay.dart';
 import 'subtitle_style_policy.dart';
 
@@ -92,8 +93,9 @@ class _SubtitleSettingsScreenState
     final superimposeSoundOn = ref.watch(superimposeSoundEnabledProvider);
     final theme = Theme.of(context);
 
-    return Scaffold(
-      appBar: AppBar(
+    return AppGothicScope(
+      child: Scaffold(
+        appBar: AppBar(
         title: const Text('字幕表示設定'),
         actions: [
           TextButton.icon(
@@ -322,6 +324,7 @@ class _SubtitleSettingsScreenState
             ),
           ),
         ],
+      ),
       ),
     );
   }

@@ -99,6 +99,7 @@ abstract final class WebApiEndpoints {
   static const requestClientInfoGet = WebApiEndpoint(
     '/status/requestClientInfoGet',
   );
+  static const bsPowerSupplyGet = WebApiEndpoint('/status/bsPowerSupplyGet');
   static const epgVersionInfoGet = WebApiEndpoint(
     '/status/EPGVersionInfoGet',
     requiredParams: ['broadcastingType'],
@@ -235,6 +236,7 @@ abstract final class WebApiEndpoints {
     mobileBitrateInfoGet,
     dmsStreamStopReasonListGet,
     requestClientInfoGet,
+    bsPowerSupplyGet,
     epgVersionInfoGet,
     recordedContentCountGet,
     recordedContentMaxCountGet,

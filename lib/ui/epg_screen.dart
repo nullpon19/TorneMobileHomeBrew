@@ -1,32 +1,32 @@
-/// Programme guide screen (plan 21): the channel x time grid for
-/// terrestrial broadcasts, in the official torne layout style —
-/// channels as columns, time flowing downwards, one day at a time.
-/// Data comes from MetadataService.getProgrammeGuide (the EPGGet
-/// dataset behind the MetadataService boundary, plan 12.8); the
-/// screen only slices and renders it.
-///
-/// Plan 86 (plan 85 item 8): the app bar gains a programme
-/// search entry point (epg_search_screen), which searches the
-/// same held dataset by keyword and genre; its results open
-/// the shared event detail dialog ([showEpgEventDetail]).
+/// Programme guide screen (plan 21): seamless multi-day channel x time grid
+/// in the official torne layout style — uniform glossy-black channel tabs,
+/// left & right 3-hour rainbow hour rulers with cross-band recording red fill,
+/// sharp square minute badges, 5-column symmetric top chrome keeping the date
+/// dead-center, free inertial scrolling, tap reservation card, long-press right
+/// action drawer, and shared `TorneDoubleRimDialog` programme detail modal.
 library;
 
 import 'dart:async';
 import 'dart:math' as math;
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../app/bs_epg_providers.dart';
 import '../app/providers.dart';
 import '../app/state.dart';
-import '../app/bs_epg_providers.dart';
 import '../core/core.dart';
 import 'app_shell.dart';
+import 'app_typography.dart';
 import 'channel_badge.dart';
+import 'epg_classic_view.dart';
 import 'epg_genre.dart';
 import 'epg_search_screen.dart';
+import 'epg_subchannel_visibility.dart';
 import 'epg_title_badges.dart';
+import 'epg_torne_modals.dart';
 import 'error_messages.dart';
 import 'format.dart';
 import 'live_channel_switch_policy.dart';
@@ -36,14 +36,15 @@ import 'multi_nasne_policy.dart';
 import 'recording_stop_action.dart';
 import 'schedule_form.dart';
 import 'schedules_screen.dart';
-import 'epg_subchannel_visibility.dart';
+import 'torne_theme.dart';
+import 'torne_widgets.dart';
 import 'widgets.dart';
 
 /// Vertical scale of the grid: pixels per broadcast minute.
 const double _pxPerMinute = 2.4;
 
 /// Computes the vertical pixel offset of the EPG "now" indicator inside
-/// `[dayStart, dayEnd)`, or `null` if [now] falls outside that day.
+/// `[dayStart, dayEnd)`, or `null` if [now] falls outside that range.
 double? computeEpgNowOffset({
   required DateTime now,
   required DateTime dayStart,
@@ -139,25 +140,29 @@ class _EpgNowIndicatorLineState extends State<EpgNowIndicatorLine>
           top: offset,
           left: 0,
           right: 0,
-          child: Container(height: 2, color: Colors.red),
+          child: Container(
+            height: 2,
+            color: const Color(0xFFEF4444),
+          ),
         ),
       ],
     );
   }
 }
+
 const double _defaultChannelWidth = 172;
 const double _minFitChannelWidth = 156;
 const double _maxFitChannelWidth = 210;
-const double _rulerWidth = 40;
-const double _headerHeight = 54;
+const double _rulerWidth = 18;
+const double _headerHeight = 30;
 
-/// Shared solid red fill colour for reserved EPG tiles in both light and dark
-/// themes so reservations stand out distinctly from reddish genre tints.
-const Color epgReservedFillColor = Color(0xFFC62828);
+/// Legacy exported colour kept for existing test references; reserved fill
+/// styling now paints the warm torne orange gradient defined in [TornePalette].
+const Color epgReservedFillColor = Color(0xFFF58A08);
 
 /// Merges all scheduled reservations and currently-recording titles across all
 /// broadcasting bands (terrestrial / BS / CS) into clamped minute ranges in
-/// `[dayStart, dayEnd)` for the left-edge time ruler indicator.
+/// `[dayStart, dayEnd)` for the left & right rainbow time rulers.
 List<({double startMin, double endMin})> buildEpgRulerReservedSpans({
   required List<RecordSchedule> schedules,
   required DateTime dayStart,
@@ -221,9 +226,6 @@ List<({double startMin, double endMin})> buildEpgRulerReservedSpans({
 }
 
 /// Computes the per-channel column width for an EPG grid of [viewportWidth].
-/// Chooses an exact divisor of [viewportWidth] near 172dp (down to 156dp)
-/// so an integer number of columns fills the viewport edge-to-edge without
-/// clipping the rightmost column (e.g., 5 full columns on Fire TV 960dp).
 double resolveEpgChannelWidth(double viewportWidth) {
   if (!viewportWidth.isFinite || viewportWidth <= 0) {
     return _defaultChannelWidth;
@@ -274,8 +276,7 @@ class EpgZoomMetrics {
 }
 
 /// Computes EPG grid dimensions and typography sizes tuned for [zoomScale]
-/// inside a viewport of [viewportWidth]. At `1.0` it matches the unzoomed
-/// defaults identically.
+/// inside a viewport of [viewportWidth].
 EpgZoomMetrics computeEpgZoomMetrics({
   required double viewportWidth,
   required double zoomScale,
@@ -328,9 +329,7 @@ double computeZoomAnchoredOffset({
   return target.clamp(0.0, maxScrollExtent).toDouble();
 }
 
-/// Resolves the horizontal snap target for [pixels] given [channelWidth] and
-/// bounds `[minScrollExtent, maxScrollExtent]`, treating [maxScrollExtent]
-/// as a valid snap stop so right-edge remainders never bounce back left.
+/// Legacy snap target helper kept exported for compatibility.
 double resolveEpgSnapTarget({
   required double pixels,
   required double channelWidth,
@@ -347,88 +346,6 @@ double resolveEpgSnapTarget({
   return gridSnap;
 }
 
-/// Scroll physics that always settles with the grid aligned to a
-/// channel-column boundary (or [ScrollMetrics.maxScrollExtent] at the right
-/// end). Without it the horizontal scroll can rest a few pixels into a column,
-/// leaving the leftmost visible column clipped by the viewport edge (plan 22).
-class _ChannelSnapPhysics extends ScrollPhysics {
-  const _ChannelSnapPhysics({required this.channelWidth, super.parent});
-
-  final double channelWidth;
-
-  @override
-  _ChannelSnapPhysics applyTo(ScrollPhysics? ancestor) => _ChannelSnapPhysics(
-    channelWidth: channelWidth,
-    parent: buildParent(ancestor),
-  );
-
-  @override
-  Simulation? createBallisticSimulation(
-    ScrollMetrics position,
-    double velocity,
-  ) {
-    if ((velocity <= 0.0 && position.pixels <= position.minScrollExtent) ||
-        (velocity >= 0.0 && position.pixels >= position.maxScrollExtent)) {
-      return super.createBallisticSimulation(position, velocity);
-    }
-    final tolerance = toleranceFor(position);
-    final double nearest = resolveEpgSnapTarget(
-      pixels: position.pixels,
-      channelWidth: channelWidth,
-      minScrollExtent: position.minScrollExtent,
-      maxScrollExtent: position.maxScrollExtent,
-    );
-    if (velocity.abs() < tolerance.velocity &&
-        (position.pixels - nearest).abs() < tolerance.distance) {
-      // Already at rest on a boundary: defer to the parent physics,
-      // whose simulation is null in this state, so the position goes
-      // idle. Returning another spring simulation here would loop
-      // forever: BallisticScrollActivity re-enters goBallistic(0) when
-      // its simulation completes, so a degenerate start == end spring
-      // is recreated endlessly, the position never goes idle, and
-      // pointer input to the grid stops being delivered (plan 23).
-      return super.createBallisticSimulation(position, velocity);
-    }
-    if (velocity.abs() < tolerance.velocity) {
-      // Slow or finished drag: settle to the nearest boundary.
-      return ScrollSpringSimulation(
-        spring,
-        position.pixels,
-        nearest,
-        velocity,
-        tolerance: tolerance,
-      );
-    }
-    // Fling: continue to the next boundary in the fling direction.
-    final double target = velocity > 0
-        ? (position.pixels / channelWidth).ceil() * channelWidth
-        : (position.pixels / channelWidth).floor() * channelWidth;
-    if (target == position.pixels) {
-      return super.createBallisticSimulation(position, velocity);
-    }
-    return ScrollSpringSimulation(
-      spring,
-      position.pixels,
-      target.clamp(position.minScrollExtent, position.maxScrollExtent),
-      velocity,
-      tolerance: tolerance,
-    );
-  }
-}
-
-/// Scroll behaviour for the programme guide: on top of the
-/// default drag devices, a pressed mouse button also drags, so
-/// desktop users can pull scrollable parts of this screen
-/// around the way touch users swipe them (5ch request,
-/// 2026-11-21). Applied only around the guide body of this
-/// screen; the rest of the app keeps the standard desktop
-/// behaviour. The grid itself is the exception: it overrides
-/// this with [_EpgGridScrollBehavior] and takes its drags
-/// through [_GuideGridScroll], so that one drag can move both
-/// axes at once. Event tiles still take plain clicks: the
-/// gesture arena only turns a press into a drag once it moves
-/// past the slop, so a click that does not move lands on the
-/// tile exactly as before.
 class _EpgScrollBehavior extends MaterialScrollBehavior {
   const _EpgScrollBehavior();
 
@@ -439,12 +356,6 @@ class _EpgScrollBehavior extends MaterialScrollBehavior {
   };
 }
 
-/// Scroll behaviour for the guide grid subtree: no drag devices
-/// at all. [_GuideGridScroll] drives both of the grid's scroll
-/// positions from one pan recogniser; the scroll views' own
-/// drag recognisers must stay out of the gesture arena
-/// entirely, or they would lock each drag to a single axis
-/// again.
 class _EpgGridScrollBehavior extends MaterialScrollBehavior {
   const _EpgGridScrollBehavior();
 
@@ -452,54 +363,21 @@ class _EpgGridScrollBehavior extends MaterialScrollBehavior {
   Set<PointerDeviceKind> get dragDevices => const <PointerDeviceKind>{};
 }
 
-/// The guide grid: the horizontal channel scroll view around
-/// the vertical day grid, with drags driven by a single pan
-/// recogniser instead of the two scroll views' own drag
-/// recognisers.
-///
-/// A horizontal and a vertical drag recogniser in the same
-/// gesture arena lock a drag to whichever axis crosses the
-/// touch slop first, so a diagonal pull only ever scrolled one
-/// way (reported from the Windows build, 2026-11-21: start
-/// pulling vertically and only vertical moves, start
-/// horizontally and only horizontal moves). Here the grid
-/// subtree's [ScrollConfiguration] offers no drag devices (see
-/// [_EpgGridScrollBehavior]), and one [PanGestureRecognizer]
-/// forwards every update to both scroll positions through the
-/// same hold/drag/end hand-off [Scrollable] itself uses — the
-/// arrangement the framework's two-dimensional scrolling uses
-/// for DiagonalDragBehavior.free. Each position keeps its own
-/// physics, so a released fling still settles the channel axis
-/// on a column boundary, the time ruler stays in step through
-/// the existing controller link, and plain clicks still land
-/// on the event tiles: the pan recogniser only claims a press
-/// once it moves past the slop.
+/// Unified 2D diagonal drag + 2-finger/trackpad pinch zoom container using
+/// smooth free inertial horizontal scrolling (no column-snap braking).
 class _GuideGridScroll extends StatefulWidget {
   const _GuideGridScroll({
     required this.gridController,
     required this.bodyController,
-    required this.channelWidth,
     required this.zoomScale,
     required this.onZoomUpdate,
     required this.child,
   });
 
-  /// Horizontal (channel axis) scroll of the grid.
   final ScrollController gridController;
-
-  /// Vertical (time axis) scroll of the day grid.
   final ScrollController bodyController;
-
-  /// Resolved width of a single channel column.
-  final double channelWidth;
-
-  /// Current zoom scale factor applied to the EPG grid.
   final double zoomScale;
-
-  /// Called as the user pinches (touch 2-finger or trackpad) with the new
-  /// zoom scale and local focal coordinate relative to this viewport.
   final void Function(double newZoom, Offset localFocalPoint) onZoomUpdate;
-
   final Widget child;
 
   @override
@@ -526,7 +404,6 @@ class _GuideGridScrollState extends State<_GuideGridScroll> {
   }
 
   void _disposeHorizontalDrag() => _horizontalDrag = null;
-
   void _disposeVerticalDrag() => _verticalDrag = null;
 
   void _startDrags(Offset globalPosition, Offset localPosition) {
@@ -662,7 +539,7 @@ class _GuideGridScrollState extends State<_GuideGridScroll> {
           child: SingleChildScrollView(
             controller: widget.gridController,
             scrollDirection: Axis.horizontal,
-            physics: _ChannelSnapPhysics(channelWidth: widget.channelWidth),
+            physics: const ClampingScrollPhysics(),
             child: widget.child,
           ),
         ),
@@ -671,8 +548,7 @@ class _GuideGridScrollState extends State<_GuideGridScroll> {
   }
 }
 
-/// Screen width at or above which the 地デジ/BS selector is placed inline inside
-/// the AppBar alongside the Search and Refresh actions.
+/// Legacy exported breakpoint constant kept for callers.
 const double epgInlineBandBreakpoint = 600;
 
 class EpgScreen extends ConsumerStatefulWidget {
@@ -684,19 +560,18 @@ class EpgScreen extends ConsumerStatefulWidget {
 
 class _EpgScreenState extends ConsumerState<EpgScreen>
     with WidgetsBindingObserver {
-  /// Selected day as a JST calendar date (stored as a UTC-midnight
-  /// DateTime of the JST date fields, like format.dart's helpers).
-  DateTime? _selectedDay;
+  DateTime? _visibleDay;
+  final ValueNotifier<DateTime?> _visibleDayNotifier = ValueNotifier<DateTime?>(
+    null,
+  );
   bool _scrolledToNow = false;
   int _selectedBand = terrestrialBroadcastingType;
 
-  final _rulerController = ScrollController();
+  final _leftRulerController = ScrollController();
+  final _rightRulerController = ScrollController();
   final _bodyController = ScrollController();
   final _gridController = ScrollController();
   final FocusNode _topBarFocusNode = FocusNode(debugLabel: 'epgTopBar');
-  final FocusNode _daySelectorFocusNode = FocusNode(
-    debugLabel: 'epgDaySelector',
-  );
   final FocusNode _gridFocusNode = FocusNode(debugLabel: 'epgGrid');
   final GlobalKey _gridViewportKey = GlobalKey();
   late final Map<int, bool Function()> _tabBackHandlers;
@@ -707,15 +582,32 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
   double _zoomScale = 1.0;
   bool _showZoomBadge = false;
   Timer? _zoomBadgeTimer;
+  int _headerDropEpoch = 0;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _link(_rulerController, _bodyController);
-    _link(_bodyController, _rulerController);
+    _linkBodyToRulers();
     _tabBackHandlers = ref.read(tabBackHandlersProvider);
     _tabBackHandlers[AppTabs.epg] = _handleBackFromGrid;
+  }
+
+  void _linkBodyToRulers() {
+    _bodyController.addListener(() {
+      if (_syncing) return;
+      _syncing = true;
+      final offset = _bodyController.offset;
+      if (_leftRulerController.hasClients &&
+          (_leftRulerController.offset - offset).abs() > 0.5) {
+        _leftRulerController.jumpTo(offset);
+      }
+      if (_rightRulerController.hasClients &&
+          (_rightRulerController.offset - offset).abs() > 0.5) {
+        _rightRulerController.jumpTo(offset);
+      }
+      _syncing = false;
+    });
   }
 
   void _handleZoomUpdate(double newZoom, Offset localFocalPoint) {
@@ -808,15 +700,6 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
     }
   }
 
-  void _link(ScrollController from, ScrollController to) {
-    from.addListener(() {
-      if (_syncing || !to.hasClients) return;
-      _syncing = true;
-      if ((to.offset - from.offset).abs() > 0.5) to.jumpTo(from.offset);
-      _syncing = false;
-    });
-  }
-
   Timer? _resumeRefreshTimer;
 
   @override
@@ -845,11 +728,12 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
     _zoomBadgeTimer?.cancel();
     _resumeRefreshTimer?.cancel();
     _topBarFocusNode.dispose();
-    _daySelectorFocusNode.dispose();
     _gridFocusNode.dispose();
-    _rulerController.dispose();
+    _leftRulerController.dispose();
+    _rightRulerController.dispose();
     _bodyController.dispose();
     _gridController.dispose();
+    _visibleDayNotifier.dispose();
     super.dispose();
   }
 
@@ -1000,7 +884,8 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
         bandType == csBroadcastingType) {
       _selectedBand = bandType!;
     }
-    _selectedDay = _jstDateOf(target.exitedAt);
+    _visibleDay = _jstDateOf(target.exitedAt);
+    _visibleDayNotifier.value = _visibleDay;
     _scrolledToNow = true;
     _pendingReturnTarget = target;
     setState(() {});
@@ -1023,13 +908,7 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
       final to = visibleGuide.to;
       if (from != null && to != null && visibleGuide.services.isNotEmpty) {
         final firstDay = _jstDateOf(from);
-        final lastDay = _jstDateOf(to.subtract(const Duration(seconds: 1)));
-        final targetDay = _selectedDay ?? _jstDateOf(target.exitedAt);
-        final day =
-            !targetDay.isBefore(firstDay) && !targetDay.isAfter(lastDay)
-            ? targetDay
-            : firstDay;
-        final dayStart = _jstDayStart(day);
+        final timelineStart = _jstDayStart(firstDay);
         if (_gridController.hasClients) {
           final cw = _lastChannelWidth;
           final colOffset = match.serviceIndex * cw;
@@ -1037,17 +916,8 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
           final viewportW = _gridController.position.viewportDimension;
           if (colOffset < curOffset || colOffset + cw > curOffset + viewportW) {
             final centered = colOffset - math.max(0.0, (viewportW - cw) / 2);
-            final snapped = resolveEpgSnapTarget(
-              pixels: centered.clamp(
-                _gridController.position.minScrollExtent,
-                _gridController.position.maxScrollExtent,
-              ),
-              channelWidth: cw,
-              minScrollExtent: _gridController.position.minScrollExtent,
-              maxScrollExtent: _gridController.position.maxScrollExtent,
-            );
             _gridController.jumpTo(
-              snapped.clamp(
+              centered.clamp(
                 _gridController.position.minScrollExtent,
                 _gridController.position.maxScrollExtent,
               ),
@@ -1057,7 +927,7 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
         if (_bodyController.hasClients) {
           final startMin = math.max(
             0,
-            match.event.start.difference(dayStart).inMinutes,
+            match.event.start.difference(timelineStart).inMinutes,
           );
           final targetY = math.max(
             0.0,
@@ -1136,26 +1006,6 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
     _nearestHorizontally(targets, preferredDx).requestFocus();
   }
 
-  bool _focusDaySelector({double? preferredDx}) {
-    final targets = _sortedFocusableDescendants(_daySelectorFocusNode);
-    if (targets.isEmpty) return false;
-    final target = preferredDx == null
-        ? targets.first
-        : _nearestHorizontally(targets, preferredDx);
-    target.requestFocus();
-    final ctx = target.context;
-    if (ctx != null) {
-      unawaited(
-        Scrollable.ensureVisible(
-          ctx,
-          duration: const Duration(milliseconds: 120),
-          alignment: 0.5,
-        ),
-      );
-    }
-    return true;
-  }
-
   bool _focusVisibleGridTile({double? preferredDx}) {
     final vpBox =
         _gridViewportKey.currentContext?.findRenderObject() as RenderBox?;
@@ -1208,11 +1058,7 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
     return true;
   }
 
-  KeyEventResult _handleTopBarKeyEvent(
-    FocusNode node,
-    KeyEvent event, {
-    required bool inlineBand,
-  }) {
+  KeyEventResult _handleTopBarKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
@@ -1239,13 +1085,10 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowDown) {
-      final dx = cur.rect.center.dx;
-      if (!_focusDaySelector(preferredDx: dx)) {
-        _focusVisibleGridTile(preferredDx: dx);
-      }
+      _focusVisibleGridTile(preferredDx: cur.rect.center.dx);
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.arrowUp && inlineBand) {
+    if (key == LogicalKeyboardKey.arrowUp) {
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
@@ -1257,154 +1100,121 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
     return true;
   }
 
-  /// The JST calendar date (as UTC fields) containing [instant].
   static DateTime _jstDateOf(DateTime instant) {
     final jst = instant.toUtc().add(const Duration(hours: 9));
     return DateTime.utc(jst.year, jst.month, jst.day);
   }
 
-  /// The instant a JST calendar date starts.
   static DateTime _jstDayStart(DateTime jstDate) =>
       jstDate.subtract(const Duration(hours: 9));
 
-  Widget _buildBandSelector({required bool showCs}) {
-    return SegmentedButton<int>(
-      segments: [
-        const ButtonSegment<int>(
-          value: terrestrialBroadcastingType,
-          label: Text('地デジ'),
-        ),
-        const ButtonSegment<int>(
-          value: bsBroadcastingType,
-          label: Text('BS'),
-        ),
-        if (showCs)
-          const ButtonSegment<int>(
-            value: csBroadcastingType,
-            label: Text('CS'),
-          ),
-      ],
-      selected: {_selectedBand},
-      onSelectionChanged: (selection) {
-        final nextBand = selection.first;
-        setState(() {
-          _selectedBand = nextBand;
-          _scrolledToNow = false;
-        });
-        _refreshBandOnSwitch(nextBand);
-      },
+  static String _weekdayCharForJstDate(DateTime jstDate) {
+    const chars = ['月', '火', '水', '木', '金', '土', '日'];
+    return chars[(jstDate.weekday - 1).clamp(0, 6)];
+  }
+
+  String _bandShortLabel(int band) => switch (band) {
+    bsBroadcastingType => 'BS',
+    csBroadcastingType => 'CS',
+    _ => '地上',
+  };
+
+  void _jumpToNow(List<DateTime> days) {
+    if (!_bodyController.hasClients || days.isEmpty) return;
+    final guideStart = _jstDayStart(days.first);
+    final now = DateTime.now();
+    final minutes = now.difference(guideStart).inMinutes - 60;
+    final pxPerMin = _pxPerMinute * _zoomScale;
+    final rawTarget = math.max(0.0, minutes * pxPerMin);
+    final clamped = rawTarget.clamp(
+      0.0,
+      _bodyController.position.maxScrollExtent,
+    );
+    unawaited(
+      _bodyController.animateTo(
+        clamped,
+        duration: const Duration(milliseconds: 240),
+        curve: Curves.easeOutCubic,
+      ),
+    );
+    final today = _jstDateOf(now);
+    if (days.contains(today)) {
+      _visibleDayNotifier.value = today;
+      setState(() => _visibleDay = today);
+    }
+  }
+
+  void _jumpToDay(DateTime day, DateTime firstDay) {
+    _visibleDayNotifier.value = day;
+    setState(() => _visibleDay = day);
+    if (!_bodyController.hasClients) return;
+    final dayIdx = day.difference(firstDay).inDays;
+    final pxPerMin = _pxPerMinute * _zoomScale;
+    final target = (dayIdx * 1440.0 * pxPerMin).clamp(
+      0.0,
+      _bodyController.position.maxScrollExtent,
+    );
+    unawaited(
+      _bodyController.animateTo(
+        target,
+        duration: const Duration(milliseconds: 240),
+        curve: Curves.easeOutCubic,
+      ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
+    final uiStyle = ref.watch(appUiStyleProvider);
+    setAppTorneTypography(uiStyle.isTorne);
+    if (uiStyle.isClassic) {
+      return const EpgClassicView();
+    }
     ref.listen<int>(tabIndexProvider, (prev, next) {
       if (prev != AppTabs.epg && next == AppTabs.epg) {
+        setState(() => _headerDropEpoch++);
         _refreshOnReveal();
       }
     });
     final reg = ref.watch(selectedRegistrationProvider);
-    final uiMode = ref.watch(uiControlModeProvider);
     final regs =
         ref.watch(registrationsProvider).value ?? const <RegisteredNasne>[];
     final activeRegs = regs.length > 1
         ? regs
         : (reg != null ? [reg] : const <RegisteredNasne>[]);
     final showCs = _hasCsChannels(activeRegs);
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final inlineBand = constraints.maxWidth >= epgInlineBandBreakpoint;
-        final showHint = constraints.maxWidth >= 760;
-        final actionsRow = reg == null
-            ? null
-            : Focus(
-                focusNode: inlineBand ? _topBarFocusNode : null,
-                canRequestFocus: false,
-                skipTraversal: true,
-                onKeyEvent: (node, event) =>
-                    _handleTopBarKeyEvent(node, event, inlineBand: inlineBand),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (inlineBand) ...[
-                      Center(child: _buildBandSelector(showCs: showCs)),
-                      const SizedBox(width: 8),
-                    ],
-                    IconButton(
-                      icon: const Icon(Icons.search),
-                      tooltip: '番組検索',
-                      onPressed: () {
-                        final searchReg =
-                            _resolveActiveEpgReg(activeRegs, reg) ?? reg;
-                        Navigator.of(context).push(
-                          MaterialPageRoute<void>(
-                            builder: (_) => EpgSearchScreen(reg: searchReg),
-                          ),
-                        );
-                      },
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.refresh),
-                      tooltip: '更新',
-                      onPressed: () => unawaited(_refreshEpgBand(activeRegs)),
-                    ),
-                  ],
-                ),
-              );
+    final p = TornePalette.of(context);
 
-        return Scaffold(
-          appBar: AppBar(
-            title: inlineBand && showHint && reg != null && uiMode.isTv
-                ? Row(
-                    children: [
-                      const Text('番組表'),
-                      const SizedBox(width: 12),
-                      Flexible(
-                        child: Text(
-                          '戻る / メニューで上部へ',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.bodySmall
-                              ?.copyWith(
-                                color: Theme.of(
-                                  context,
-                                ).colorScheme.onSurfaceVariant,
-                              ),
-                        ),
-                      ),
-                    ],
-                  )
-                : const Text('番組表'),
-            actions: [?actionsRow],
-          ),
-          body: reg == null
-              ? NoDeviceView(
-                  onRegister: () => ref
-                      .read(tabIndexProvider.notifier)
-                      .select(AppTabs.settings),
-                )
-              : ScrollConfiguration(
-                  behavior: const _EpgScrollBehavior(),
-                  child: _buildBandGuide(
-                    reg,
-                    showBandRow: !inlineBand,
-                    showCs: showCs,
-                  ),
-                ),
-        );
-      },
+    if (reg == null) {
+      return Scaffold(
+        appBar: AppBar(
+          title: Text('番組表', style: appDisplayHeadingTextStyle()),
+        ),
+        body: NoDeviceView(
+          onRegister: () =>
+              ref.read(tabIndexProvider.notifier).select(AppTabs.settings),
+        ),
+      );
+    }
+
+    return Scaffold(
+      body: DecoratedBox(
+        decoration: BoxDecoration(gradient: p.canvasGradient),
+        child: ScrollConfiguration(
+          behavior: const _EpgScrollBehavior(),
+          child: _buildBandGuide(reg, activeRegs, showCs: showCs),
+        ),
+      ),
     );
   }
 
   Widget _buildBandGuide(
-    RegisteredNasne reg, {
-    required bool showBandRow,
+    RegisteredNasne reg,
+    List<RegisteredNasne> activeRegs, {
     required bool showCs,
   }) {
+    final p = TornePalette.of(context);
     final band = _selectedBand;
-    final regs =
-        ref.watch(registrationsProvider).value ?? const <RegisteredNasne>[];
-    final activeRegs = regs.length > 1 ? regs : <RegisteredNasne>[reg];
     final isMultiNasne = activeRegs.length > 1;
     var guideReg = reg;
     var guideAsync = ref.watch(_guideProviderForBand(reg, band));
@@ -1438,95 +1248,117 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
     ];
     final reservedStyle = ref.watch(epgReservedStyleProvider);
     final logos = _watchLogosForBand(guideReg, band);
+    final showSubchannels = ref.watch(showSubchannelsProvider);
+    final hiddenGenres = ref.watch(hiddenEpgGenresProvider);
+
+    final guideValue = guideAsync.value;
+    final visibleGuide = guideValue != null
+        ? guideWithSubchannelSetting(guideValue, showSubchannels)
+        : null;
+
+    final List<DateTime> days;
+    if (visibleGuide != null &&
+        visibleGuide.from != null &&
+        visibleGuide.to != null &&
+        visibleGuide.services.isNotEmpty) {
+      final firstDay = _jstDateOf(visibleGuide.from!);
+      final lastDay = _jstDateOf(
+        visibleGuide.to!.subtract(const Duration(seconds: 1)),
+      );
+      days = <DateTime>[
+        for (
+          var d = firstDay;
+          !d.isAfter(lastDay) && d.difference(firstDay).inDays < 366;
+          d = d.add(const Duration(days: 1))
+        )
+          d,
+      ];
+    } else {
+      days = const [];
+    }
+
+    final today = _jstDateOf(DateTime.now());
+    final activeDay = days.isNotEmpty
+        ? (_visibleDay != null && days.contains(_visibleDay)
+              ? _visibleDay!
+              : (days.contains(today) ? today : days.first))
+        : today;
 
     return Column(
       children: [
-        if (showBandRow)
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            child: Focus(
-              focusNode: _topBarFocusNode,
-              canRequestFocus: false,
-              skipTraversal: true,
-              onKeyEvent: (node, event) =>
-                  _handleTopBarKeyEvent(node, event, inlineBand: false),
-              child: _buildBandSelector(showCs: showCs),
-            ),
+        TorneHeaderDropEntrance(
+          triggerEpoch: _headerDropEpoch,
+          child: _buildSymmetricTopChrome(
+            p: p,
+            activeRegs: activeRegs,
+            guideReg: guideReg,
+            days: days,
+            activeDay: activeDay,
+            today: today,
+            showCs: showCs,
           ),
+        ),
         Expanded(
           child: guideAsync.when(
             skipLoadingOnReload: true,
             skipLoadingOnRefresh: guideAsync.hasValue,
-            skipError: guideAsync.hasValue,
             loading: () => const LoadingView(),
-            error: (e, _) => ErrorView(
-              message: userMessageForError(e),
-              onRetry: () {
-                for (final r in activeRegs) {
-                  _invalidateBandForReg(r, band);
-                }
-              },
+            error: (err, _) => ErrorView(
+              message: userMessageForError(err),
+              onRetry: () => _invalidateBandForReg(guideReg, band),
             ),
             data: (guide) {
-              final visibleGuide = guideWithSubchannelSetting(
-                guide,
-                ref.watch(showSubchannelsProvider),
-              );
-              final pendingTarget = _pendingReturnTarget;
-              if (pendingTarget != null) {
-                if (pendingTarget.bandType == null ||
-                    pendingTarget.bandType == _selectedBand) {
-                  _scheduleLiveReturnCursorSync(visibleGuide, pendingTarget);
-                } else if (pendingTarget.bandType !=
-                        terrestrialBroadcastingType &&
-                    pendingTarget.bandType != bsBroadcastingType &&
-                    pendingTarget.bandType != csBroadcastingType) {
-                  _pendingReturnTarget = null;
-                }
+              final resolved = visibleGuide!;
+              if (days.isEmpty || resolved.services.isEmpty) {
+                return const Center(child: Text('番組データがありません。'));
               }
-              return _GuideView(
+              if (_pendingReturnTarget != null) {
+                _scheduleLiveReturnCursorSync(resolved, _pendingReturnTarget!);
+              }
+              final pendingKey = _pendingFocusTileKey;
+              return _ContinuousGuideView(
                 reg: guideReg,
-                guide: visibleGuide,
+                ref: ref,
+                activeRegs: activeRegs,
+                guide: resolved,
+                days: days,
                 ownedSchedules: ownedSchedules,
                 isMultiNasne: isMultiNasne,
                 recordingTitles: recordingTitles,
                 reservedStyle: reservedStyle,
-                hiddenGenres: ref.watch(hiddenEpgGenresProvider),
-                onWatchEvent: (channel) =>
-                    unawaited(_handleWatchFromGuide(guideReg, channel)),
+                hiddenGenres: hiddenGenres,
+                onWatchEvent: (ch) =>
+                    unawaited(_handleWatchFromGuide(guideReg, ch)),
                 logos: logos,
-                selectedDay: _selectedDay,
-                onSelectDay: (day) => setState(() {
-                  _selectedDay = day;
-                  _scrolledToNow = false;
-                }),
-                rulerController: _rulerController,
+                leftRulerController: _leftRulerController,
+                rightRulerController: _rightRulerController,
                 bodyController: _bodyController,
                 gridController: _gridController,
-                daySelectorFocusNode: _daySelectorFocusNode,
                 gridFocusNode: _gridFocusNode,
                 gridViewportKey: _gridViewportKey,
-                onJumpToTopBar: ({double? preferredDx}) =>
-                    _focusTopBar(preferredDx: preferredDx),
-                onJumpToDaySelector: ({double? preferredDx}) =>
-                    _focusDaySelector(preferredDx: preferredDx),
-                onJumpToVisibleGrid: ({double? preferredDx}) =>
-                    _focusVisibleGridTile(preferredDx: preferredDx),
+                onJumpToTopBar: _focusTopBar,
                 onEscapeLeftToRail: _focusLeftNavigationRail,
                 scrolledToNow: _scrolledToNow,
                 onScrolledToNow: () => _scrolledToNow = true,
+                onVisibleDayChanged: (day) {
+                  if (_visibleDayNotifier.value != day && mounted) {
+                    _visibleDayNotifier.value = day;
+                  }
+                },
                 onChannelWidthChanged: (w) => _lastChannelWidth = w,
                 zoomScale: _zoomScale,
                 showZoomBadge: _showZoomBadge,
                 onZoomUpdate: _handleZoomUpdate,
                 onResetZoom: _resetZoom,
-                pendingFocusTileKey: _pendingFocusTileKey,
                 onRefresh: () => _refreshEpgBand(activeRegs),
-                onPendingFocusClaimed: () {
-                  if (mounted && _pendingFocusTileKey != null) {
-                    setState(() => _pendingFocusTileKey = null);
-                  }
-                },
+                pendingFocusTileKey: pendingKey,
+                onPendingFocusClaimed: pendingKey == null
+                    ? null
+                    : () {
+                        if (mounted && _pendingFocusTileKey == pendingKey) {
+                          setState(() => _pendingFocusTileKey = null);
+                        }
+                      },
               );
             },
           ),
@@ -1534,12 +1366,292 @@ class _EpgScreenState extends ConsumerState<EpgScreen>
       ],
     );
   }
+
+  /// Symmetric 5-column EPG Top Chrome (`44px | 1fr | 1.15fr | 1fr | 44px`),
+  /// keeping the active date mathematically dead-center on every viewport.
+  Widget _buildSymmetricTopChrome({
+    required TornePalette p,
+    required List<RegisteredNasne> activeRegs,
+    required RegisteredNasne guideReg,
+    required List<DateTime> days,
+    required DateTime activeDay,
+    required DateTime today,
+    required bool showCs,
+  }) {
+    final topInset = MediaQuery.paddingOf(context).top;
+    String formatTopDate(DateTime day) => day == today
+        ? '今日 ${day.day}日(${_weekdayCharForJstDate(day)})'
+        : '${day.day.toString().padLeft(2, '0')}日(${_weekdayCharForJstDate(day)})';
+
+    Widget hairline() => Container(
+      width: 1,
+      height: double.infinity,
+      color: p.isDark
+          ? Colors.black.withValues(alpha: 0.36)
+          : Colors.black.withValues(alpha: 0.12),
+      child: Align(
+        alignment: Alignment.centerRight,
+        child: Container(
+          width: 0.5,
+          color: p.isDark
+              ? Colors.white.withValues(alpha: 0.08)
+              : Colors.white.withValues(alpha: 0.65),
+        ),
+      ),
+    );
+
+    return Focus(
+      focusNode: _topBarFocusNode,
+      canRequestFocus: false,
+      skipTraversal: true,
+      onKeyEvent: _handleTopBarKeyEvent,
+      child: Container(
+        height: topInset + 38,
+        padding: EdgeInsets.only(top: topInset),
+        decoration: BoxDecoration(
+          gradient: p.chromeTopGradient,
+          border: Border(
+            bottom: BorderSide(color: p.epgDividerGold, width: 1.5),
+          ),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Col 1 (44px): Refresh (balances Search on far right)
+            SizedBox(
+              width: 44,
+              child: IconButton(
+                padding: EdgeInsets.zero,
+                iconSize: 18,
+                icon: Icon(Icons.refresh, color: p.textSecondary),
+                tooltip: '更新',
+                onPressed: () => unawaited(_refreshEpgBand(activeRegs)),
+              ),
+            ),
+            hairline(),
+            // Col 2 (flex 100): 現在
+            Expanded(
+              flex: 100,
+              child: _EpgTopSegButton(
+                label: '現在',
+                onTap: () => _jumpToNow(days),
+              ),
+            ),
+            hairline(),
+            // Col 3 (flex 115): Dead-center Date dropdown
+            Expanded(
+              flex: 115,
+              child: ValueListenableBuilder<DateTime?>(
+                valueListenable: _visibleDayNotifier,
+                builder: (context, notifiedDay, _) {
+                  final currentDay =
+                      (days.isNotEmpty &&
+                          notifiedDay != null &&
+                          days.contains(notifiedDay))
+                      ? notifiedDay
+                      : activeDay;
+                  return Builder(
+                    builder: (btnCtx) => _EpgTopSegButton(
+                      label: formatTopDate(currentDay),
+                      isDate: true,
+                      onTap: days.isEmpty
+                          ? null
+                          : () async {
+                              final picked = await showTorneGoldDropdown<DateTime>(
+                                context: context,
+                                anchorContext: btnCtx,
+                                items: [
+                                  for (final d in days)
+                                    TorneDropdownItem(
+                                      value: d,
+                                      label: d == today
+                                          ? '今日 ${d.month}/${d.day}(${_weekdayCharForJstDate(d)})'
+                                          : '${d.month}/${d.day}(${_weekdayCharForJstDate(d)})',
+                                    ),
+                                ],
+                                currentValue: currentDay,
+                              );
+                              if (picked != null && mounted) {
+                                _jumpToDay(picked, days.first);
+                              }
+                            },
+                    ),
+                  );
+                },
+              ),
+            ),
+            hairline(),
+            // Col 4 (flex 100): 地上 / BS / CS dropdown
+            Expanded(
+              flex: 100,
+              child: Builder(
+                builder: (btnCtx) => _EpgTopSegButton(
+                  label: _bandShortLabel(_selectedBand),
+                  onTap: () async {
+                    final picked = await showTorneGoldDropdown<int>(
+                      context: context,
+                      anchorContext: btnCtx,
+                      items: [
+                        const TorneDropdownItem(
+                          value: terrestrialBroadcastingType,
+                          label: '地上',
+                        ),
+                        const TorneDropdownItem(
+                          value: bsBroadcastingType,
+                          label: 'BS',
+                        ),
+                        if (showCs)
+                          const TorneDropdownItem(
+                            value: csBroadcastingType,
+                            label: 'CS',
+                          ),
+                      ],
+                      currentValue: _selectedBand,
+                    );
+                    if (picked != null && picked != _selectedBand && mounted) {
+                      _visibleDayNotifier.value = null;
+                      setState(() {
+                        _selectedBand = picked;
+                        _scrolledToNow = false;
+                        _visibleDay = null;
+                      });
+                      _refreshBandOnSwitch(picked);
+                    }
+                  },
+                ),
+              ),
+            ),
+            hairline(),
+            // Col 5 (44px): Search icon
+            SizedBox(
+              width: 44,
+              child: IconButton(
+                padding: EdgeInsets.zero,
+                iconSize: 18,
+                icon: Icon(Icons.search, color: p.textSecondary),
+                tooltip: '番組検索',
+                onPressed: () {
+                  final searchReg =
+                      _resolveActiveEpgReg(activeRegs, guideReg) ?? guideReg;
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => EpgSearchScreen(reg: searchReg),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
-class _GuideView extends StatelessWidget {
-  const _GuideView({
+class _EpgTopSegButton extends StatefulWidget {
+  const _EpgTopSegButton({
+    required this.label,
+    required this.onTap,
+    this.isDate = false,
+  });
+
+  final String label;
+  final VoidCallback? onTap;
+  final bool isDate;
+
+  @override
+  State<_EpgTopSegButton> createState() => _EpgTopSegButtonState();
+}
+
+class _EpgTopSegButtonState extends State<_EpgTopSegButton> {
+  bool _focused = false;
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = TornePalette.of(context);
+    return Builder(
+      builder: (tapCtx) {
+        void activate() {
+          if (widget.onTap == null) return;
+          showTorneTapRing(tapCtx, borderRadius: BorderRadius.circular(3));
+          widget.onTap!();
+        }
+
+        return FocusableActionDetector(
+          enabled: widget.onTap != null,
+          onShowFocusHighlight: (v) {
+            if (_focused != v) setState(() => _focused = v);
+          },
+          onShowHoverHighlight: (v) {
+            if (_hovered != v) setState(() => _hovered = v);
+          },
+          shortcuts: const <ShortcutActivator, Intent>{
+            SingleActivator(LogicalKeyboardKey.select, includeRepeats: false):
+                ActivateIntent(),
+            SingleActivator(LogicalKeyboardKey.enter, includeRepeats: false):
+                ActivateIntent(),
+          },
+          actions: <Type, Action<Intent>>{
+            ActivateIntent: CallbackAction<ActivateIntent>(
+              onInvoke: (_) {
+                activate();
+                return null;
+              },
+            ),
+          },
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: widget.onTap != null ? activate : null,
+            child: Container(
+              decoration: BoxDecoration(
+                color: _hovered
+                    ? Colors.white.withValues(alpha: p.isDark ? 0.06 : 0.32)
+                    : Colors.transparent,
+                border: _focused
+                    ? Border.all(color: p.focusAmber, width: 2.2)
+                    : null,
+              ),
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              child: Text(
+                widget.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: widget.isDate
+                    ? appDateTimeTextStyle(
+                        TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: p.textPrimary,
+                        ),
+                      )
+                    : appGothicTextStyle(
+                        TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: p.textPrimary,
+                        ),
+                      ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Seamless multi-day continuous EPG grid with left & right rainbow hour
+/// columns, 0:00 midnight day dividers, bidirectional visible-date syncing,
+/// and lightweight ±12h window culling.
+class _ContinuousGuideView extends StatefulWidget {
+  const _ContinuousGuideView({
     required this.reg,
+    required this.ref,
+    required this.activeRegs,
     required this.guide,
+    required this.days,
     required this.ownedSchedules,
     required this.isMultiNasne,
     required this.recordingTitles,
@@ -1547,20 +1659,17 @@ class _GuideView extends StatelessWidget {
     required this.hiddenGenres,
     required this.onWatchEvent,
     required this.logos,
-    required this.selectedDay,
-    required this.onSelectDay,
-    required this.rulerController,
+    required this.leftRulerController,
+    required this.rightRulerController,
     required this.bodyController,
     required this.gridController,
-    required this.daySelectorFocusNode,
     required this.gridFocusNode,
     required this.gridViewportKey,
     required this.onJumpToTopBar,
-    required this.onJumpToDaySelector,
-    required this.onJumpToVisibleGrid,
     required this.onEscapeLeftToRail,
     required this.scrolledToNow,
     required this.onScrolledToNow,
+    required this.onVisibleDayChanged,
     this.onChannelWidthChanged,
     this.zoomScale = 1.0,
     this.showZoomBadge = false,
@@ -1572,34 +1681,28 @@ class _GuideView extends StatelessWidget {
   });
 
   final RegisteredNasne reg;
+  final WidgetRef ref;
+  final List<RegisteredNasne> activeRegs;
   final EpgGuide guide;
+  final List<DateTime> days;
   final List<OwnedRecordSchedule> ownedSchedules;
   final bool isMultiNasne;
   final List<RecordedTitle> recordingTitles;
   final EpgReservedStyle reservedStyle;
-
-  /// Genres the viewer marked as not watched (plan 95):
-  /// their tiles paint blank.
   final Set<int> hiddenGenres;
-
-  /// Opens live viewing for a guide channel (plan 95);
-  /// offered from the event detail while the event is on air.
   final void Function(Channel channel) onWatchEvent;
   final Map<int, List<int>> logos;
-  final DateTime? selectedDay;
-  final ValueChanged<DateTime> onSelectDay;
-  final ScrollController rulerController;
+  final ScrollController leftRulerController;
+  final ScrollController rightRulerController;
   final ScrollController bodyController;
   final ScrollController gridController;
-  final FocusNode daySelectorFocusNode;
   final FocusNode gridFocusNode;
   final GlobalKey gridViewportKey;
   final void Function({double? preferredDx}) onJumpToTopBar;
-  final bool Function({double? preferredDx}) onJumpToDaySelector;
-  final bool Function({double? preferredDx}) onJumpToVisibleGrid;
   final bool Function(double referenceY) onEscapeLeftToRail;
   final bool scrolledToNow;
   final VoidCallback onScrolledToNow;
+  final ValueChanged<DateTime> onVisibleDayChanged;
   final ValueChanged<double>? onChannelWidthChanged;
   final double zoomScale;
   final bool showZoomBadge;
@@ -1609,12 +1712,127 @@ class _GuideView extends StatelessWidget {
   final String? pendingFocusTileKey;
   final VoidCallback? onPendingFocusClaimed;
 
+  @override
+  State<_ContinuousGuideView> createState() => _ContinuousGuideViewState();
+}
+
+class _ContinuousGuideViewState extends State<_ContinuousGuideView> {
+  int _windowChunk = 0;
+  int _renderedStartCol = 0;
+  int _renderedEndCol = 0;
+  double _lastVpW = 0;
+  double _lastVpH = 0;
+  double _lastChW = 180.0;
+
+  Map<int, Uint8List> _normalizedLogos = const {};
+  Map<int, List<OwnedRecordSchedule>> _schedulesByService = const {};
+  final Map<String, ParsedBroadcastTitle> _parsedTitleCache = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _rebuildLogoCache();
+    _rebuildScheduleIndex();
+    widget.bodyController.addListener(_handleBodyScroll);
+    widget.gridController.addListener(_handleGridScroll);
+  }
+
+  @override
+  void didUpdateWidget(covariant _ContinuousGuideView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(widget.logos, oldWidget.logos)) {
+      _rebuildLogoCache();
+    }
+    if (!identical(widget.ownedSchedules, oldWidget.ownedSchedules)) {
+      _rebuildScheduleIndex();
+    }
+    if (!identical(widget.guide, oldWidget.guide) &&
+        _parsedTitleCache.length > 4000) {
+      _parsedTitleCache.clear();
+    }
+  }
+
+  void _rebuildLogoCache() {
+    if (widget.logos.isEmpty) {
+      _normalizedLogos = const {};
+      return;
+    }
+    final out = <int, Uint8List>{};
+    for (final entry in widget.logos.entries) {
+      final raw = entry.value;
+      if (raw.isEmpty) continue;
+      out[entry.key] = normalizeAribLogoPng(
+        raw is Uint8List ? raw : Uint8List.fromList(raw),
+      );
+    }
+    _normalizedLogos = out;
+  }
+
+  void _rebuildScheduleIndex() {
+    if (widget.ownedSchedules.isEmpty) {
+      _schedulesByService = const {};
+      return;
+    }
+    final out = <int, List<OwnedRecordSchedule>>{};
+    for (final owned in widget.ownedSchedules) {
+      out.putIfAbsent(owned.schedule.channel.serviceId, () => []).add(owned);
+    }
+    _schedulesByService = out;
+  }
+
+  @override
+  void dispose() {
+    widget.bodyController.removeListener(_handleBodyScroll);
+    widget.gridController.removeListener(_handleGridScroll);
+    super.dispose();
+  }
+
+  void _handleBodyScroll() {
+    if (!widget.bodyController.hasClients) return;
+    final pxPerMin = _pxPerMinute * widget.zoomScale;
+    final offset = widget.bodyController.offset;
+    final chunkMinutes = widget.guide.services.length > 10 ? 90.0 : 180.0;
+    final newChunk = math.max(0, (offset / (chunkMinutes * pxPerMin)).floor());
+    if (newChunk != _windowChunk && mounted) {
+      setState(() => _windowChunk = newChunk);
+    }
+
+    // Update top-bar active date when scrolling across 0:00 midnight
+    final guideStart = _EpgScreenState._jstDayStart(widget.days.first);
+    final minutes = math.max(0, ((offset + 48.0) / pxPerMin).round());
+    final visibleDate = _EpgScreenState._jstDateOf(
+      guideStart.add(Duration(minutes: minutes)),
+    );
+    if (widget.days.contains(visibleDate)) {
+      widget.onVisibleDayChanged(visibleDate);
+    }
+  }
+
+  void _handleGridScroll() {
+    final svcCount = widget.guide.services.length;
+    if (svcCount <= 10 || !widget.gridController.hasClients || _lastChW <= 0) {
+      return;
+    }
+    final hOffset = widget.gridController.offset;
+    final firstVisible = math.max(0, (hOffset / _lastChW).floor());
+    final visibleCols = math.max(1, (_lastVpW / _lastChW).ceil());
+    final nextStart = math.max(0, firstVisible - 2);
+    final nextEnd = math.min(svcCount, firstVisible + visibleCols + 2);
+    if ((nextStart != _renderedStartCol || nextEnd != _renderedEndCol) &&
+        mounted) {
+      setState(() {
+        _renderedStartCol = nextStart;
+        _renderedEndCol = nextEnd;
+      });
+    }
+  }
+
   KeyEventResult _handleGridKeyEvent(FocusNode node, KeyEvent event) {
     if (event is KeyDownEvent &&
         (event.logicalKey == LogicalKeyboardKey.contextMenu ||
             event.logicalKey == LogicalKeyboardKey.info ||
             event.logicalKey == LogicalKeyboardKey.escape)) {
-      onJumpToTopBar();
+      widget.onJumpToTopBar();
       return KeyEventResult.handled;
     }
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
@@ -1627,7 +1845,7 @@ class _GuideView extends StatelessWidget {
     final key = event.logicalKey;
     final pRect = primary.rect;
     if (key == LogicalKeyboardKey.arrowUp) {
-      final hasAboveInColumn = gridFocusNode.traversalDescendants.any((n) {
+      final hasAboveInColumn = widget.gridFocusNode.traversalDescendants.any((n) {
         if (n == primary ||
             !n.canRequestFocus ||
             n.skipTraversal ||
@@ -1640,17 +1858,16 @@ class _GuideView extends StatelessWidget {
         return overlapsX && r.center.dy < pRect.top - 1.0;
       });
       if (!hasAboveInColumn) {
-        if (!onJumpToDaySelector(preferredDx: pRect.center.dx)) {
-          onJumpToTopBar(preferredDx: pRect.center.dx);
-        }
+        widget.onJumpToTopBar(preferredDx: pRect.center.dx);
         return KeyEventResult.handled;
       }
       return KeyEventResult.ignored;
     }
     if (key == LogicalKeyboardKey.arrowLeft) {
-      final scrolledLeft = gridController.hasClients && gridController.offset > 1.0;
+      final scrolledLeft =
+          widget.gridController.hasClients && widget.gridController.offset > 1.0;
       if (!scrolledLeft) {
-        final hasLeftColumn = gridFocusNode.traversalDescendants.any((n) {
+        final hasLeftColumn = widget.gridFocusNode.traversalDescendants.any((n) {
           if (n == primary ||
               !n.canRequestFocus ||
               n.skipTraversal ||
@@ -1660,7 +1877,7 @@ class _GuideView extends StatelessWidget {
           final r = n.rect;
           return r.width > 0 && r.height > 0 && r.center.dx < pRect.left - 1.0;
         });
-        if (!hasLeftColumn && onEscapeLeftToRail(pRect.center.dy)) {
+        if (!hasLeftColumn && widget.onEscapeLeftToRail(pRect.center.dy)) {
           return KeyEventResult.handled;
         }
       }
@@ -1670,468 +1887,445 @@ class _GuideView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final from = guide.from;
-    final to = guide.to;
-    if (from == null || to == null || guide.services.isEmpty) {
-      return const Center(child: Text('番組データがありません。'));
-    }
-    final firstDay = _EpgScreenState._jstDateOf(from);
-    final lastDay = _EpgScreenState._jstDateOf(
-      to.subtract(const Duration(seconds: 1)),
-    );
-    final days = <DateTime>[
-      for (
-        var d = firstDay;
-        !d.isAfter(lastDay) &&
-            d.difference(firstDay).inDays < 366;
-        d = d.add(const Duration(days: 1))
-      )
-        d,
-    ];
-    if (days.isEmpty) {
-      return const Center(child: Text('番組データがありません。'));
-    }
-    final today = _EpgScreenState._jstDateOf(DateTime.now());
-    final day = selectedDay != null && days.contains(selectedDay)
-        ? selectedDay!
-        : (days.contains(today) ? today : days.first);
-    final dayStart = _EpgScreenState._jstDayStart(day);
-    final dayEnd = dayStart.add(const Duration(days: 1));
-    final schedules = [for (final o in ownedSchedules) o.schedule];
+    final days = widget.days;
+    final guideStart = _EpgScreenState._jstDayStart(days.first);
+    final guideEnd = _EpgScreenState._jstDayStart(
+      days.last,
+    ).add(const Duration(days: 1));
+
+    final schedules = [for (final o in widget.ownedSchedules) o.schedule];
     final reservedSpans = buildEpgRulerReservedSpans(
       schedules: schedules,
-      dayStart: dayStart,
-      dayEnd: dayEnd,
-      recordingTitles: recordingTitles,
+      dayStart: guideStart,
+      dayEnd: guideEnd,
+      recordingTitles: widget.recordingTitles,
     );
 
-    // Initial position: one hour before "now" when today is shown.
-    if (!scrolledToNow && day == today) {
+    final today = _EpgScreenState._jstDateOf(DateTime.now());
+    if (!widget.scrolledToNow && days.contains(today)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (bodyController.hasClients) {
+        if (widget.bodyController.hasClients) {
           final now = DateTime.now();
-          final minutes = now.difference(dayStart).inMinutes - 60;
-          // Clamp to the scrollable range: late in the evening the
-          // raw target exceeds the maximum extent, and an out-of-range
-          // rest position leaves the grid in a corrected state that
-          // does not accept drags cleanly (plan 23).
+          final minutes = now.difference(guideStart).inMinutes - 60;
           final target = math.max(
-            0,
-            minutes * _pxPerMinute * zoomScale,
-          ).toDouble();
-          bodyController.jumpTo(
-            math.min(target, bodyController.position.maxScrollExtent),
+            0.0,
+            minutes * _pxPerMinute * widget.zoomScale,
+          );
+          widget.bodyController.jumpTo(
+            math.min(target, widget.bodyController.position.maxScrollExtent),
           );
         }
-        onScrolledToNow();
+        widget.onScrolledToNow();
       });
     }
 
-    final rulerPxPerMinute = _pxPerMinute * zoomScale;
-    final rulerFontSize = (11.0 * zoomScale.clamp(0.80, 1.35))
-        .clamp(9.0, 15.0)
+    final rulerPxPerMinute = _pxPerMinute * widget.zoomScale;
+    final rulerFontSize = (10.0 * widget.zoomScale.clamp(0.80, 1.35))
+        .clamp(8.0, 13.0)
         .toDouble();
-    final isZoomed = (zoomScale - 1.0).abs() >= 0.01;
+    final isZoomed = (widget.zoomScale - 1.0).abs() >= 0.01;
+    final totalHours = days.length * 24;
+    final svcCount = widget.guide.services.length;
+    final useTightCulling = svcCount > 10;
 
-    return Column(
+    // Frame-1 prediction avoids double mount/teardown when initial jump-to-now fires.
+    final double curOffset;
+    if (widget.bodyController.hasClients) {
+      curOffset = widget.bodyController.offset;
+    } else if (!widget.scrolledToNow && days.contains(today)) {
+      final initMin = math.max(
+        0.0,
+        (DateTime.now().difference(guideStart).inMinutes - 60).toDouble(),
+      );
+      curOffset = initMin * rulerPxPerMinute;
+    } else {
+      curOffset = 0.0;
+    }
+    final curMin = curOffset / rulerPxPerMinute;
+    final visibleMins = useTightCulling
+        ? (_lastVpH > 0
+              ? ((_lastVpH / rulerPxPerMinute).ceil())
+              : 360)
+        : 1440;
+    final backMin = useTightCulling ? 240 : 720;
+    final aheadMin = useTightCulling ? (visibleMins + 300) : 1440;
+    final windowStart = guideStart.add(
+      Duration(minutes: math.max(0, (curMin - backMin).floor())),
+    );
+    final windowEnd = guideStart.add(
+      Duration(minutes: math.min(totalHours * 60, (curMin + aheadMin).ceil())),
+    );
+
+    return Stack(
       children: [
-        _DaySelector(
-          days: days,
-          selected: day,
-          onSelect: onSelectDay,
-          focusNode: daySelectorFocusNode,
-          onJumpUpToTopBar: (dx) => onJumpToTopBar(preferredDx: dx),
-          onJumpDownToGrid: (dx) => onJumpToVisibleGrid(preferredDx: dx),
-          onEscapeLeftToRail: onEscapeLeftToRail,
-        ),
-        const Divider(height: 1),
-        Expanded(
-          child: Stack(
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Left 18px 3-hour rainbow column + solid red reserved spans
+            SizedBox(
+              width: _rulerWidth,
+              child: Column(
                 children: [
-                  SizedBox(
-                    width: _rulerWidth,
-                    child: Column(
-                      children: [
-                        const SizedBox(height: _headerHeight),
-                        Expanded(
-                          child: _TimeRuler(
-                            controller: rulerController,
-                            reservedSpans: reservedSpans,
-                            pxPerMinute: rulerPxPerMinute,
-                            fontSize: rulerFontSize,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const VerticalDivider(width: 1),
+                  const SizedBox(height: _headerHeight),
                   Expanded(
-                    child: Focus(
-                      focusNode: gridFocusNode,
-                      canRequestFocus: false,
-                      skipTraversal: true,
-                      onKeyEvent: _handleGridKeyEvent,
-                      child: LayoutBuilder(
-                        builder: (context, constraints) {
-                          final metrics = computeEpgZoomMetrics(
-                            viewportWidth: constraints.maxWidth,
-                            zoomScale: zoomScale,
-                          );
-                          final channelWidth = metrics.channelWidth;
-                          onChannelWidthChanged?.call(channelWidth);
-                          return _GuideGridScroll(
-                            gridController: gridController,
-                            bodyController: bodyController,
-                            channelWidth: channelWidth,
-                            zoomScale: zoomScale,
-                            onZoomUpdate: onZoomUpdate,
-                            child: SizedBox(
-                              width: channelWidth * guide.services.length,
-                              child: Column(
-                                children: [
-                                  _ChannelHeader(
-                                    services: guide.services,
-                                    logos: logos,
-                                    channelWidth: channelWidth,
-                                    metrics: metrics,
-                                  ),
-                                  Expanded(
-                                    key: gridViewportKey,
-                                    child: _DayGrid(
-                                      reg: reg,
-                                      services: guide.services,
-                                      ownedSchedules: ownedSchedules,
-                                      isMultiNasne: isMultiNasne,
-                                      reservedStyle: reservedStyle,
-                                      hiddenGenres: hiddenGenres,
-                                      onWatchEvent: onWatchEvent,
-                                      dayStart: dayStart,
-                                      dayEnd: dayEnd,
-                                      controller: bodyController,
-                                      channelWidth: channelWidth,
-                                      metrics: metrics,
-                                      pendingFocusTileKey: pendingFocusTileKey,
-                                      onRefresh: onRefresh,
-                                      onPendingFocusClaimed:
-                                          onPendingFocusClaimed,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          );
-                        },
+                    child: RepaintBoundary(
+                      child: _TorneRainbowHourRuler(
+                        controller: widget.leftRulerController,
+                        totalHours: totalHours,
+                        reservedSpans: reservedSpans,
+                        pxPerMinute: rulerPxPerMinute,
+                        fontSize: rulerFontSize,
                       ),
                     ),
                   ),
                 ],
               ),
-              if (showZoomBadge || isZoomed)
-                Positioned(
-                  top: _headerHeight + 8,
-                  right: 12,
-                  child: Material(
-                    color: Colors.black.withValues(alpha: 0.72),
-                    borderRadius: BorderRadius.circular(16),
-                    child: InkWell(
-                      key: const ValueKey('epg_zoom_badge'),
-                      borderRadius: BorderRadius.circular(16),
-                      onTap: onResetZoom,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 5,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
+            ),
+
+            // Center 2D Grid
+            Expanded(
+              child: Focus(
+                focusNode: widget.gridFocusNode,
+                canRequestFocus: false,
+                skipTraversal: true,
+                onKeyEvent: _handleGridKeyEvent,
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final vpW = constraints.maxWidth;
+                    final vpH = constraints.maxHeight;
+                    final metrics = computeEpgZoomMetrics(
+                      viewportWidth: vpW,
+                      zoomScale: widget.zoomScale,
+                    );
+                    final channelWidth = metrics.channelWidth;
+                    _lastVpW = vpW;
+                    _lastVpH = vpH;
+                    _lastChW = channelWidth;
+                    widget.onChannelWidthChanged?.call(channelWidth);
+
+                    final int startCol;
+                    final int endCol;
+                    if (!useTightCulling || channelWidth <= 0) {
+                      startCol = 0;
+                      endCol = svcCount;
+                    } else {
+                      final hOffset = widget.gridController.hasClients
+                          ? widget.gridController.offset
+                          : 0.0;
+                      final firstVisible =
+                          math.max(0, (hOffset / channelWidth).floor());
+                      final visibleCols =
+                          math.max(1, (vpW / channelWidth).ceil());
+                      startCol = math.max(0, firstVisible - 2);
+                      endCol = math.min(svcCount, firstVisible + visibleCols + 2);
+                    }
+                    _renderedStartCol = startCol;
+                    _renderedEndCol = endCol;
+
+                    return _GuideGridScroll(
+                      gridController: widget.gridController,
+                      bodyController: widget.bodyController,
+                      zoomScale: widget.zoomScale,
+                      onZoomUpdate: widget.onZoomUpdate,
+                      child: SizedBox(
+                        width: channelWidth * svcCount,
+                        child: Column(
                           children: [
-                            const Icon(
-                              Icons.zoom_in,
-                              color: Colors.white,
-                              size: 14,
+                            RepaintBoundary(
+                              child: _ChannelHeader(
+                                services: widget.guide.services,
+                                startCol: startCol,
+                                endCol: endCol,
+                                logos: _normalizedLogos,
+                                channelWidth: channelWidth,
+                                metrics: metrics,
+                              ),
                             ),
-                            const SizedBox(width: 4),
-                            Text(
-                              isZoomed
-                                  ? '${(zoomScale * 100).round()}% · リセット'
-                                  : '100%',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
+                            Expanded(
+                              key: widget.gridViewportKey,
+                              child: RepaintBoundary(
+                                child: _ContinuousDayGrid(
+                                  reg: widget.reg,
+                                  ref: widget.ref,
+                                  activeRegs: widget.activeRegs,
+                                  services: widget.guide.services,
+                                  startCol: startCol,
+                                  endCol: endCol,
+                                  logos: _normalizedLogos,
+                                  schedulesByService: _schedulesByService,
+                                  parsedTitleCache: _parsedTitleCache,
+                                  isMultiNasne: widget.isMultiNasne,
+                                  reservedStyle: widget.reservedStyle,
+                                  hiddenGenres: widget.hiddenGenres,
+                                  onWatchEvent: widget.onWatchEvent,
+                                  guideStart: guideStart,
+                                  guideEnd: guideEnd,
+                                  days: days,
+                                  windowStart: windowStart,
+                                  windowEnd: windowEnd,
+                                  controller: widget.bodyController,
+                                  channelWidth: channelWidth,
+                                  metrics: metrics,
+                                  pendingFocusTileKey: widget.pendingFocusTileKey,
+                                  onRefresh: widget.onRefresh,
+                                  onPendingFocusClaimed:
+                                      widget.onPendingFocusClaimed,
+                                ),
                               ),
                             ),
                           ],
                         ),
                       ),
+                    );
+                  },
+                ),
+              ),
+            ),
+
+            // Right 18px 3-hour rainbow column + solid red reserved spans
+            SizedBox(
+              width: _rulerWidth,
+              child: Column(
+                children: [
+                  const SizedBox(height: _headerHeight),
+                  Expanded(
+                    child: RepaintBoundary(
+                      child: _TorneRainbowHourRuler(
+                        controller: widget.rightRulerController,
+                        totalHours: totalHours,
+                        reservedSpans: reservedSpans,
+                        pxPerMinute: rulerPxPerMinute,
+                        fontSize: rulerFontSize,
+                      ),
                     ),
                   ),
-                ),
-            ],
-          ),
+                ],
+              ),
+            ),
+          ],
         ),
+
+        if (widget.showZoomBadge || isZoomed)
+          Positioned(
+            top: _headerHeight + 8,
+            right: _rulerWidth + 10,
+            child: Material(
+              color: Colors.black.withValues(alpha: 0.72),
+              borderRadius: BorderRadius.circular(16),
+              child: InkWell(
+                key: const ValueKey('epg_zoom_badge'),
+                borderRadius: BorderRadius.circular(16),
+                onTap: widget.onResetZoom,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.zoom_in, color: Colors.white, size: 14),
+                      const SizedBox(width: 4),
+                      Text(
+                        isZoomed
+                            ? '${(widget.zoomScale * 100).round()}% · リセット'
+                            : '100%',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
       ],
     );
   }
 }
 
-class _DaySelector extends StatelessWidget {
-  const _DaySelector({
-    required this.days,
-    required this.selected,
-    required this.onSelect,
-    required this.focusNode,
-    required this.onJumpUpToTopBar,
-    required this.onJumpDownToGrid,
-    required this.onEscapeLeftToRail,
-  });
-
-  final List<DateTime> days;
-  final DateTime selected;
-  final ValueChanged<DateTime> onSelect;
-  final FocusNode focusNode;
-  final void Function(double preferredDx) onJumpUpToTopBar;
-  final void Function(double preferredDx) onJumpDownToGrid;
-  final bool Function(double referenceY) onEscapeLeftToRail;
-
-  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
-      return KeyEventResult.ignored;
-    }
-    final targets = focusNode.traversalDescendants
-        .where(
-          (n) => n.canRequestFocus && !n.skipTraversal && n.context != null,
-        )
-        .toList()
-      ..sort((a, b) => a.rect.center.dx.compareTo(b.rect.center.dx));
-    if (targets.isEmpty) return KeyEventResult.ignored;
-    final curIdx = targets.indexWhere((n) => n.hasPrimaryFocus || n.hasFocus);
-    final cur = curIdx >= 0 ? targets[curIdx] : targets.first;
-    final key = event.logicalKey;
-
-    if (key == LogicalKeyboardKey.arrowUp) {
-      onJumpUpToTopBar(cur.rect.center.dx);
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.arrowDown) {
-      onJumpDownToGrid(cur.rect.center.dx);
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.arrowRight) {
-      if (curIdx >= 0 && curIdx + 1 < targets.length) {
-        final next = targets[curIdx + 1];
-        next.requestFocus();
-        if (next.context != null) {
-          unawaited(
-            Scrollable.ensureVisible(
-              next.context!,
-              duration: const Duration(milliseconds: 120),
-              alignment: 0.5,
-            ),
-          );
-        }
-      }
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.arrowLeft) {
-      if (curIdx > 0) {
-        final prev = targets[curIdx - 1];
-        prev.requestFocus();
-        if (prev.context != null) {
-          unawaited(
-            Scrollable.ensureVisible(
-              prev.context!,
-              duration: const Duration(milliseconds: 120),
-              alignment: 0.5,
-            ),
-          );
-        }
-      } else {
-        onEscapeLeftToRail(cur.rect.center.dy);
-      }
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final today = _EpgScreenState._jstDateOf(DateTime.now());
-    return Focus(
-      focusNode: focusNode,
-      canRequestFocus: false,
-      skipTraversal: true,
-      onKeyEvent: _handleKeyEvent,
-      child: SizedBox(
-        height: 48,
-        child: ListView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-          children: [
-            for (final day in days)
-              Padding(
-                padding: const EdgeInsets.only(right: 6),
-                child: ChoiceChip(
-                  label: Text(
-                    day == today
-                        ? '今日 ${day.month}/${day.day}'
-                        : '${day.month}/${day.day} (${formatWeekdayJst(day.add(const Duration(hours: 9)))})',
-                  ),
-                  selected: day == selected,
-                  onSelected: (_) => onSelect(day),
-                ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
+/// Uniform-width glossy black hanging channel header tabs (virtualized).
 class _ChannelHeader extends StatelessWidget {
   const _ChannelHeader({
     required this.services,
+    required this.startCol,
+    required this.endCol,
     required this.logos,
     required this.channelWidth,
     required this.metrics,
   });
 
   final List<EpgServiceGuide> services;
-  final Map<int, List<int>> logos;
+  final int startCol;
+  final int endCol;
+  final Map<int, Uint8List> logos;
   final double channelWidth;
   final EpgZoomMetrics metrics;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final compact = metrics.compactHeader;
-    final logoW = compact ? 28.0 : 38.0;
-    final logoH = compact ? 16.0 : 22.0;
+    final tabW = (channelWidth - 8).clamp(48.0, 128.0);
+    final showMeta = channelWidth >= 100;
+    final logoW = metrics.compactHeader ? 22.0 : 25.0;
+    final logoH = metrics.compactHeader ? 13.0 : 14.0;
+    final leftPad = startCol * channelWidth;
+    final rightPad = math.max(0, services.length - endCol) * channelWidth;
+
     return SizedBox(
       height: _headerHeight,
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          for (final service in services)
+          if (leftPad > 0) SizedBox(width: leftPad),
+          for (var i = startCol; i < endCol; i++)
             () {
-              final rawLogo = logos[service.channel.serviceId];
-              final logoBytes = rawLogo == null || rawLogo.isEmpty
-                  ? null
-                  : (rawLogo is Uint8List
-                        ? rawLogo
-                        : Uint8List.fromList(rawLogo));
+              final service = services[i];
+              final logoBytes = logos[service.channel.serviceId];
               final numberLabel = formatChannelNumber3Digit(
                 service.channel.channelNumber,
               );
               return SizedBox(
                 width: channelWidth,
-                child: Padding(
-                  padding: EdgeInsets.symmetric(
-                    horizontal: compact ? 3 : 6,
-                    vertical: 3,
-                  ),
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      if (logoBytes != null || numberLabel != null) ...[
-                        FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              if (logoBytes != null)
-                                ChannelLogoPlate(
-                                  bytes: logoBytes,
-                                  width: logoW,
-                                  height: logoH,
-                                ),
-                              if (logoBytes != null && numberLabel != null)
-                                SizedBox(width: compact ? 3 : 6),
-                              if (numberLabel != null)
-                                ChannelNumberBadge(
-                                  label: numberLabel,
-                                  compact: true,
-                                ),
-                            ],
+                child: Align(
+                  alignment: Alignment.topCenter,
+                  child: TorneDarkTab(
+                    width: tabW,
+                    height: 25,
+                    padding: const EdgeInsets.symmetric(horizontal: 5),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        if (logoBytes != null) ...[
+                          ChannelLogoPlate(
+                            bytes: logoBytes,
+                            width: logoW,
+                            height: logoH,
+                            darkSurface: true,
                           ),
-                        ),
-                        const SizedBox(height: 2),
+                          if (showMeta) const SizedBox(width: 4),
+                        ],
+                        if (showMeta && numberLabel != null) ...[
+                          Text(
+                            numberLabel,
+                            style: appChannelNumberTextStyle(
+                              const TextStyle(
+                                fontSize: 9.5,
+                                color: Colors.white,
+                                height: 1.0,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 3),
+                        ],
+                        if (showMeta)
+                          Flexible(
+                            child: Text(
+                              service.channel.serviceName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: appChannelNameTextStyle(
+                                TextStyle(
+                                  fontSize: metrics.headerFontSize,
+                                  color: Colors.white,
+                                  height: 1.05,
+                                ),
+                              ),
+                            ),
+                          ),
                       ],
-                      Text(
-                        service.channel.serviceName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          fontSize: metrics.headerFontSize,
-                        ),
-                        textAlign: TextAlign.center,
-                      ),
-                    ],
+                    ),
                   ),
                 ),
               );
             }(),
+          if (rightPad > 0) SizedBox(width: rightPad),
         ],
       ),
     );
   }
 }
 
-class _TimeRuler extends StatelessWidget {
-  const _TimeRuler({
+/// 18px 3-hour rainbow hour ruler rendered via clipped [CustomPainter]s on both
+/// left and right edges, painting merged reservation spans solid recording-red.
+class _TorneRainbowHourRuler extends StatelessWidget {
+  const _TorneRainbowHourRuler({
     required this.controller,
-    this.reservedSpans = const [],
-    this.pxPerMinute = _pxPerMinute,
-    this.fontSize = 12.0,
+    required this.totalHours,
+    required this.reservedSpans,
+    required this.pxPerMinute,
+    required this.fontSize,
   });
 
   final ScrollController controller;
+  final int totalHours;
   final List<({double startMin, double endMin})> reservedSpans;
   final double pxPerMinute;
   final double fontSize;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
-    final barColor = isDark ? Colors.redAccent : const Color(0xFFD32F2F);
+    final p = TornePalette.of(context);
+    final bandH = 60.0 * pxPerMinute;
+    final totalH = totalHours * bandH;
     return SingleChildScrollView(
       controller: controller,
       physics: const NeverScrollableScrollPhysics(),
       child: SizedBox(
-        height: 24 * 60 * pxPerMinute,
+        height: totalH,
         child: Stack(
           children: [
+            Positioned.fill(
+              child: CustomPaint(
+                painter: _RainbowRulerBgPainter(
+                  totalHours: totalHours,
+                  bandH: bandH,
+                ),
+              ),
+            ),
+
+            // Merged cross-band recording/reservation spans painted solid red
             for (final span in reservedSpans)
               Positioned(
                 top: span.startMin * pxPerMinute,
+                left: 0,
                 right: 0,
-                width: 4,
                 height: math.max(
                   4.0,
                   (span.endMin - span.startMin) * pxPerMinute,
                 ),
                 child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: barColor,
-                    borderRadius: BorderRadius.circular(2),
+                  decoration: BoxDecoration(color: p.epgRecBarColor),
+                ),
+              ),
+
+            // Crisp white hour digits drawn above color + red bands (clipped)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: CustomPaint(
+                  painter: _RainbowRulerLabelsPainter(
+                    totalHours: totalHours,
+                    bandH: bandH,
+                    labelStyle: appDateTimeTextStyle(
+                      TextStyle(
+                        fontSize: fontSize,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.white,
+                        shadows: const [
+                          Shadow(
+                            color: Color(0x8C000000),
+                            offset: Offset(0, 1),
+                            blurRadius: 1,
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ),
-            for (var hour = 0; hour < 24; hour++)
-              Positioned(
-                top: hour * 60 * pxPerMinute + 2,
-                left: 0,
-                right: 5,
-                child: Text(
-                  '$hour',
-                  textAlign: TextAlign.center,
-                  style: theme.textTheme.bodySmall?.copyWith(fontSize: fontSize),
-                ),
-              ),
+            ),
           ],
         ),
       ),
@@ -2139,17 +2333,189 @@ class _TimeRuler extends StatelessWidget {
   }
 }
 
-class _DayGrid extends StatelessWidget {
-  const _DayGrid({
+class _RainbowRulerBgPainter extends CustomPainter {
+  const _RainbowRulerBgPainter({
+    required this.totalHours,
+    required this.bandH,
+  });
+
+  final int totalHours;
+  final double bandH;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (bandH <= 0 || totalHours <= 0) return;
+    final clip = canvas.getLocalClipBounds();
+    final startH = (clip.top / bandH).floor().clamp(0, totalHours - 1);
+    final endH = (clip.bottom / bandH).ceil().clamp(0, totalHours);
+    final blockPaint = Paint()..style = PaintingStyle.fill;
+    final linePaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.16)
+      ..strokeWidth = 0.75;
+    final midnightPaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.72)
+      ..strokeWidth = 1.5;
+
+    for (var h = startH; h < endH; h++) {
+      final top = h * bandH;
+      blockPaint.color = torneEpgHourColor(h % 24);
+      canvas.drawRect(
+        Rect.fromLTWH(0, top, size.width, bandH + 0.5),
+        blockPaint,
+      );
+      canvas.drawLine(
+        Offset(0, top),
+        Offset(size.width, top),
+        (h > 0 && h % 24 == 0) ? midnightPaint : linePaint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _RainbowRulerBgPainter old) =>
+      old.totalHours != totalHours || old.bandH != bandH;
+}
+
+class _RainbowRulerLabelsPainter extends CustomPainter {
+  const _RainbowRulerLabelsPainter({
+    required this.totalHours,
+    required this.bandH,
+    required this.labelStyle,
+  });
+
+  final int totalHours;
+  final double bandH;
+  final TextStyle labelStyle;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (bandH <= 0 || totalHours <= 0) return;
+    final clip = canvas.getLocalClipBounds();
+    final startH = (clip.top / bandH).floor().clamp(0, totalHours - 1);
+    final endH = (clip.bottom / bandH).ceil().clamp(0, totalHours);
+    final tp = TextPainter(
+      textDirection: TextDirection.ltr,
+      textAlign: TextAlign.center,
+    );
+    for (var h = startH; h < endH; h++) {
+      tp.text = TextSpan(text: '${h % 24}', style: labelStyle);
+      tp.layout(minWidth: size.width, maxWidth: size.width);
+      tp.paint(canvas, Offset(0, h * bandH + 2));
+    }
+    tp.dispose();
+  }
+
+  @override
+  bool shouldRepaint(covariant _RainbowRulerLabelsPainter old) =>
+      old.totalHours != totalHours ||
+      old.bandH != bandH ||
+      old.labelStyle != labelStyle;
+}
+
+class _EpgGridLinesPainter extends CustomPainter {
+  const _EpgGridLinesPainter({
+    required this.totalHours,
+    required this.bandH,
+    required this.lineColor,
+    required this.midnightColor,
+  });
+
+  final int totalHours;
+  final double bandH;
+  final Color lineColor;
+  final Color midnightColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (bandH <= 0 || totalHours <= 0) return;
+    final clip = canvas.getLocalClipBounds();
+    final startH = (clip.top / bandH).floor().clamp(0, totalHours);
+    final endH = math.min(totalHours, (clip.bottom / bandH).ceil());
+    final linePaint = Paint()
+      ..color = lineColor
+      ..strokeWidth = 0.75;
+    final midnightPaint = Paint()
+      ..color = midnightColor
+      ..strokeWidth = 1.5;
+
+    for (var h = startH; h <= endH; h++) {
+      final y = h * bandH;
+      canvas.drawLine(
+        Offset(0, y),
+        Offset(size.width, y),
+        (h > 0 && h % 24 == 0) ? midnightPaint : linePaint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _EpgGridLinesPainter old) =>
+      old.totalHours != totalHours ||
+      old.bandH != bandH ||
+      old.lineColor != lineColor ||
+      old.midnightColor != midnightColor;
+}
+
+OwnedRecordSchedule? _findMatchingOwnedInService(
+  List<OwnedRecordSchedule>? list,
+  Channel channel,
+  EpgEvent event,
+) {
+  if (list == null || list.isEmpty) return null;
+  for (final o in list) {
+    final s = o.schedule;
+    if (s.channel.broadcastingType != channel.broadcastingType ||
+        s.channel.serviceId != channel.serviceId) {
+      continue;
+    }
+    final eid = parseScheduleEventId(s.desiredMatchingId);
+    if (eid != null &&
+        eid == event.eventId &&
+        s.start.difference(event.start).abs() <= const Duration(hours: 6)) {
+      return o;
+    }
+  }
+  for (final o in list) {
+    final s = o.schedule;
+    if (s.channel.broadcastingType != channel.broadcastingType ||
+        s.channel.serviceId != channel.serviceId) {
+      continue;
+    }
+    if (parseScheduleEventId(s.desiredMatchingId) != null) continue;
+    final exactMatch =
+        s.start.difference(event.start).abs() <= const Duration(minutes: 2) &&
+        s.end.difference(event.end).abs() <= const Duration(minutes: 2);
+    final partialStartMatch =
+        s.end.difference(event.end).abs() <= const Duration(minutes: 2) &&
+        !s.start.isBefore(event.start.subtract(const Duration(minutes: 2))) &&
+        s.start.isBefore(event.end);
+    if (exactMatch || partialStartMatch) {
+      return o;
+    }
+  }
+  return null;
+}
+
+class _ContinuousDayGrid extends StatelessWidget {
+  const _ContinuousDayGrid({
     required this.reg,
+    required this.ref,
+    required this.activeRegs,
     required this.services,
-    required this.ownedSchedules,
+    required this.startCol,
+    required this.endCol,
+    required this.logos,
+    required this.schedulesByService,
+    required this.parsedTitleCache,
     required this.isMultiNasne,
     required this.reservedStyle,
     required this.hiddenGenres,
     required this.onWatchEvent,
-    required this.dayStart,
-    required this.dayEnd,
+    required this.guideStart,
+    required this.guideEnd,
+    required this.days,
+    required this.windowStart,
+    required this.windowEnd,
     required this.controller,
     required this.channelWidth,
     required this.metrics,
@@ -2159,14 +2525,23 @@ class _DayGrid extends StatelessWidget {
   });
 
   final RegisteredNasne reg;
+  final WidgetRef ref;
+  final List<RegisteredNasne> activeRegs;
   final List<EpgServiceGuide> services;
-  final List<OwnedRecordSchedule> ownedSchedules;
+  final int startCol;
+  final int endCol;
+  final Map<int, Uint8List> logos;
+  final Map<int, List<OwnedRecordSchedule>> schedulesByService;
+  final Map<String, ParsedBroadcastTitle> parsedTitleCache;
   final bool isMultiNasne;
   final EpgReservedStyle reservedStyle;
   final Set<int> hiddenGenres;
   final void Function(Channel channel) onWatchEvent;
-  final DateTime dayStart;
-  final DateTime dayEnd;
+  final DateTime guideStart;
+  final DateTime guideEnd;
+  final List<DateTime> days;
+  final DateTime windowStart;
+  final DateTime windowEnd;
   final ScrollController controller;
   final double channelWidth;
   final EpgZoomMetrics metrics;
@@ -2176,76 +2551,151 @@ class _DayGrid extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = TornePalette.of(context);
     final pxPerMinute = metrics.pxPerMinute;
-    final dayHeight = 24 * 60 * pxPerMinute;
+    final totalHours = days.length * 24;
+    final totalHeight = totalHours * 60.0 * pxPerMinute;
+    final now = DateTime.now();
+    final leftPad = startCol * channelWidth;
+    final rightPad = math.max(0, services.length - endCol) * channelWidth;
+
     final scrollChild = SingleChildScrollView(
       physics: onRefresh != null ? const AlwaysScrollableScrollPhysics() : null,
       controller: controller,
       child: SizedBox(
-        height: dayHeight,
+        height: totalHeight,
         child: Stack(
           children: [
-            // Hour gridlines.
-            for (var hour = 0; hour <= 24; hour++)
-              Positioned(
-                top: hour * 60 * pxPerMinute,
-                left: 0,
-                right: 0,
-                child: const Divider(height: 1),
+            // Horizontal hour gridlines & 0:00 midnight day dividers (clipped)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: CustomPaint(
+                  painter: _EpgGridLinesPainter(
+                    totalHours: totalHours,
+                    bandH: 60.0 * pxPerMinute,
+                    lineColor: p.epgCellBorder,
+                    midnightColor: p.epgDividerGold,
+                  ),
+                ),
               ),
+            ),
+
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                for (var i = 0; i < services.length; i++)
-                  SizedBox(
-                    width: channelWidth,
-                    height: dayHeight,
-                    child: Stack(
-                      children: [
-                        for (final event in services[i].events.where(
-                          (e) =>
-                              e.end.isAfter(dayStart) &&
-                              e.start.isBefore(dayEnd),
-                        ))
-                          () {
-                            final tileKey =
-                                '${services[i].channel.serviceId}-${event.eventId}-${event.start}';
-                            return _EventTile(
-                              key: ValueKey(tileKey),
-                              event: event,
-                              channel: services[i].channel,
-                              channelName: services[i].channel.serviceName,
-                              reg: reg,
-                              dayStart: dayStart,
-                              metrics: metrics,
-                              suppressed: epgGenreSuppressed(
-                                event.genreLevel1,
-                                hiddenGenres,
-                              ),
-                              reservedStyle: reservedStyle,
-                              matchedOwnedSchedule: findMatchingOwnedSchedule(
-                                ownedSchedules,
-                                services[i].channel,
-                                event,
-                              ),
-                              showNasneOwnerName: isMultiNasne,
-                              onWatch: () => onWatchEvent(services[i].channel),
-                              isPendingFocusTarget:
-                                  pendingFocusTileKey == tileKey,
-                              onPendingFocusClaimed: onPendingFocusClaimed,
-                            );
-                          }(),
-                      ],
-                    ),
-                  ),
+                if (leftPad > 0) SizedBox(width: leftPad),
+                for (var i = startCol; i < endCol; i++)
+                  () {
+                    final svc = services[i];
+                    final chLogo = logos[svc.channel.serviceId];
+                    final chNum = formatChannelNumber3Digit(
+                      svc.channel.channelNumber,
+                    );
+                    final svcSchedules =
+                        schedulesByService[svc.channel.serviceId];
+                    return Container(
+                      width: channelWidth,
+                      height: totalHeight,
+                      decoration: BoxDecoration(
+                        border: Border(
+                          right: BorderSide(color: p.epgCellBorder, width: 0.8),
+                        ),
+                      ),
+                      child: Stack(
+                        children: [
+                          for (final event in svc.events)
+                            if (event.end.isAfter(windowStart) &&
+                                event.start.isBefore(windowEnd) &&
+                                event.end.isAfter(guideStart) &&
+                                event.start.isBefore(guideEnd))
+                              () {
+                                final tileKey =
+                                    '${svc.channel.serviceId}-${event.eventId}-${event.start}';
+                                final rawTitle = event.title;
+                                final parsed = rawTitle == null
+                                    ? null
+                                    : (parsedTitleCache[rawTitle] ??=
+                                          parseBroadcastTitleBadges(rawTitle));
+                                return _EventTile(
+                                  key: ValueKey(tileKey),
+                                  ref: ref,
+                                  event: event,
+                                  parsedTitle: parsed,
+                                  channel: svc.channel,
+                                  channelName: svc.channel.serviceName,
+                                  channelLogo: chLogo,
+                                  channelNumber: chNum,
+                                  reg: reg,
+                                  activeRegs: activeRegs,
+                                  guideStart: guideStart,
+                                  guideEnd: guideEnd,
+                                  metrics: metrics,
+                                  now: now,
+                                  suppressed: epgGenreSuppressed(
+                                    event.genreLevel1,
+                                    hiddenGenres,
+                                  ),
+                                  reservedStyle: reservedStyle,
+                                  matchedOwnedSchedule:
+                                      _findMatchingOwnedInService(
+                                        svcSchedules,
+                                        svc.channel,
+                                        event,
+                                      ),
+                                  showNasneOwnerName: isMultiNasne,
+                                  onWatch: () => onWatchEvent(svc.channel),
+                                  isPendingFocusTarget:
+                                      pendingFocusTileKey == tileKey,
+                                  onPendingFocusClaimed: onPendingFocusClaimed,
+                                );
+                              }(),
+                        ],
+                      ),
+                    );
+                  }(),
+                if (rightPad > 0) SizedBox(width: rightPad),
               ],
             ),
+
+            // 0:00 Midnight floating day markers visible inside current window
+            for (var dIdx = 1; dIdx < days.length; dIdx++)
+              if (_EpgScreenState._jstDayStart(days[dIdx]).isAfter(
+                    windowStart.subtract(const Duration(minutes: 60)),
+                  ) &&
+                  _EpgScreenState._jstDayStart(days[dIdx]).isBefore(windowEnd))
+                Positioned(
+                  top: dIdx * 1440.0 * pxPerMinute + 2,
+                  left: leftPad + 6,
+                  child: IgnorePointer(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 1.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: p.epgDividerGold.withValues(alpha: 0.9),
+                        borderRadius: BorderRadius.circular(3),
+                      ),
+                      child: Text(
+                        '${days[dIdx].month}/${days[dIdx].day}(${_EpgScreenState._weekdayCharForJstDate(days[dIdx])})',
+                        style: appDateTimeTextStyle(
+                          const TextStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+
             Positioned.fill(
               child: IgnorePointer(
                 child: EpgNowIndicatorLine(
-                  dayStart: dayStart,
-                  dayEnd: dayEnd,
-                  dayHeight: dayHeight,
+                  dayStart: guideStart,
+                  dayEnd: guideEnd,
+                  dayHeight: totalHeight,
                   pxPerMinute: pxPerMinute,
                 ),
               ),
@@ -2264,15 +2714,26 @@ class _DayGrid extends StatelessWidget {
   }
 }
 
+/// Official torne-inspired 3-hour time-of-day colour for EPG minute badges.
+Color epgHourBandColor(int hourJst, {required bool isDark}) =>
+    torneEpgHourColor(hourJst);
+
 class _EventTile extends StatefulWidget {
   const _EventTile({
     super.key,
+    required this.ref,
     required this.event,
+    required this.parsedTitle,
     required this.channel,
     required this.channelName,
+    required this.channelLogo,
+    required this.channelNumber,
     required this.reg,
-    required this.dayStart,
+    required this.activeRegs,
+    required this.guideStart,
+    required this.guideEnd,
     required this.metrics,
+    required this.now,
     required this.suppressed,
     required this.reservedStyle,
     this.matchedOwnedSchedule,
@@ -2282,27 +2743,23 @@ class _EventTile extends StatefulWidget {
     this.onPendingFocusClaimed,
   });
 
+  final WidgetRef ref;
   final EpgEvent event;
+  final ParsedBroadcastTitle? parsedTitle;
   final Channel channel;
   final String channelName;
+  final Uint8List? channelLogo;
+  final String? channelNumber;
   final RegisteredNasne reg;
-  final DateTime dayStart;
+  final List<RegisteredNasne> activeRegs;
+  final DateTime guideStart;
+  final DateTime guideEnd;
   final EpgZoomMetrics metrics;
-
-  /// The event's genre is one the viewer marked as not
-  /// watched (plan 95): the tile paints as a blank of plain
-  /// surface colour — no tint, no text — so it does not draw
-  /// the eye. The slot and the tap (the detail dialog) stay.
+  final DateTime now;
   final bool suppressed;
   final EpgReservedStyle reservedStyle;
-
-  /// Existing scheduled recording matching this broadcast event, if any.
   final OwnedRecordSchedule? matchedOwnedSchedule;
   final bool showNasneOwnerName;
-
-  /// Opens live viewing for this tile's channel (plan 95);
-  /// the detail dialog offers it only while the event is on
-  /// air.
   final VoidCallback onWatch;
   final bool isPendingFocusTarget;
   final VoidCallback? onPendingFocusClaimed;
@@ -2314,6 +2771,9 @@ class _EventTile extends StatefulWidget {
 class _EventTileState extends State<_EventTile> {
   final FocusNode _focusNode = FocusNode(debugLabel: 'epgTile');
   bool _focused = false;
+  Timer? _holdTimer;
+  bool _holdingKey = false;
+  bool _longPressFired = false;
 
   @override
   void initState() {
@@ -2331,8 +2791,16 @@ class _EventTileState extends State<_EventTile> {
     }
   }
 
+  void _cancelHold() {
+    _holdTimer?.cancel();
+    _holdTimer = null;
+    _holdingKey = false;
+    _longPressFired = false;
+  }
+
   @override
   void dispose() {
+    _cancelHold();
     _focusNode.dispose();
     super.dispose();
   }
@@ -2347,27 +2815,148 @@ class _EventTileState extends State<_EventTile> {
     });
   }
 
+  Rect? _anchorGlobalRect() {
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null || !box.attached || !box.hasSize) return null;
+    return box.localToGlobal(Offset.zero) & box.size;
+  }
+
+  void _openDetail() {
+    final matched = widget.matchedOwnedSchedule;
+    final durMin = math.max(1, widget.event.duration.inMinutes);
+    final unitIdx = matched != null
+        ? (widget.activeRegs.indexWhere((r) => r.host == matched.reg.host) + 1)
+        : 1;
+    final qMode = matched?.schedule.desiredQualityMode ?? 230;
+    showEpgEventDetail(
+      context,
+      reg: widget.reg,
+      channel: widget.channel,
+      channelName: widget.channelName,
+      event: widget.event,
+      existingSchedule: matched?.schedule,
+      existingScheduleReg: matched?.reg,
+      reservedNasneName: widget.showNasneOwnerName && matched != null
+          ? nasneDisplayLabel(matched.reg)
+          : null,
+      channelLogo: widget.channelLogo,
+      channelNumber: widget.channelNumber,
+      qualityMode: qMode,
+      nasneUnitNumber: unitIdx > 0 ? unitIdx : 1,
+      sizeLabel: matched != null
+          ? estimateEpgRecordingSizeGb(Duration(minutes: durMin), qMode)
+          : null,
+      onWatch: widget.onWatch,
+    );
+  }
+
+  void _openReserveCard() {
+    final anchorRect = _anchorGlobalRect();
+    unawaited(
+      showTorneEpgReserveDialog(
+        context: context,
+        ref: widget.ref,
+        reg: widget.reg,
+        activeRegs: widget.activeRegs,
+        channel: widget.channel,
+        event: widget.event,
+        channelLogo: widget.channelLogo,
+        channelNumber: widget.channelNumber,
+        matchedOwned: widget.matchedOwnedSchedule,
+        onWatch: widget.onWatch,
+        onOpenDetail: _openDetail,
+        anchorGlobalRect: anchorRect,
+      ),
+    );
+  }
+
+  void _openDrawer() {
+    final anchorRect = _anchorGlobalRect();
+    unawaited(
+      openTorneEpgActionDrawer(
+        context: context,
+        ref: widget.ref,
+        reg: widget.reg,
+        activeRegs: widget.activeRegs,
+        channel: widget.channel,
+        event: widget.event,
+        channelLogo: widget.channelLogo,
+        channelNumber: widget.channelNumber,
+        matchedOwned: widget.matchedOwnedSchedule,
+        onWatch: widget.onWatch,
+        onOpenDetail: _openDetail,
+        anchorGlobalRect: anchorRect,
+      ),
+    );
+  }
+
+  KeyEventResult _handleTileKey(FocusNode node, KeyEvent event) {
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.keyM) {
+      if (event is KeyDownEvent) {
+        _holdTimer?.cancel();
+        _openDrawer();
+      }
+      return KeyEventResult.handled;
+    }
+    final isActivate =
+        key == LogicalKeyboardKey.select ||
+        key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.gameButtonA;
+    if (!isActivate) return KeyEventResult.ignored;
+
+    if (event is KeyDownEvent) {
+      if (_holdingKey) return KeyEventResult.handled;
+      _holdingKey = true;
+      _longPressFired = false;
+      _holdTimer?.cancel();
+      _holdTimer = Timer(const Duration(milliseconds: 450), () {
+        if (!mounted || !_holdingKey) return;
+        _holdingKey = false;
+        _longPressFired = true;
+        _openDrawer();
+      });
+      return KeyEventResult.handled;
+    }
+    if (event is KeyRepeatEvent) return KeyEventResult.handled;
+    if (event is KeyUpEvent) {
+      final wasHolding = _holdingKey;
+      final fired = _longPressFired;
+      _cancelHold();
+      if (wasHolding && !fired) {
+        showTorneTapRing(context, borderRadius: BorderRadius.circular(2));
+        _openReserveCard();
+      }
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
   @override
   Widget build(BuildContext context) {
+    final p = TornePalette.of(context);
     final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
+    final isDark = p.isDark;
     final event = widget.event;
     final matchedOwned = widget.matchedOwnedSchedule;
     final isReserved = matchedOwned != null;
+    final totalMin = widget.guideEnd.difference(widget.guideStart).inMinutes;
     final startMin = math.max(
       0,
-      event.start.difference(widget.dayStart).inMinutes,
+      event.start.difference(widget.guideStart).inMinutes,
     );
     final endMin = math.min(
-      24 * 60,
-      event.end.difference(widget.dayStart).inMinutes,
+      totalMin,
+      event.end.difference(widget.guideStart).inMinutes,
     );
     final m = widget.metrics;
     final top = startMin * m.pxPerMinute;
     final height = math.max(10.0, (endMin - startMin) * m.pxPerMinute - 1);
-    final title = event.title;
-    final parsedTitle = title != null ? parseBroadcastTitleBadges(title) : null;
-    final timeText = formatTimeJst(event.start);
+    final isPast = !isReserved && !event.end.isAfter(widget.now);
+
+    final parsedTitle = widget.parsedTitle;
+    final jstStart = jstWallClock(event.start);
+    final minuteText = jstStart.minute.toString().padLeft(2, '0');
     final focusBorderColor = isDark ? Colors.amberAccent : Colors.black;
     final reservedBorderColor = isDark
         ? Colors.redAccent
@@ -2376,213 +2965,309 @@ class _EventTileState extends State<_EventTile> {
         isReserved && widget.reservedStyle == EpgReservedStyle.fill;
     final useReservedBorder =
         isReserved && widget.reservedStyle == EpgReservedStyle.border;
-    final reservedDotColor = useReservedFill
+    final minuteBadgeBg = useReservedFill
+        ? Colors.white.withValues(alpha: 0.24)
+        : torneEpgHourColor(jstStart.hour);
+    final minuteSqSize = (15.0 * m.badgeScale).clamp(12.0, 19.0);
+    final minuteFontSize = (m.timeFontSize * 0.88).clamp(8.0, 12.5);
+    final minuteStyle = appDateTimeTextStyle(
+      TextStyle(
+        fontSize: minuteFontSize,
+        color: Colors.white,
+        fontWeight: FontWeight.w700,
+        height: 1.0,
+      ),
+    );
+    final titleColor = useReservedFill
         ? Colors.white
-        : reservedBorderColor;
-    final timeStyle = theme.textTheme.labelSmall?.copyWith(
-      fontSize: m.timeFontSize,
-      color: useReservedFill ? Colors.white : theme.colorScheme.primary,
-      fontWeight: FontWeight.bold,
+        : isPast
+        ? p.epgPastText
+        : (isDark
+              ? Colors.white.withValues(alpha: 0.95)
+              : const Color(0xFF1F1F1F));
+    final titleStyle = appProgramTitleTextStyle(
+      theme.textTheme.bodySmall?.copyWith(
+        fontSize: m.titleFontSize,
+        color: titleColor,
+        height: 1.24,
+      ),
     );
-    final titleStyle = theme.textTheme.bodySmall?.copyWith(
-      fontSize: m.titleFontSize,
-      color: useReservedFill ? Colors.white : null,
+    final descFontSize = (m.titleFontSize * 0.84).clamp(8.5, 12.0);
+    final descStyle = appDetailBodyTextStyle(
+      TextStyle(
+        fontSize: descFontSize,
+        color: useReservedFill
+            ? Colors.white.withValues(alpha: 0.88)
+            : isPast
+            ? p.epgPastText
+            : p.textMuted,
+        height: 1.25,
+      ),
     );
-    final maxTitleLines =
-        ((height - 4 - m.timeRowHeightPx) / m.titleLineHeightPx).floor();
-    final compactFontSize = math.max(8.5, m.titleFontSize * 0.85);
+    final rawExcerpt = (event.shortText?.trim().isNotEmpty == true)
+        ? event.shortText!.trim()
+        : (event.description?.trim().isNotEmpty == true
+              ? event.description!.trim()
+              : null);
+    final excerpt = rawExcerpt?.replaceAll(RegExp(r'[\r\n\s\u3000]+'), ' ');
+    final compactFontSize = math.max(8.0, m.titleFontSize * 0.84);
+    final isVeryShort = height < m.titleFontSize * 1.55;
     final hideContent = widget.suppressed && !useReservedFill;
+
+    Widget buildTitleWidget(int maxLines, {bool compact = false}) {
+      if (parsedTitle == null) return const SizedBox.shrink();
+      final effectiveTitleStyle = compact
+          ? titleStyle.copyWith(fontSize: compactFontSize, height: 1.1)
+          : titleStyle;
+      if (parsedTitle.inlineBadges.isEmpty &&
+          parsedTitle.attributeBadges.isEmpty) {
+        return Text(
+          parsedTitle.cleanTitle,
+          style: effectiveTitleStyle,
+          maxLines: maxLines,
+          overflow: TextOverflow.ellipsis,
+        );
+      }
+      return Text.rich(
+        TextSpan(
+          style: effectiveTitleStyle,
+          children: [
+            for (final kind in parsedTitle.inlineBadges)
+              WidgetSpan(
+                alignment: PlaceholderAlignment.middle,
+                child: Padding(
+                  padding: EdgeInsets.only(right: 2.5 * m.badgeScale),
+                  child: EpgInlineTitleBadge(
+                    kind: kind,
+                    inverted: useReservedFill,
+                    compact: compact,
+                    badgeScale: m.badgeScale,
+                  ),
+                ),
+              ),
+            TextSpan(text: parsedTitle.cleanTitle),
+            if (!compact)
+              for (final tag in parsedTitle.attributeBadges)
+                WidgetSpan(
+                  alignment: PlaceholderAlignment.middle,
+                  child: Padding(
+                    padding: EdgeInsets.only(left: 2.5 * m.badgeScale),
+                    child: EpgAttributeMiniBadge(
+                      label: tag,
+                      inverted: useReservedFill,
+                      isDark: isDark,
+                      badgeScale: m.badgeScale,
+                      torneAccent: true,
+                    ),
+                  ),
+                ),
+          ],
+        ),
+        style: effectiveTitleStyle,
+        maxLines: maxLines,
+        overflow: TextOverflow.ellipsis,
+      );
+    }
+
+    // Exact square (borderRadius: 0) uniform-size minute badge
+    final Widget minuteBadge = Container(
+      width: minuteSqSize,
+      height: minuteSqSize,
+      color: minuteBadgeBg,
+      alignment: Alignment.center,
+      child: Text(
+        minuteText,
+        style: isVeryShort
+            ? minuteStyle.copyWith(fontSize: math.max(7.5, minuteFontSize - 1))
+            : minuteStyle,
+        maxLines: 1,
+      ),
+    );
+
     final Widget content = hideContent
         ? const SizedBox.expand()
-        : maxTitleLines >= 1
-        ? Padding(
-            padding: EdgeInsets.symmetric(
-              horizontal: m.compactHeader ? 3 : 4,
-              vertical: 2,
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    if (isReserved) ...[
-                      Icon(
-                        Icons.fiber_manual_record,
-                        size: 10 * m.badgeScale,
-                        color: reservedDotColor,
-                      ),
-                      const SizedBox(width: 2),
-                    ],
-                    Text(
-                      timeText,
-                      style: timeStyle,
-                      maxLines: 1,
-                      overflow: TextOverflow.clip,
-                    ),
-                    if (parsedTitle != null &&
-                        parsedTitle.attributeBadges.isNotEmpty) ...[
-                      const SizedBox(width: 4),
-                      Expanded(
-                        child: SizedBox(
-                          height: 14 * m.badgeScale,
-                          child: ClipRect(
-                            child: Wrap(
-                              spacing: 2,
-                              runSpacing: 4,
-                              crossAxisAlignment: WrapCrossAlignment.center,
-                              children: [
-                                for (final tag in parsedTitle.attributeBadges)
-                                  EpgAttributeMiniBadge(
-                                    label: tag,
-                                    inverted: useReservedFill,
-                                    isDark: isDark,
-                                    badgeScale: m.badgeScale,
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ] else
-                      const Spacer(),
+        : isVeryShort
+        ? ClipRect(
+            child: Padding(
+              padding: EdgeInsets.symmetric(horizontal: m.compactHeader ? 3 : 4),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  minuteBadge,
+                  if (parsedTitle != null) ...[
+                    const SizedBox(width: 4),
+                    Expanded(child: buildTitleWidget(1, compact: true)),
                   ],
-                ),
-                if (parsedTitle != null)
-                  Expanded(
-                    child: EpgFormattedTitleText(
-                      parsed: parsedTitle,
-                      style: titleStyle,
-                      maxLines: maxTitleLines.clamp(1, 5),
-                      inverted: useReservedFill,
-                      badgeScale: m.badgeScale,
-                    ),
-                  ),
-              ],
+                ],
+              ),
             ),
           )
-        : Padding(
-            // Compact form for tiles too short for two lines:
-            // time and title share one small line.
-            padding: EdgeInsets.symmetric(horizontal: m.compactHeader ? 3 : 4),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                if (isReserved) ...[
-                  Icon(
-                    Icons.fiber_manual_record,
-                    size: 9 * m.badgeScale,
-                    color: reservedDotColor,
+        : ClipRect(
+            child: Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: m.compactHeader ? 3 : 4,
+                vertical: 2.5,
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 1),
+                    child: minuteBadge,
                   ),
-                  const SizedBox(width: 2),
-                ],
-                Text(
-                  timeText,
-                  style: timeStyle?.copyWith(
-                    fontSize: compactFontSize,
-                    height: 1.1,
-                  ),
-                ),
-                if (parsedTitle != null) ...[
-                  const SizedBox(width: 4),
-                  Expanded(
-                    child: EpgFormattedTitleText(
-                      parsed: parsedTitle,
-                      style: titleStyle?.copyWith(
-                        fontSize: compactFontSize,
-                        height: 1.1,
-                      ),
-                      maxLines: 1,
-                      inverted: useReservedFill,
-                      compact: true,
-                      badgeScale: m.badgeScale,
+                  SizedBox(width: m.compactHeader ? 3.5 : 5),
+                  if (parsedTitle != null)
+                    Expanded(
+                      child: () {
+                        final availH = math.max(0.0, height - 5.0);
+                        final titleLineH = m.titleFontSize * 1.24;
+                        final descLineH = descFontSize * 1.25;
+                        final showDesc =
+                            excerpt != null &&
+                            availH >= titleLineH + descLineH + 4;
+                        if (showDesc) {
+                          final maxTitleLines = availH >=
+                                  titleLineH * 2 + descLineH + 6
+                              ? math.min(
+                                  3,
+                                  math.max(
+                                    1,
+                                    ((availH - descLineH - 6) / titleLineH)
+                                        .floor(),
+                                  ),
+                                )
+                              : 1;
+                          final descMaxLines = math
+                              .max(
+                                1,
+                                ((availH - titleLineH * maxTitleLines - 4) /
+                                        descLineH)
+                                    .floor(),
+                              )
+                              .clamp(1, 6);
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              buildTitleWidget(maxTitleLines),
+                              Flexible(
+                                child: Padding(
+                                  padding: const EdgeInsets.only(top: 2),
+                                  child: Text(
+                                    excerpt,
+                                    style: descStyle,
+                                    maxLines: descMaxLines,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          );
+                        }
+                        final maxTitleLines = math
+                            .max(1, (availH / titleLineH).floor())
+                            .clamp(1, 6);
+                        return buildTitleWidget(maxTitleLines);
+                      }(),
                     ),
-                  ),
                 ],
-              ],
+              ),
             ),
           );
+
+    final Color bgColor;
+    if (widget.suppressed && !useReservedFill) {
+      bgColor = p.epgCellBg;
+    } else if (isPast) {
+      bgColor = p.epgPastBg;
+    } else if (event.genreLevel1 == 0x3) {
+      bgColor = p.epgDramaBg;
+    } else if (event.genreLevel1 == 0x7) {
+      bgColor = p.epgAnimeBg;
+    } else {
+      bgColor = epgGenreTileColor(
+        genreLevel1: event.genreLevel1,
+        surface: p.epgCellBg,
+        fallback: p.epgCellBg,
+      );
+    }
+
     return Positioned(
       top: top,
-      left: 1,
-      right: 1,
+      left: 0,
+      right: 0,
       height: height.toDouble(),
-      child: DecoratedBox(
-        position: DecorationPosition.foreground,
-        decoration: _focused
-            ? BoxDecoration(
-                borderRadius: BorderRadius.circular(3),
-                border: Border.all(color: focusBorderColor, width: 3),
-              )
-            : useReservedBorder
-            ? BoxDecoration(
-                borderRadius: BorderRadius.circular(3),
-                border: Border.all(color: reservedBorderColor, width: 2.5),
-              )
-            : const BoxDecoration(),
-        child: Material(
-          // Tiles are tinted by the event's genre (plan 86,
-          // plan 85 item 10); events without a known genre
-          // keep the neutral colour they have always had.
-          // A suppressed genre (plan 95) paints the plain
-          // surface instead, with no text below (unless solid-filled for a
-          // scheduled recording).
-          color: useReservedFill
-              ? epgReservedFillColor
-              : widget.suppressed
-              ? theme.colorScheme.surface
-              : epgGenreTileColor(
-                  genreLevel1: event.genreLevel1,
-                  surface: theme.colorScheme.surface,
-                  fallback: theme.colorScheme.surfaceContainerHighest,
-                ),
-          borderRadius: BorderRadius.circular(3),
-          // Tiles too short for their text must not paint outside
-          // their box: spilled glyphs used to bleed into the tile
-          // below and get half-covered there (plan 22).
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            focusNode: _focusNode,
-            borderRadius: BorderRadius.circular(3),
-            focusColor: Colors.transparent,
-            onFocusChange: (focused) {
-              if (_focused != focused) setState(() => _focused = focused);
-            },
-            onTap: () => showEpgEventDetail(
-              context,
-              reg: widget.reg,
-              channel: widget.channel,
-              channelName: widget.channelName,
-              event: event,
-              existingSchedule: matchedOwned?.schedule,
-              existingScheduleReg: matchedOwned?.reg,
-              reservedNasneName:
-                  widget.showNasneOwnerName && matchedOwned != null
-                  ? nasneDisplayLabel(matchedOwned.reg)
-                  : null,
-              onWatch: widget.onWatch,
-            ),
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                content,
-                if (_focused && useReservedBorder)
-                  Positioned.fill(
-                    child: IgnorePointer(
-                      child: Padding(
-                        padding: const EdgeInsets.all(3),
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(1),
-                            border: Border.all(
-                              color: reservedBorderColor,
-                              width: 2,
+      child: Focus(
+        skipTraversal: true,
+        canRequestFocus: false,
+        onFocusChange: (f) {
+          if (!f) _cancelHold();
+        },
+        onKeyEvent: _handleTileKey,
+        child: DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: _focused
+              ? BoxDecoration(
+                  border: Border.all(color: focusBorderColor, width: 3),
+                )
+              : useReservedBorder
+              ? BoxDecoration(
+                  border: Border.all(color: reservedBorderColor, width: 2.5),
+                )
+              : const BoxDecoration(),
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onLongPress: _openDrawer,
+            onSecondaryTap: _openDrawer,
+            child: Material(
+              color: useReservedFill ? epgReservedFillColor : bgColor,
+              clipBehavior: Clip.antiAlias,
+              child: Ink(
+                decoration: useReservedFill
+                    ? BoxDecoration(gradient: p.epgReservedGradient)
+                    : BoxDecoration(
+                        border: Border(
+                          bottom: BorderSide(color: p.epgCellBorder, width: 0.7),
+                        ),
+                      ),
+                child: InkWell(
+                  focusNode: _focusNode,
+                  focusColor: Colors.transparent,
+                  onFocusChange: (focused) {
+                    if (!focused) _cancelHold();
+                    if (_focused != focused) setState(() => _focused = focused);
+                  },
+                  onTap: () {
+                    showTorneTapRing(
+                      context,
+                      borderRadius: BorderRadius.circular(2),
+                    );
+                    _openReserveCard();
+                  },
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      content,
+                      if (_focused && useReservedBorder)
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            child: Padding(
+                              padding: const EdgeInsets.all(3),
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  border: Border.all(
+                                    color: reservedBorderColor,
+                                    width: 2,
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                    ),
+                    ],
                   ),
-              ],
+                ),
+              ),
             ),
           ),
         ),
@@ -2591,27 +3276,7 @@ class _EventTileState extends State<_EventTile> {
   }
 }
 
-/// Shows the programme detail dialog for a guide [event],
-/// with the reservation action wired to the prefilled form
-/// when the event has not ended yet. Shared by the guide
-/// grid's tiles and the programme search results (plan 86),
-/// so both paths offer exactly the same detail and the same
-/// way into a reservation.
-///
-/// Reserve from the guide (plan 28): opens the create form
-/// prefilled with this event, through the same XSRS create
-/// path as a manual reservation. Events that have already
-/// ended cannot be reserved.
-///
-/// Watch from the guide (plan 95): while the event is on air,
-/// [onWatch] — wired by the caller to the channel's live
-/// viewing — is offered next to the reservation. Before the
-/// start and after the end there is nothing of this event to
-/// watch (the live stream carries whatever is on air then),
-/// so the action is not shown at all.
-/// Parses the 4th comma-separated element (EIT `event_id`) from an XSRS
-/// `desiredMatchingID` string (e.g. `,,0x7880,0x12ab`). Returns `null` when
-/// absent, malformed, or `<= 0` (manual time-based reservations use `0`).
+/// Parses EIT `event_id` from XSRS `desiredMatchingID`.
 int? parseScheduleEventId(String desiredMatchingId) {
   final parts = desiredMatchingId.split(',');
   if (parts.length < 4) return null;
@@ -2624,9 +3289,7 @@ int? parseScheduleEventId(String desiredMatchingId) {
   return parsed;
 }
 
-/// Finds an active reservation matching [event] on [channel], matching on EIT
-/// `eventId` first and falling back to an exact start/end time match for
-/// manual reservations (`eventId == 0`).
+/// Finds an active reservation matching [event] on [channel].
 RecordSchedule? findMatchingSchedule(
   List<RecordSchedule> schedules,
   Channel channel,
@@ -2665,9 +3328,7 @@ RecordSchedule? findMatchingSchedule(
 }
 
 /// Resolves the EPG column index, active broadcast [EpgEvent], and corresponding
-/// tile key matching [targetChannel] at [now] inside [guide]. When a
-/// subchannel is hidden from [guide], falls back to the main channel sharing
-/// `(networkId, transportStreamId)`.
+/// tile key matching [targetChannel] at [now] inside [guide].
 ({int serviceIndex, EpgEvent event, String tileKey})?
 findEpgTileTargetForLiveChannel({
   required EpgGuide guide,
@@ -2714,6 +3375,9 @@ OwnedRecordSchedule? findMatchingOwnedSchedule(
   return null;
 }
 
+/// Shared EPG programme detail modal (`番組情報を見る`), styled with
+/// `TorneDoubleRimDialog`, overhanging red clock badge when reserved, and
+/// preserving all button labels tested across EPG / Search / Live screens.
 void showEpgEventDetail(
   BuildContext context, {
   required RegisteredNasne reg,
@@ -2723,6 +3387,11 @@ void showEpgEventDetail(
   RecordSchedule? existingSchedule,
   RegisteredNasne? existingScheduleReg,
   String? reservedNasneName,
+  Uint8List? channelLogo,
+  String? channelNumber,
+  int? qualityMode,
+  int? nasneUnitNumber,
+  String? sizeLabel,
   VoidCallback? onWatch,
 }) {
   final now = DateTime.now();
@@ -2741,6 +3410,11 @@ void showEpgEventDetail(
       channelName: channelName,
       reservedNasneName: reservedNasneName,
       isRecordingNow: recordingNow,
+      channelLogo: channelLogo,
+      channelNumber: channelNumber,
+      qualityMode: qualityMode ?? existingSchedule?.desiredQualityMode,
+      nasneUnitNumber: nasneUnitNumber,
+      sizeLabel: sizeLabel,
       onDeleteReservation: existingSchedule != null && !recordingNow
           ? () async {
               if (actionInFlight) return;
@@ -2871,6 +3545,11 @@ class EpgEventDetailDialog extends StatefulWidget {
     required this.channelName,
     this.reservedNasneName,
     this.isRecordingNow = false,
+    this.channelLogo,
+    this.channelNumber,
+    this.qualityMode,
+    this.nasneUnitNumber,
+    this.sizeLabel,
     this.onReserve,
     this.onDeleteReservation,
     this.onEditSchedule,
@@ -2881,25 +3560,16 @@ class EpgEventDetailDialog extends StatefulWidget {
   final EpgEvent event;
   final String channelName;
   final String? reservedNasneName;
-
-  /// Whether a matching reservation is currently recording this event.
   final bool isRecordingNow;
-
-  /// Opens the prefilled reservation form (plan 28); null when
-  /// the event has already ended or is already scheduled.
+  final Uint8List? channelLogo;
+  final String? channelNumber;
+  final int? qualityMode;
+  final int? nasneUnitNumber;
+  final String? sizeLabel;
   final VoidCallback? onReserve;
-
-  /// Deletes the reservation directly from the EPG detail dialog.
   final VoidCallback? onDeleteReservation;
-
-  /// Opens [ScheduleDetailPage] for an already-reserved programme.
   final VoidCallback? onEditSchedule;
-
-  /// Stops an actively recording schedule from the detail dialog.
   final VoidCallback? onStopRecording;
-
-  /// Opens the channel's live viewing (plan 95); null unless
-  /// the event is on air now.
   final VoidCallback? onWatch;
 
   @override
@@ -2965,11 +3635,7 @@ class _EpgEventDetailDialogState extends State<EpgEventDetailDialog> {
   Widget build(BuildContext context) {
     final event = widget.event;
     final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
     final genreLabel = epgGenreLabel(event.genreLevel1);
-    final reservedColor = isDark
-        ? Colors.redAccent
-        : const Color(0xFFD32F2F);
     final focusPrimaryReserve = widget.onReserve != null;
     final focusPrimaryEdit =
         !focusPrimaryReserve && widget.onEditSchedule != null;
@@ -2980,164 +3646,594 @@ class _EpgEventDetailDialogState extends State<EpgEventDetailDialog> {
     final reservedText = widget.reservedNasneName != null
         ? '録画予約済み（${widget.reservedNasneName}）'
         : '録画予約済み';
-    return AlertDialog(
-      title: BroadcastTitleHeading(
-        rawTitle: event.title ?? '番組情報なし',
-        style: theme.textTheme.headlineSmall,
-        darkSurface: isDark,
-      ),
-      content: Focus(
-        onFocusChange: (focused) {
-          if (_bodyFocused != focused) setState(() => _bodyFocused = focused);
-        },
-        onKeyEvent: _handleBodyKeyEvent,
-        child: Container(
-          padding: const EdgeInsets.all(4),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(8),
-            border: _bodyFocused
-                ? Border.all(
-                    color: isDark ? Colors.amberAccent : Colors.amber,
-                    width: 2,
-                  )
-                : null,
-          ),
-          child: SingleChildScrollView(
-            controller: _scrollController,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(widget.channelName, style: theme.textTheme.bodySmall),
-                if (genreLabel != null)
-                  Text('ジャンル: $genreLabel', style: theme.textTheme.bodySmall),
-                Text(
-                  '${formatDateTimeWithWeekdayJst(event.start)} 〜 '
-                  '${formatTimeJst(event.end)}'
-                  '（${event.duration.inMinutes}分）',
-                  style: theme.textTheme.bodyMedium,
-                ),
-                if (widget.onEditSchedule != null || widget.isRecordingNow) ...[
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 4,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      if (widget.onEditSchedule != null)
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.fiber_manual_record,
-                              size: 12,
-                              color: reservedColor,
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              reservedText,
-                              style: theme.textTheme.labelMedium?.copyWith(
+
+    if (!isAppTorneTypographyEnabled) {
+      final isDark = theme.brightness == Brightness.dark;
+      final reservedColor = isDark
+          ? Colors.redAccent
+          : const Color(0xFFD32F2F);
+      return AlertDialog(
+        title: BroadcastTitleHeading(
+          rawTitle: event.title ?? '番組情報なし',
+          style: theme.textTheme.headlineSmall,
+          darkSurface: isDark,
+        ),
+        content: Focus(
+          onFocusChange: (focused) {
+            if (_bodyFocused != focused) setState(() => _bodyFocused = focused);
+          },
+          onKeyEvent: _handleBodyKeyEvent,
+          child: Container(
+            padding: const EdgeInsets.all(4),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(8),
+              border: _bodyFocused
+                  ? Border.all(
+                      color: isDark ? Colors.amberAccent : Colors.amber,
+                      width: 2,
+                    )
+                  : null,
+            ),
+            child: SingleChildScrollView(
+              controller: _scrollController,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    widget.channelName,
+                    style: appChannelNameTextStyle(theme.textTheme.bodySmall),
+                  ),
+                  if (genreLabel != null)
+                    Text(
+                      'ジャンル: $genreLabel',
+                      style: appDetailBodyTextStyle(theme.textTheme.bodySmall),
+                    ),
+                  Text(
+                    '${formatDateTimeWithWeekdayJst(event.start)} 〜 '
+                    '${formatTimeJst(event.end)}'
+                    '（${event.duration.inMinutes}分）',
+                    style: appDateTimeTextStyle(theme.textTheme.bodyMedium),
+                  ),
+                  if (widget.onEditSchedule != null ||
+                      widget.isRecordingNow) ...[
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        if (widget.onEditSchedule != null)
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.fiber_manual_record,
+                                size: 12,
                                 color: reservedColor,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                reservedText,
+                                style: theme.textTheme.labelMedium?.copyWith(
+                                  color: reservedColor,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ],
+                          ),
+                        if (widget.isRecordingNow)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFC62828),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: const Text(
+                              '録画中',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 11,
                                 fontWeight: FontWeight.bold,
                               ),
                             ),
-                          ],
+                          ),
+                      ],
+                    ),
+                  ],
+                  if (event.shortText != null &&
+                      event.shortText!.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Text(event.shortText!, style: appDetailBodyTextStyle()),
+                  ],
+                  if (event.description != null &&
+                      event.description!.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      '番組内容',
+                      style: appDetailHeadingTextStyle(
+                        theme.textTheme.titleSmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
                         ),
-                      if (widget.isRecordingNow)
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFC62828),
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          child: const Text(
-                            '録画中',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 11,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(event.description!, style: appDetailBodyTextStyle()),
+                  ],
+                  if (event.cast != null && event.cast!.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      '出演者',
+                      style: appDetailHeadingTextStyle(
+                        theme.textTheme.titleSmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
                         ),
-                    ],
-                  ),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(event.cast!, style: appDetailBodyTextStyle()),
+                  ],
+                  for (final item in event.extendedItems) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      item.label,
+                      style: appDetailHeadingTextStyle(
+                        theme.textTheme.titleSmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(item.value, style: appDetailBodyTextStyle()),
+                  ],
+                  if (event.extendedText != null &&
+                      event.extendedText!.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Text(event.extendedText!, style: appDetailBodyTextStyle()),
+                  ],
                 ],
-                if (event.shortText != null && event.shortText!.isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  Text(event.shortText!),
-                ],
-                if (event.description != null &&
-                    event.description!.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  Text('番組内容', style: theme.textTheme.titleSmall),
-                  const SizedBox(height: 4),
-                  Text(event.description!),
-                ],
-                if (event.cast != null && event.cast!.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  Text('出演者', style: theme.textTheme.titleSmall),
-                  const SizedBox(height: 4),
-                  Text(event.cast!),
-                ],
-                for (final item in event.extendedItems) ...[
-                  const SizedBox(height: 12),
-                  Text(item.label, style: theme.textTheme.titleSmall),
-                  const SizedBox(height: 4),
-                  Text(item.value),
-                ],
-                if (event.extendedText != null &&
-                    event.extendedText!.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  Text(event.extendedText!),
-                ],
-              ],
+              ),
             ),
           ),
         ),
+        actions: [
+          TextButton(
+            autofocus: focusClose,
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('閉じる'),
+          ),
+          if (widget.onWatch != null)
+            FilledButton.icon(
+              autofocus: focusPrimaryWatch,
+              onPressed: widget.onWatch,
+              icon: const Icon(Icons.live_tv, size: 18),
+              label: const Text('試聴'),
+            ),
+          if (widget.onStopRecording != null)
+            OutlinedButton.icon(
+              onPressed: widget.onStopRecording,
+              icon: const Icon(Icons.stop_circle_outlined, size: 18),
+              label: const Text('録画を停止'),
+            ),
+          if (widget.onDeleteReservation != null)
+            OutlinedButton.icon(
+              onPressed: widget.onDeleteReservation,
+              icon: const Icon(Icons.delete_outline, size: 18),
+              label: const Text('予約を削除'),
+            ),
+          if (widget.onEditSchedule != null)
+            FilledButton.icon(
+              autofocus: focusPrimaryEdit,
+              onPressed: widget.onEditSchedule,
+              icon: const Icon(Icons.edit_outlined, size: 18),
+              label: const Text('予約を編集'),
+            )
+          else if (widget.onReserve != null)
+            FilledButton.icon(
+              autofocus: focusPrimaryReserve,
+              onPressed: widget.onReserve,
+              icon: const Icon(Icons.fiber_manual_record, size: 18),
+              label: const Text('録画予約'),
+            ),
+        ],
+      );
+    }
+
+    final p = TornePalette.of(context);
+    final mq = MediaQuery.of(context);
+    final isDark = p.isDark;
+    final isReserved = widget.onEditSchedule != null || widget.isRecordingNow;
+    final reservedColor = isDark
+        ? Colors.redAccent
+        : const Color(0xFFD32F2F);
+
+    final timeBase =
+        '${formatDateTimeWithWeekdayJst(event.start)} 〜 '
+        '${formatTimeJst(event.end)}'
+        '（${event.duration.inMinutes}分）';
+    final timeStr = (isReserved && widget.sizeLabel != null)
+        ? '$timeBase ${widget.sizeLabel}'
+        : timeBase;
+
+    return Material(
+      type: MaterialType.transparency,
+      child: Stack(
+        children: [
+          Positioned(
+            left: 16,
+            bottom: mq.padding.bottom + 22,
+            child: TorneCloseFab(
+              onPressed: () => Navigator.of(context).pop(),
+            ),
+          ),
+          Center(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 16, 12, 64),
+              child: TorneDoubleRimDialog(
+                maxWidth: 360,
+                maxHeight: math.min(mq.size.height * 0.86, 610),
+                padding: const EdgeInsets.fromLTRB(10, 10, 10, 10),
+                showReservedClockBadge: isReserved,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // Station row + quality/nasne icons (NO '1 トル' pill)
+                    Row(
+                      children: [
+                        if (widget.channelLogo != null) ...[
+                          ChannelLogoPlate(
+                            bytes: widget.channelLogo!,
+                            width: 26,
+                            height: 15,
+                            darkSurface: isDark,
+                          ),
+                          const SizedBox(width: 5),
+                        ],
+                        if (widget.channelNumber != null) ...[
+                          Text(
+                            widget.channelNumber!,
+                            style: appChannelNumberTextStyle(
+                              TextStyle(fontSize: 12, color: p.textSecondary),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                        ],
+                        Expanded(
+                          child: Text(
+                            widget.channelName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: appChannelNameTextStyle(
+                              TextStyle(
+                                fontSize: 11.5,
+                                color: p.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ),
+                        if (isReserved) ...[
+                          TorneReserveModeBadge(
+                            label: widget.qualityMode == 100 ? 'DR' : '3倍',
+                          ),
+                          const SizedBox(width: 5),
+                          TorneNasneIcon(
+                            unitNumber: widget.nasneUnitNumber ?? 1,
+                            color: const Color(0xFF9A9C9F),
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+
+                    BroadcastTitleHeading(
+                      rawTitle: event.title ?? '番組情報なし',
+                      style: TextStyle(
+                        fontSize: 14,
+                        color: p.textPrimary,
+                        height: 1.3,
+                      ),
+                      darkSurface: isDark,
+                    ),
+                    const SizedBox(height: 5),
+
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: isDark
+                            ? Colors.white.withValues(alpha: 0.07)
+                            : Colors.black.withValues(alpha: 0.06),
+                        borderRadius: BorderRadius.circular(3),
+                      ),
+                      child: Text(
+                        timeStr,
+                        style: appDateTimeTextStyle(
+                          TextStyle(fontSize: 11, color: p.textSecondary),
+                        ),
+                      ),
+                    ),
+
+                    if (widget.onEditSchedule != null ||
+                        widget.isRecordingNow) ...[
+                      const SizedBox(height: 5),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          if (widget.onEditSchedule != null)
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.fiber_manual_record,
+                                  size: 11,
+                                  color: reservedColor,
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  reservedText,
+                                  style: appGothicTextStyle(
+                                    TextStyle(
+                                      fontSize: 11,
+                                      color: reservedColor,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          if (widget.isRecordingNow)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFC62828),
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: const Text(
+                                '録画中',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
+                    const SizedBox(height: 6),
+
+                    // Scrollable detail inner box
+                    Flexible(
+                      child: Focus(
+                        onFocusChange: (focused) {
+                          if (_bodyFocused != focused) {
+                            setState(() => _bodyFocused = focused);
+                          }
+                        },
+                        onKeyEvent: _handleBodyKeyEvent,
+                        child: Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.fromLTRB(10, 10, 10, 14),
+                          decoration: BoxDecoration(
+                            color: isDark
+                                ? const Color(0xFF1B1E25)
+                                : const Color(0xFFF8F8F9),
+                            borderRadius: BorderRadius.circular(4),
+                            border: _bodyFocused
+                                ? Border.all(
+                                    color: isDark
+                                        ? Colors.amberAccent
+                                        : Colors.amber,
+                                    width: 2,
+                                  )
+                                : null,
+                            boxShadow: const [
+                              BoxShadow(
+                                color: Color(0x29000000),
+                                blurRadius: 3,
+                              ),
+                            ],
+                          ),
+                          child: SingleChildScrollView(
+                            controller: _scrollController,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (event.shortText != null &&
+                                    event.shortText!.isNotEmpty) ...[
+                                  Text(
+                                    event.shortText!,
+                                    style: appDetailBodyTextStyle(
+                                      TextStyle(
+                                        fontSize: 12,
+                                        height: 1.5,
+                                        color: p.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 10),
+                                ],
+                                if (event.description != null &&
+                                    event.description!.isNotEmpty) ...[
+                                  Text(
+                                    '番組内容',
+                                    style: appDetailHeadingTextStyle(
+                                      theme.textTheme.titleSmall?.copyWith(
+                                        fontSize: 11,
+                                        color: p.textMuted,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    event.description!,
+                                    style: appDetailBodyTextStyle(
+                                      TextStyle(
+                                        fontSize: 12,
+                                        height: 1.54,
+                                        color: p.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 10),
+                                ],
+                                if (event.cast != null &&
+                                    event.cast!.isNotEmpty) ...[
+                                  Text(
+                                    '出演者',
+                                    style: appDetailHeadingTextStyle(
+                                      theme.textTheme.titleSmall?.copyWith(
+                                        fontSize: 11,
+                                        color: p.textMuted,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    event.cast!,
+                                    style: appDetailBodyTextStyle(
+                                      TextStyle(
+                                        fontSize: 12,
+                                        height: 1.54,
+                                        color: p.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 10),
+                                ],
+                                if (genreLabel != null) ...[
+                                  Text(
+                                    'ジャンル: $genreLabel',
+                                    style: appDetailBodyTextStyle(
+                                      TextStyle(
+                                        fontSize: 12,
+                                        color: p.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 10),
+                                ],
+                                for (final item in event.extendedItems) ...[
+                                  Text(
+                                    item.label,
+                                    style: appDetailHeadingTextStyle(
+                                      theme.textTheme.titleSmall?.copyWith(
+                                        fontSize: 11,
+                                        color: p.textMuted,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    item.value,
+                                    style: appDetailBodyTextStyle(
+                                      TextStyle(
+                                        fontSize: 12,
+                                        height: 1.5,
+                                        color: p.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 10),
+                                ],
+                                if (event.extendedText != null &&
+                                    event.extendedText!.isNotEmpty)
+                                  Text(
+                                    event.extendedText!,
+                                    style: appDetailBodyTextStyle(
+                                      TextStyle(
+                                        fontSize: 12,
+                                        height: 1.5,
+                                        color: p.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+
+                    // Footer pill buttons
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      alignment: WrapAlignment.end,
+                      children: [
+                        Torne3DButton(
+                          height: 33,
+                          borderRadius: 999,
+                          innerRadius: 999,
+                          autofocus: focusClose,
+                          onPressed: () => Navigator.of(context).pop(),
+                          child: const Text('閉じる'),
+                        ),
+                        if (widget.onWatch != null)
+                          Torne3DButton(
+                            height: 33,
+                            borderRadius: 999,
+                            innerRadius: 999,
+                            autofocus: focusPrimaryWatch,
+                            onPressed: widget.onWatch,
+                            child: const Text('試聴'),
+                          ),
+                        if (widget.onStopRecording != null)
+                          Torne3DButton(
+                            height: 33,
+                            borderRadius: 999,
+                            innerRadius: 999,
+                            onPressed: widget.onStopRecording,
+                            child: const Text('録画を停止'),
+                          ),
+                        if (widget.onDeleteReservation != null)
+                          Torne3DButton(
+                            height: 33,
+                            borderRadius: 999,
+                            innerRadius: 999,
+                            onPressed: widget.onDeleteReservation,
+                            child: const Text('予約を削除'),
+                          ),
+                        if (widget.onEditSchedule != null)
+                          Torne3DButton(
+                            height: 33,
+                            borderRadius: 999,
+                            innerRadius: 999,
+                            autofocus: focusPrimaryEdit,
+                            onPressed: widget.onEditSchedule,
+                            child: const Text('予約を編集'),
+                          )
+                        else if (widget.onReserve != null)
+                          Torne3DButton(
+                            height: 33,
+                            borderRadius: 999,
+                            innerRadius: 999,
+                            autofocus: focusPrimaryReserve,
+                            onPressed: widget.onReserve,
+                            child: const Text('録画予約'),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
-      actions: [
-        TextButton(
-          autofocus: focusClose,
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('閉じる'),
-        ),
-        if (widget.onWatch != null)
-          FilledButton.icon(
-            autofocus: focusPrimaryWatch,
-            onPressed: widget.onWatch,
-            icon: const Icon(Icons.live_tv, size: 18),
-            label: const Text('試聴'),
-          ),
-        if (widget.onStopRecording != null)
-          OutlinedButton.icon(
-            onPressed: widget.onStopRecording,
-            icon: const Icon(Icons.stop_circle_outlined, size: 18),
-            label: const Text('録画を停止'),
-          ),
-        if (widget.onDeleteReservation != null)
-          OutlinedButton.icon(
-            onPressed: widget.onDeleteReservation,
-            icon: const Icon(Icons.delete_outline, size: 18),
-            label: const Text('予約を削除'),
-          ),
-        if (widget.onEditSchedule != null)
-          FilledButton.icon(
-            autofocus: focusPrimaryEdit,
-            onPressed: widget.onEditSchedule,
-            icon: const Icon(Icons.edit_outlined, size: 18),
-            label: const Text('予約を編集'),
-          )
-        else if (widget.onReserve != null)
-          FilledButton.icon(
-            autofocus: focusPrimaryReserve,
-            onPressed: widget.onReserve,
-            icon: const Icon(Icons.fiber_manual_record, size: 18),
-            label: const Text('録画予約'),
-          ),
-      ],
     );
   }
 }

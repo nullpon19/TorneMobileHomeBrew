@@ -9,6 +9,7 @@ import '../app/providers.dart';
 import '../app/state.dart';
 import '../core/core.dart';
 import 'app_shell.dart';
+import 'app_typography.dart';
 import 'epg_title_badges.dart';
 import 'error_messages.dart';
 import 'format.dart';
@@ -44,8 +45,9 @@ class _DlnaServerSettingsScreenState
   @override
   Widget build(BuildContext context) {
     final dlnaServers = ref.watch(dlnaServersProvider);
-    return Scaffold(
-      appBar: AppBar(title: const Text('汎用 DLNA / DTCP-IP レコーダー')),
+    return AppGothicScope(
+      child: Scaffold(
+        appBar: AppBar(title: const Text('汎用 DLNA / DTCP-IP レコーダー')),
       body: ListView(
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         padding: const EdgeInsets.all(16),
@@ -158,6 +160,7 @@ class _DlnaServerSettingsScreenState
           ),
         ],
       ),
+      ),
     );
   }
 
@@ -237,31 +240,33 @@ class _DlnaServerSettingsScreenState
   Future<void> _showServerActions(RegisteredDlnaServer server) async {
     final action = await showDialog<String>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(server.friendlyName),
-        contentPadding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              autofocus: true,
-              leading: const Icon(Icons.verified_outlined),
-              title: const Text('接続を確認'),
-              onTap: () => Navigator.of(dialogContext).pop('verify'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.delete_outline),
-              title: const Text('登録を解除'),
-              onTap: () => Navigator.of(dialogContext).pop('remove'),
+      builder: (dialogContext) => AppGothicScope(
+        child: AlertDialog(
+          title: Text(server.friendlyName),
+          contentPadding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                autofocus: true,
+                leading: const Icon(Icons.verified_outlined),
+                title: const Text('接続を確認'),
+                onTap: () => Navigator.of(dialogContext).pop('verify'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.delete_outline),
+                title: const Text('登録を解除'),
+                onTap: () => Navigator.of(dialogContext).pop('remove'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('閉じる'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('閉じる'),
-          ),
-        ],
       ),
     );
     if (!mounted || action == null) return;
@@ -290,6 +295,7 @@ class _DlnaServerSettingsScreenState
           title: '登録を解除',
           message: '${server.friendlyName} (${server.host}) の登録を解除しますか？',
           confirmLabel: '解除',
+          useGothicFont: true,
         );
         if (!ok || !mounted) return;
         await ref.read(dlnaServersProvider.notifier).remove(server.id);
@@ -526,7 +532,9 @@ class _DlnaBrowserViewState extends ConsumerState<DlnaBrowserView> {
                             if (c.childCount != null)
                               Text(
                                 '${c.childCount} 件',
-                                style: Theme.of(context).textTheme.bodySmall,
+                                style: appCountTextStyle(
+                                  Theme.of(context).textTheme.bodySmall,
+                                ),
                               ),
                             const SizedBox(width: 4),
                             const Icon(Icons.chevron_right),
@@ -615,7 +623,16 @@ class _DlnaItemTile extends StatelessWidget {
         rawTitle: recorded.title.isEmpty ? item.id : recorded.title,
         maxLines: 2,
       ),
-      subtitle: metaParts.isNotEmpty ? Text(metaParts.join(' ・ ')) : null,
+      subtitle: metaParts.isNotEmpty
+          ? Text(
+              metaParts.join(' ・ '),
+              style: appDateTimeTextStyle(
+                Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            )
+          : null,
       trailing: const Icon(Icons.chevron_right),
       onTap: onTap,
     );
@@ -693,8 +710,10 @@ class _DlnaItemDetailBodyState extends ConsumerState<_DlnaItemDetailBody> {
             const SizedBox(height: 8),
             Text(
               metaParts.join(' ・ '),
-              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              style: appDateTimeTextStyle(
+                Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
               ),
             ),
           ],
@@ -731,7 +750,12 @@ class _DlnaItemDetailBodyState extends ConsumerState<_DlnaItemDetailBody> {
             const SizedBox(height: 20),
             const Divider(),
             const SizedBox(height: 12),
-            Text(detailBody, style: Theme.of(context).textTheme.bodyMedium),
+            Text(
+              detailBody,
+              style: appDetailBodyTextStyle(
+                Theme.of(context).textTheme.bodyMedium,
+              ),
+            ),
           ],
         ],
       ),

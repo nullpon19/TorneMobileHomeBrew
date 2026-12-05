@@ -20,6 +20,7 @@ import '../app/bs_epg_providers.dart';
 import '../app/providers.dart';
 import '../app/state.dart';
 import '../core/core.dart';
+import 'app_typography.dart';
 import 'error_messages.dart';
 import 'format.dart';
 import 'multi_nasne_policy.dart';
@@ -240,18 +241,21 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
           // and stay editable.
           Text(
             widget.prefill!.title ?? '番組情報なし',
-            style: Theme.of(context).textTheme.titleMedium,
+            style: appProgramTitleTextStyle(
+              Theme.of(context).textTheme.titleMedium,
+            ),
           ),
           const SizedBox(height: 4),
           Text(
             '${widget.prefill!.channel.serviceName} / '
             '${formatDateTimeWithWeekdayJst(widget.prefill!.start)} 〜 '
             '${formatTimeJst(widget.prefill!.start.add(Duration(seconds: widget.prefill!.durationSeconds)))}',
+            style: appDateTimeTextStyle(),
           ),
           if (widget.prefill!.description != null &&
               widget.prefill!.description!.isNotEmpty) ...[
             const SizedBox(height: 8),
-            Text(widget.prefill!.description!),
+            Text(widget.prefill!.description!, style: appDetailBodyTextStyle()),
           ],
           const SizedBox(height: 16),
         ],
@@ -354,6 +358,7 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
               child: Text(
                 '日付: ${formatDateJst(instantFromJstWall(_date))} '
                 '(${formatWeekdayJst(instantFromJstWall(_date))})',
+                style: appDateTimeTextStyle(),
               ),
             ),
             TextButton(onPressed: _pickDate, child: const Text('日付を選択')),
@@ -361,7 +366,12 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
         ),
         Row(
           children: [
-            Expanded(child: Text('開始時刻: ${_time.format(context)}')),
+            Expanded(
+              child: Text(
+                '開始時刻: ${_time.format(context)}',
+                style: appDateTimeTextStyle(),
+              ),
+            ),
             TextButton(onPressed: _pickTime, child: const Text('時刻を選択')),
           ],
         ),
@@ -729,6 +739,7 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
                 '・${formatDateTimeJst(c.start)} '
                 '${channelDisplayName(channels, c.channel)} '
                 '(${formatDurationSeconds(c.durationSeconds)})',
+                style: appDateTimeTextStyle(),
               ),
           ],
         ),
@@ -759,10 +770,12 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
         FieldRow(
           label: '開始',
           value: formatDateTimeWithWeekdayJst(original.start),
+          valueStyle: appDateTimeTextStyle(),
         ),
         FieldRow(
           label: '長さ',
           value: formatDurationSeconds(original.durationSeconds),
+          valueStyle: appDateTimeTextStyle(),
         ),
         const Padding(
           padding: EdgeInsets.symmetric(vertical: 8),
@@ -875,8 +888,10 @@ class _FireTvTimePickerDialogState extends State<FireTvTimePickerDialog> {
         children: [
           Text(
             formatted,
-            style: Theme.of(context).textTheme.displaySmall?.copyWith(
-              fontWeight: FontWeight.bold,
+            style: appDateTimeTextStyle(
+              Theme.of(context).textTheme.displaySmall?.copyWith(
+                fontWeight: FontWeight.bold,
+              ),
             ),
           ),
           const SizedBox(height: 16),

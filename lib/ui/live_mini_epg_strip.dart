@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../app/bs_epg_providers.dart';
 import '../app/state.dart';
 import '../core/core.dart';
+import 'app_typography.dart';
 import 'channel_badge.dart';
 import 'epg_title_badges.dart';
 import 'live_channel_switch_policy.dart';
@@ -755,10 +756,12 @@ class _MiniEpgCardState extends State<_MiniEpgCard> {
                             widget.entry.displayChannelName,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: widget.compact ? 10.5 : 11,
-                              fontWeight: FontWeight.w700,
+                            style: appRoundedTextStyle(
+                              TextStyle(
+                                color: Colors.white,
+                                fontSize: widget.compact ? 10.5 : 11,
+                                fontWeight: FontWeight.w500,
+                              ),
                             ),
                           ),
                         ),
@@ -766,10 +769,12 @@ class _MiniEpgCardState extends State<_MiniEpgCard> {
                           const SizedBox(width: 3),
                           Text(
                             widget.bandTag,
-                            style: const TextStyle(
-                              color: Colors.white54,
-                              fontSize: 9,
-                              fontWeight: FontWeight.w600,
+                            style: appRoundedTextStyle(
+                              const TextStyle(
+                                color: Colors.white54,
+                                fontSize: 9,
+                                fontWeight: FontWeight.w500,
+                              ),
                             ),
                           ),
                         ],
@@ -890,9 +895,6 @@ class _MiniEpgCardState extends State<_MiniEpgCard> {
                                               ? Colors.white60
                                               : Colors.white,
                                           fontSize: widget.compact ? 11 : 11.5,
-                                          fontWeight: isFocused
-                                              ? FontWeight.w700
-                                              : FontWeight.w500,
                                           height: 1.25,
                                         ),
                                       ),
@@ -903,12 +905,11 @@ class _MiniEpgCardState extends State<_MiniEpgCard> {
                                         widget.timeRange!,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          color: Colors.white70,
-                                          fontSize: 10,
-                                          fontFeatures: [
-                                            FontFeature.tabularFigures(),
-                                          ],
+                                        style: appDateTimeTextStyle(
+                                          const TextStyle(
+                                            color: Colors.white70,
+                                            fontSize: 10,
+                                          ),
                                         ),
                                       ),
                                   ],

@@ -10,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app/app_icon.dart';
 import '../app/providers.dart';
+import 'app_typography.dart';
 
 String _choiceNote(AppIconChoice choice) => switch (choice) {
   AppIconChoice.katte => 'デフォルト (勝手版)',
@@ -64,27 +65,29 @@ class AppIconScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final current = ref.watch(appIconChoiceProvider);
-    return Scaffold(
-      appBar: AppBar(title: const Text('アプリアイコン')),
-      body: ListView(
-        children: [
-          for (final choice in AppIconChoice.values)
-            ListTile(
-              leading: _IconPreview(choice, size: 48),
-              title: Text(choice.label),
-              subtitle: Text(_choiceNote(choice)),
-              trailing: current == choice ? const Icon(Icons.check) : null,
-              selected: current == choice,
-              onTap: () => _select(context, ref, choice),
+    return AppGothicScope(
+      child: Scaffold(
+        appBar: AppBar(title: const Text('アプリアイコン')),
+        body: ListView(
+          children: [
+            for (final choice in AppIconChoice.values)
+              ListTile(
+                leading: _IconPreview(choice, size: 48),
+                title: Text(choice.label),
+                subtitle: Text(_choiceNote(choice)),
+                trailing: current == choice ? const Icon(Icons.check) : null,
+                selected: current == choice,
+                onTap: () => _select(context, ref, choice),
+              ),
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Text(
+                '選んだアイコンはホーム画面のアイコンに反映されます。',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
             ),
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: Text(
-              '選んだアイコンはホーム画面のアイコンに反映されます。',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

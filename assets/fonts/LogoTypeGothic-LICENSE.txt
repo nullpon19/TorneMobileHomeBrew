@@ -1,0 +1,14 @@
+LogoTypeGothic (ロゴたいぷゴシック)
+
+Copyright (c) 2014 M+ FONTS PROJECT (Base漢字・英数字・記号: M+ FONTS / LICENSE_J, LICENSE_E)
+Hiragana & Katakana design Copyright (c) fontna.com (フォントな)
+Distribution page: https://www.fontna.com/blog/logotypegothic.html
+
+License summary (per fontna.com & M+ FONTS PROJECT):
+- Commercial and non-commercial use in print, digital content, broadcasts,
+  and embedded application UIs is permitted free of charge under the
+  M+ FONTS LICENSE (unlimited copying, modification, and redistribution
+  with no warranty).
+- Trademark or design-patent registration of works created using the font
+  is prohibited.
+- Provided "AS IS" without warranty of any kind.

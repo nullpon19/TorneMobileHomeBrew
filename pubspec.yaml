@@ -1,7 +1,7 @@
 name: tmhb
 description: "torne mobile HomeBrew edition - a homebrew client for nasne (official firmware)."
 publish_to: 'none'
-version: 1.5.0+115
+version: 1.5.0+123
 
 environment:
   sdk: ^3.14.0
@@ -58,6 +58,9 @@ flutter:
           weight: 500
         - asset: assets/fonts/GoogleSans-Bold.ttf
           weight: 700
+    - family: LogoTypeGothic
+      fonts:
+        - asset: assets/fonts/LogoTypeGothic-Regular.otf
 
 # App icon generation (dart run flutter_launcher_icons).
 flutter_launcher_icons:

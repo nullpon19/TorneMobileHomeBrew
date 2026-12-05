@@ -11,6 +11,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app/providers.dart';
 import '../core/core.dart';
+import 'app_typography.dart';
 import 'error_messages.dart';
 
 /// Full-area loading indicator.
@@ -293,10 +294,16 @@ Widget asyncSection<T>(
 
 /// A label/value row for detail views.
 class FieldRow extends StatelessWidget {
-  const FieldRow({super.key, required this.label, required this.value});
+  const FieldRow({
+    super.key,
+    required this.label,
+    required this.value,
+    this.valueStyle,
+  });
 
   final String label;
   final String value;
+  final TextStyle? valueStyle;
 
   @override
   Widget build(BuildContext context) {
@@ -314,7 +321,7 @@ class FieldRow extends StatelessWidget {
               ),
             ),
           ),
-          Expanded(child: Text(value)),
+          Expanded(child: Text(value, style: valueStyle)),
         ],
       ),
     );
@@ -350,24 +357,28 @@ Future<bool> confirmDialog(
   required String title,
   required String message,
   String confirmLabel = '削除',
+  bool useGothicFont = false,
 }) async {
   final result = await showDialog<bool>(
     context: context,
-    builder: (context) => AlertDialog(
-      title: Text(title),
-      content: Text(message),
-      actions: [
-        TextButton(
-          autofocus: true,
-          onPressed: () => Navigator.of(context).pop(false),
-          child: const Text('キャンセル'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.of(context).pop(true),
-          child: Text(confirmLabel),
-        ),
-      ],
-    ),
+    builder: (context) {
+      final dialog = AlertDialog(
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('キャンセル'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: Text(confirmLabel),
+          ),
+        ],
+      );
+      return useGothicFont ? AppGothicScope(child: dialog) : dialog;
+    },
   );
   return result ?? false;
 }
@@ -510,6 +521,7 @@ class FireTvTextInputField extends ConsumerStatefulWidget {
     this.enableSuggestions = true,
     this.showClearButton = false,
     this.autofocus = false,
+    this.frameless = false,
     this.onChanged,
     this.onSubmitted,
   });
@@ -528,6 +540,7 @@ class FireTvTextInputField extends ConsumerStatefulWidget {
   final bool enableSuggestions;
   final bool showClearButton;
   final bool autofocus;
+  final bool frameless;
   final ValueChanged<String>? onChanged;
   final ValueChanged<String>? onSubmitted;
 
@@ -567,21 +580,27 @@ class _FireTvTextInputFieldState extends ConsumerState<FireTvTextInputField> {
   }
 
   Future<void> _openInputDialog() async {
+    final useGothic =
+        Theme.of(context).textTheme.bodyMedium?.fontFamily ==
+        appGothicFontFamily;
     final result = await showDialog<String>(
       context: context,
-      builder: (_) => _FireTvTextInputDialog(
-        title:
-            widget.dialogTitle ?? widget.labelText ?? widget.hintText ?? '入力',
-        initialValue: widget.controller.text,
-        hintText: widget.hintText,
-        suffixText: widget.suffixText,
-        keyboardType: widget.keyboardType,
-        textInputAction: widget.textInputAction,
-        minLines: widget.minLines,
-        maxLines: widget.maxLines,
-        autocorrect: widget.autocorrect,
-        enableSuggestions: widget.enableSuggestions,
-      ),
+      builder: (_) {
+        final dialog = _FireTvTextInputDialog(
+          title:
+              widget.dialogTitle ?? widget.labelText ?? widget.hintText ?? '入力',
+          initialValue: widget.controller.text,
+          hintText: widget.hintText,
+          suffixText: widget.suffixText,
+          keyboardType: widget.keyboardType,
+          textInputAction: widget.textInputAction,
+          minLines: widget.minLines,
+          maxLines: widget.maxLines,
+          autocorrect: widget.autocorrect,
+          enableSuggestions: widget.enableSuggestions,
+        );
+        return useGothic ? AppGothicScope(child: dialog) : dialog;
+      },
     );
     if (!mounted) return;
     if (result != null) {
@@ -635,12 +654,85 @@ class _FireTvTextInputFieldState extends ConsumerState<FireTvTextInputField> {
                   onPressed: _clear,
                 )
               : null,
-          border: const OutlineInputBorder(),
+          border: widget.frameless
+              ? InputBorder.none
+              : const OutlineInputBorder(),
+          enabledBorder: widget.frameless ? InputBorder.none : null,
+          focusedBorder: widget.frameless ? InputBorder.none : null,
+          contentPadding: widget.frameless ? EdgeInsets.zero : null,
           isDense: true,
         ),
       );
     }
     final isDark = theme.brightness == Brightness.dark;
+    if (widget.frameless) {
+      final textStyle = (theme.textTheme.bodyMedium ?? const TextStyle())
+          .copyWith(
+            fontSize: 12.5,
+            height: 1.2,
+            color: hasText
+                ? theme.colorScheme.onSurface
+                : theme.colorScheme.onSurfaceVariant,
+          );
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Expanded(
+            child: InkWell(
+              focusNode: _focusNode,
+              autofocus: widget.autofocus,
+              onFocusChange: (focused) {
+                if (_focused != focused) setState(() => _focused = focused);
+              },
+              borderRadius: BorderRadius.circular(3),
+              onTap: _openInputDialog,
+              child: Container(
+                alignment: Alignment.centerLeft,
+                padding: const EdgeInsets.symmetric(horizontal: 2),
+                decoration: _focused
+                    ? BoxDecoration(
+                        borderRadius: BorderRadius.circular(3),
+                        border: Border.all(
+                          color: isDark ? Colors.amberAccent : Colors.amber,
+                          width: 1.5,
+                        ),
+                      )
+                    : null,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        hasText ? text : (widget.hintText ?? '決定キーで入力'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: textStyle,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Icon(
+                      Icons.edit_outlined,
+                      size: 14,
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          if (widget.showClearButton && hasText) ...[
+            const SizedBox(width: 2),
+            IconButton(
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+              iconSize: 16,
+              icon: const Icon(Icons.clear),
+              tooltip: 'クリア',
+              onPressed: _clear,
+            ),
+          ],
+        ],
+      );
+    }
     final borderColor = _focused
         ? (isDark ? Colors.amberAccent : Colors.amber)
         : theme.colorScheme.outlineVariant;
@@ -819,6 +911,269 @@ class _FireTvTextInputDialogState extends State<_FireTvTextInputDialog> {
           child: const Text('決定'),
         ),
       ],
+    );
+  }
+}
+
+/// Renders a recorded-title thumbnail while expanding nasne's anamorphic 360x240
+/// BMP frames back to 16:9 before applying [fit] (e.g. square/circular crops).
+class NasneThumbnailImage extends StatelessWidget {
+  const NasneThumbnailImage({
+    super.key,
+    required this.bytes,
+    this.width,
+    this.height,
+    this.fit = BoxFit.cover,
+    this.gaplessPlayback = true,
+    this.errorBuilder,
+  });
+
+  final Uint8List bytes;
+  final double? width;
+  final double? height;
+  final BoxFit fit;
+  final bool gaplessPlayback;
+  final ImageErrorWidgetBuilder? errorBuilder;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!isNasneAnamorphicThumbnailBmp(bytes)) {
+      return Image.memory(
+        bytes,
+        width: width,
+        height: height,
+        fit: fit,
+        gaplessPlayback: gaplessPlayback,
+        errorBuilder: errorBuilder,
+      );
+    }
+    return SizedBox(
+      width: width,
+      height: height,
+      child: FittedBox(
+        fit: fit,
+        clipBehavior: Clip.hardEdge,
+        child: SizedBox(
+          width: 160,
+          height: 90,
+          child: Image.memory(
+            bytes,
+            fit: BoxFit.fill,
+            gaplessPlayback: gaplessPlayback,
+            errorBuilder: errorBuilder,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Returns `true` when [key] activates/clicks the focused control on Fire TV
+/// remotes, gamepads, or desktop keyboards.
+bool isRemoteActivateKey(LogicalKeyboardKey key) =>
+    key == LogicalKeyboardKey.select ||
+    key == LogicalKeyboardKey.enter ||
+    key == LogicalKeyboardKey.numpadEnter ||
+    key == LogicalKeyboardKey.gameButtonA;
+
+/// Focus key handler that swallows `KeyRepeatEvent` on remote activation keys
+/// so holding Select past the long-press threshold never immediately activates
+/// the newly opened dialog/drawer item underneath.
+KeyEventResult swallowActivateRepeatKeyEvent(FocusNode node, KeyEvent event) {
+  if (event is KeyRepeatEvent &&
+      (isRemoteActivateKey(event.logicalKey) ||
+          event.logicalKey == LogicalKeyboardKey.space)) {
+    return KeyEventResult.handled;
+  }
+  return KeyEventResult.ignored;
+}
+
+/// Unifies touch, mouse, and Fire TV remote interactions for cards and rows:
+/// - Owns keyboard handling directly on its [FocusNode] so inner `Shortcuts`
+///   never steal `KeyDownEvent(select)` before the hold timer runs.
+/// - Short press (`KeyUpEvent` before [holdDuration]) / pointer tap -> [onTap].
+/// - Hold press (~450ms) / optional Menu key / long-press / right-click ->
+///   [onLongPress].
+class TorneRemoteCardFocus extends StatefulWidget {
+  const TorneRemoteCardFocus({
+    super.key,
+    required this.child,
+    this.onTap,
+    this.onLongPress,
+    this.enableRemoteLongPress = true,
+    this.enableMenuKey = true,
+    this.focusNode,
+    this.autofocus = false,
+    this.onFocusChange,
+    this.onHoverChange,
+    this.onPressChange,
+    this.holdDuration = const Duration(milliseconds: 450),
+    this.hitTestBehavior = HitTestBehavior.opaque,
+  });
+
+  final Widget child;
+  final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
+  final bool enableRemoteLongPress;
+  final bool enableMenuKey;
+  final FocusNode? focusNode;
+  final bool autofocus;
+  final ValueChanged<bool>? onFocusChange;
+  final ValueChanged<bool>? onHoverChange;
+  final ValueChanged<bool>? onPressChange;
+  final Duration holdDuration;
+  final HitTestBehavior hitTestBehavior;
+
+  @override
+  State<TorneRemoteCardFocus> createState() => _TorneRemoteCardFocusState();
+}
+
+class _TorneRemoteCardFocusState extends State<TorneRemoteCardFocus> {
+  Timer? _holdTimer;
+  bool _holdingActivate = false;
+  bool _longPressFired = false;
+
+  bool _pressed = false;
+
+  void _setPressed(bool value) {
+    if (_pressed == value) return;
+    _pressed = value;
+    widget.onPressChange?.call(value);
+  }
+
+  void _cancelHold() {
+    _holdTimer?.cancel();
+    _holdTimer = null;
+    _holdingActivate = false;
+    _longPressFired = false;
+    _setPressed(false);
+  }
+
+  @override
+  void didUpdateWidget(covariant TorneRemoteCardFocus oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.enableRemoteLongPress && _holdingActivate) {
+      _cancelHold();
+    }
+  }
+
+  @override
+  void dispose() {
+    _cancelHold();
+    super.dispose();
+  }
+
+  bool _isMenuKey(LogicalKeyboardKey key) =>
+      key == LogicalKeyboardKey.contextMenu ||
+      key == LogicalKeyboardKey.f10 ||
+      key == LogicalKeyboardKey.keyM;
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    final key = event.logicalKey;
+    final canLongPress =
+        widget.enableRemoteLongPress && widget.onLongPress != null;
+
+    if (widget.enableMenuKey && _isMenuKey(key)) {
+      if (canLongPress && event is KeyDownEvent) {
+        _cancelHold();
+        widget.onLongPress!();
+        return KeyEventResult.handled;
+      }
+      return canLongPress ? KeyEventResult.handled : KeyEventResult.ignored;
+    }
+
+    if (!isRemoteActivateKey(key)) {
+      return KeyEventResult.ignored;
+    }
+
+    if (!canLongPress) {
+      if (widget.onTap == null) return KeyEventResult.ignored;
+      if (event is KeyDownEvent) {
+        _holdingActivate = true;
+        _longPressFired = false;
+        _setPressed(true);
+        return KeyEventResult.handled;
+      }
+      if (event is KeyRepeatEvent) {
+        return KeyEventResult.handled;
+      }
+      if (event is KeyUpEvent) {
+        final wasHolding = _holdingActivate;
+        _cancelHold();
+        if (wasHolding) widget.onTap?.call();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+
+    if (event is KeyDownEvent) {
+      if (_holdingActivate) return KeyEventResult.handled;
+      _holdingActivate = true;
+      _longPressFired = false;
+      _setPressed(true);
+      _holdTimer?.cancel();
+      _holdTimer = Timer(widget.holdDuration, () {
+        if (!mounted || !_holdingActivate) return;
+        _holdingActivate = false;
+        _longPressFired = true;
+        _setPressed(false);
+        widget.onLongPress?.call();
+      });
+      return KeyEventResult.handled;
+    }
+    if (event is KeyRepeatEvent) {
+      return KeyEventResult.handled;
+    }
+    if (event is KeyUpEvent) {
+      final wasHolding = _holdingActivate;
+      final fired = _longPressFired;
+      _cancelHold();
+      if (wasHolding && !fired) {
+        widget.onTap?.call();
+      }
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final canLongPress =
+        widget.enableRemoteLongPress && widget.onLongPress != null;
+    Widget current = GestureDetector(
+      behavior: widget.hitTestBehavior,
+      onTapDown: widget.onTap != null ? (_) => _setPressed(true) : null,
+      onTapUp: (_) => _setPressed(false),
+      onTapCancel: () => _setPressed(false),
+      onTap: widget.onTap,
+      onLongPress: canLongPress ? widget.onLongPress : null,
+      onSecondaryTap: canLongPress ? widget.onLongPress : null,
+      child: widget.child,
+    );
+    if (widget.onHoverChange != null) {
+      current = MouseRegion(
+        cursor: widget.onTap != null
+            ? SystemMouseCursors.click
+            : MouseCursor.defer,
+        onEnter: (_) => widget.onHoverChange!(true),
+        onExit: (_) => widget.onHoverChange!(false),
+        child: current,
+      );
+    } else if (widget.onTap != null) {
+      current = MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: current,
+      );
+    }
+    return Focus(
+      focusNode: widget.focusNode,
+      autofocus: widget.autofocus,
+      onFocusChange: (focused) {
+        if (!focused) _cancelHold();
+        widget.onFocusChange?.call(focused);
+      },
+      onKeyEvent: _handleKeyEvent,
+      child: current,
     );
   }
 }

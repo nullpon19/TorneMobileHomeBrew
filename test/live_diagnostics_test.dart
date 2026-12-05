@@ -941,19 +941,20 @@ void main() {
       expect(find.text('アンテナ受信レベル確認'), findsOneWidget);
       expect(find.textContaining('UHF 35'), findsWidgets);
 
-      // Beep starts OFF by default (no unsolicited audio).
-      expect(find.text('ビープ音 OFF'), findsOneWidget);
-      expect(fakeSound.playedFreqs, isEmpty);
-
-      // Toggling ON starts pitch-mapped continuous tone.
-      await tester.tap(find.byKey(const ValueKey('antenna_beep_toggle_button')));
-      await tester.pump();
+      // Beep starts ON by default and starts pitch-mapped continuous tone.
       expect(find.text('ビープ音 ON'), findsOneWidget);
       expect(fakeSound.playedFreqs, isNotEmpty);
       expect(
         fakeSound.playedFreqs.last,
         closeTo(antennaToneFrequencyHz(level: 61, maxLevel: 80), 0.1),
       );
+
+      // Toggling OFF silences the tone.
+      final stopsBeforeToggle = fakeSound.stopCount;
+      await tester.tap(find.byKey(const ValueKey('antenna_beep_toggle_button')));
+      await tester.pump();
+      expect(find.text('ビープ音 OFF'), findsOneWidget);
+      expect(fakeSound.stopCount, greaterThan(stopsBeforeToggle));
 
       // Verify entire diagnosis box and footer note still fit inside 960x540
       // Fire TV viewport with zero vertical clipping.

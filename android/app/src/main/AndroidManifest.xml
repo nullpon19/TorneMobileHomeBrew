@@ -2,6 +2,8 @@
     <!-- The app talks to the nasne over the LAN (HTTP / SOAP / SSDP). -->
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <!-- Lets the app hold a WifiManager.MulticastLock so SSDP
          M-SEARCH responses are not filtered by the Wi-Fi driver. -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
@@ -105,6 +107,14 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/tmhb_share_paths" />
         </provider>
+        <receiver
+            android:name=".NasneMonitorReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="com.markun.tmhb.ACTION_NASNE_HEALTH_CHECK"/>
+            </intent-filter>
+        </receiver>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data
