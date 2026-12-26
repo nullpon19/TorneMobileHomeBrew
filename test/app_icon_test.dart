@@ -13,19 +13,35 @@ import 'package:tmhb/ui/app_icon_screen.dart';
 import 'package:tmhb/ui/settings_screen.dart';
 
 class _FakeAppIconSwitcher implements AppIconSwitcher {
-  _FakeAppIconSwitcher({required this.isSupported, this.accept = true});
+  _FakeAppIconSwitcher({
+    required this.isSupported,
+    this.accept = true,
+    this.supportsStartupReconcile = false,
+    this.platformState,
+  });
 
   @override
   final bool isSupported;
 
+  @override
+  final bool supportsStartupReconcile;
+
   final bool accept;
+  AppIconPlatformState? platformState;
   final List<AppIconChoice> applied = <AppIconChoice>[];
 
   @override
   Future<bool> apply(AppIconChoice choice) async {
     applied.add(choice);
-    return isSupported && accept;
+    final ok = isSupported && accept;
+    if (ok) {
+      platformState = AppIconPlatformState([choice]);
+    }
+    return ok;
   }
+
+  @override
+  Future<AppIconPlatformState?> currentState() async => platformState;
 }
 
 void main() {
@@ -230,6 +246,59 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('アイコンを変更できませんでした'), findsOneWidget);
+      // Selection and stored value must stay at the previous icon (plan 181).
+      expect(await kv.read(AppIconChoiceNotifier.storageKey), isNull);
+    });
+
+    test('rolls back choice on platform rejection and repairs Android startup mismatch', () async {
+      final kv = InMemoryKeyValueStore();
+      await kv.write(AppIconChoiceNotifier.storageKey, 'new');
+      final switcher = _FakeAppIconSwitcher(
+        isSupported: true,
+        accept: true,
+        supportsStartupReconcile: true,
+        platformState: const AppIconPlatformState([
+          AppIconChoice.katte,
+          AppIconChoice.newIcon,
+        ]),
+      );
+      final container = ProviderContainer(
+        overrides: [
+          keyValueStoreProvider.overrideWithValue(kv),
+          appIconSwitcherProvider.overrideWithValue(switcher),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      container.read(appIconChoiceProvider);
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      expect(switcher.applied, [AppIconChoice.newIcon]);
+      expect(container.read(appIconChoiceProvider), AppIconChoice.newIcon);
+
+      // Rejected switch keeps previous choice in state and storage.
+      final rejectSwitcher = _FakeAppIconSwitcher(
+        isSupported: true,
+        accept: false,
+      );
+      final kv2 = InMemoryKeyValueStore();
+      await kv2.write(AppIconChoiceNotifier.storageKey, 'illustration');
+      final c2 = ProviderContainer(
+        overrides: [
+          keyValueStoreProvider.overrideWithValue(kv2),
+          appIconSwitcherProvider.overrideWithValue(rejectSwitcher),
+        ],
+      );
+      addTearDown(c2.dispose);
+      c2.read(appIconChoiceProvider);
+      await Future<void>.delayed(Duration.zero);
+      expect(c2.read(appIconChoiceProvider), AppIconChoice.illustration);
+      final ok = await c2
+          .read(appIconChoiceProvider.notifier)
+          .set(AppIconChoice.legacy);
+      expect(ok, isFalse);
+      expect(c2.read(appIconChoiceProvider), AppIconChoice.illustration);
+      expect(await kv2.read(AppIconChoiceNotifier.storageKey), 'illustration');
     });
   });
 }

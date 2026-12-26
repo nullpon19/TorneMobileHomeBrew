@@ -249,6 +249,9 @@ class _DtcpCredentialScreenState extends ConsumerState<DtcpCredentialScreen> {
       child: Scaffold(
         appBar: AppBar(title: const Text('DTCP-IP 資格情報')),
       body: ListView(
+        scrollCacheExtent: ref.watch(uiControlModeProvider).isTv
+            ? const ScrollCacheExtent.pixels(2000)
+            : null,
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         padding: const EdgeInsets.all(16),
         children: [

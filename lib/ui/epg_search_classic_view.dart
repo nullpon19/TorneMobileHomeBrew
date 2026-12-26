@@ -91,7 +91,11 @@ class _EpgSearchClassicViewState extends ConsumerState<EpgSearchClassicView> {
     final genre = genreValues.contains(_genreLevel1) ? _genreLevel1 : null;
     final searched = _appliedQuery.trim().isNotEmpty || genre != null;
     final hits = searched
-        ? index.search(query: _appliedQuery, genreLevel1: genre)
+        ? index.search(
+            now: DateTime.now(),
+            query: _appliedQuery,
+            genreLevel1: genre,
+          )
         : const <EpgSearchHit>[];
 
     return Scaffold(

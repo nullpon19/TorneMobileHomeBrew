@@ -52,6 +52,31 @@ String formatDateTimeWithWeekdayJst(DateTime instant) =>
     '${formatDateJst(instant)} (${formatWeekdayJst(instant)}) '
     '${formatTimeJst(instant)}';
 
+/// Splits [formatTorneEpgDateTimeRange] into its date/time head
+/// (`12/06(日) 12:15-13:00`) and parenthesised duration tail (` (00時間45分)`).
+({String dateTime, String duration}) formatTorneEpgDateTimeRangeParts(
+  DateTime start,
+  DateTime end,
+) {
+  final w = jstWallClock(start);
+  final durMin = end.difference(start).inMinutes.clamp(1, 99 * 60);
+  final dh = _two(durMin ~/ 60);
+  final dm = _two(durMin % 60);
+  return (
+    dateTime:
+        '${_two(w.month)}/${_two(w.day)}(${formatWeekdayJst(start)}) '
+        '${formatTimeJst(start)}-${formatTimeJst(end)}',
+    duration: ' ($dh時間$dm分)',
+  );
+}
+
+/// Compact JST EPG range with zero-padded duration:
+/// `12/06(日) 12:15-13:00 (00時間45分)`.
+String formatTorneEpgDateTimeRange(DateTime start, DateTime end) {
+  final parts = formatTorneEpgDateTimeRangeParts(start, end);
+  return '${parts.dateTime}${parts.duration}';
+}
+
 /// `2026/11/18 (水) 04:00–04:30` (or `2026/11/18 (水) 04:00` if duration unset).
 String formatRecordedBroadcastTimeRangeJst(
   DateTime start,
@@ -71,6 +96,17 @@ String formatDurationSeconds(int seconds) {
   final h = m ~/ 60;
   final rest = m % 60;
   return rest == 0 ? '$h時間' : '$h時間$rest分';
+}
+
+/// Playback position text: `01:05` / `1:02:03`.
+String formatPlaybackPosition(Duration value) {
+  final total = value.inSeconds < 0 ? 0 : value.inSeconds;
+  final hours = total ~/ 3600;
+  final minutes = (total % 3600) ~/ 60;
+  final seconds = total % 60;
+  return hours > 0
+      ? '$hours:${_two(minutes)}:${_two(seconds)}'
+      : '${_two(minutes)}:${_two(seconds)}';
 }
 
 /// Human-readable byte size (binary units).

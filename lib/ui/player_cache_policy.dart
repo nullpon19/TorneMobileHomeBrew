@@ -118,6 +118,12 @@ enum VideoHwdecMode {
 /// whose MediaCodec MPEG-2 decoder stalls on interlaced DR streams.
 const String mpeg2SoftwareHwdecCodecs = 'h264,hevc,mpeg4,vp8,vp9,av1';
 
+/// Default video decode mode for a fresh install with no stored choice
+/// (plan 193): TV starts from full software decoding for broad Fire OS /
+/// Android TV compatibility, while standard platforms start from `auto`.
+VideoHwdecMode defaultVideoHwdecMode({required bool isTv}) =>
+    isTv ? VideoHwdecMode.software : VideoHwdecMode.auto;
+
 /// Short label displayed on the Settings tile trailing summary.
 String videoHwdecModeShortLabel(VideoHwdecMode mode) {
   switch (mode) {
@@ -315,6 +321,193 @@ Duration computeResumeWatchdogTimeout({
 }) {
   final wait = rebufferWaitSeconds < 0 ? 0 : rebufferWaitSeconds;
   return Duration(seconds: math.max(45, wait + 30));
+}
+
+/// Base steps (seconds) for normal Live rebuffer recovery escalation.
+/// The configured buffer duration caps the ladder and is appended when higher
+/// than the last matching base step (e.g. `180` -> `[15, 30, 60, 120, 180]`,
+/// `300` -> `[15, 30, 60, 120, 300]`).
+const List<int> liveRebufferRecoveryLadderStepsSeconds = [15, 30, 60, 120];
+
+/// Sliding window for counting repeated sustained rebuffer events.
+const Duration liveRebufferEscalationWindow = Duration(seconds: 180);
+
+/// Number of sustained rebuffers within [liveRebufferEscalationWindow] needed
+/// to escalate the normal Live rebuffer wait target by one level.
+const int liveRebufferEscalationThreshold = 2;
+
+/// Continuous stable playback duration required before stepping down one level.
+const Duration liveRebufferDecayStableDuration = Duration(minutes: 5);
+
+/// Lower-bound tolerance (seconds) when checking whether buffered ahead meets
+/// the active recovery target, absorbing GOP boundary jitter during playback.
+const double liveRebufferStableMarginSeconds = 1.5;
+
+/// Builds the escalation ladder (seconds) for a normal Live session whose
+/// configured buffer target is [configuredSeconds].
+List<int> buildLiveRebufferRecoveryLadder(int configuredSeconds) {
+  final normalized = configuredSeconds < 0 ? 0 : configuredSeconds;
+  if (normalized <= 15) {
+    return List<int>.unmodifiable([normalized]);
+  }
+  final steps = <int>[
+    for (final step in liveRebufferRecoveryLadderStepsSeconds)
+      if (step <= normalized) step,
+  ];
+  if (steps.isEmpty || steps.last < normalized) {
+    steps.add(normalized);
+  }
+  return List<int>.unmodifiable(steps);
+}
+
+/// Result of recording a sustained rebuffer event in
+/// [LiveRebufferRecoveryPolicy].
+class LiveRebufferEscalationResult {
+  const LiveRebufferEscalationResult({
+    required this.escalated,
+    required this.level,
+    required this.targetWaitSeconds,
+    required this.countInWindow,
+  });
+
+  final bool escalated;
+  final int level;
+  final int targetWaitSeconds;
+  final int countInWindow;
+}
+
+/// Result of reporting stable playback progress to
+/// [LiveRebufferRecoveryPolicy].
+class LiveRebufferDecayResult {
+  const LiveRebufferDecayResult({
+    required this.decayed,
+    required this.level,
+    required this.targetWaitSeconds,
+    required this.stableSeconds,
+  });
+
+  final bool decayed;
+  final int level;
+  final int targetWaitSeconds;
+  final int stableSeconds;
+}
+
+/// Pure, clock-injectable policy that gradually raises the normal Live
+/// rebuffer wait target under repeated sustained stalls and steps it back down
+/// after continuous stable playback.
+class LiveRebufferRecoveryPolicy {
+  LiveRebufferRecoveryPolicy({
+    required int configuredSeconds,
+    int initialLevel = 0,
+  }) : _configuredSeconds = configuredSeconds < 0 ? 0 : configuredSeconds,
+       _ladder = buildLiveRebufferRecoveryLadder(configuredSeconds) {
+    final maxIdx = _ladder.length - 1;
+    _level = enabled ? initialLevel.clamp(0, maxIdx) : 0;
+  }
+
+  final int _configuredSeconds;
+  final List<int> _ladder;
+  final List<DateTime> _events = <DateTime>[];
+  int _level = 0;
+  DateTime? _stableSince;
+
+  int get configuredSeconds => _configuredSeconds;
+  List<int> get ladder => _ladder;
+  bool get enabled => _ladder.length > 1;
+  int get maxLevel => _ladder.length - 1;
+  int get level => _level;
+  int get targetWaitSeconds => _ladder[_level];
+  int get recentEventCount => _events.length;
+
+  /// Records a sustained rebuffer (or interruption) at [now].
+  LiveRebufferEscalationResult recordSustainedRebuffer(DateTime now) {
+    _stableSince = null;
+    if (!enabled) {
+      return LiveRebufferEscalationResult(
+        escalated: false,
+        level: 0,
+        targetWaitSeconds: targetWaitSeconds,
+        countInWindow: 0,
+      );
+    }
+    final cutoff = now.subtract(liveRebufferEscalationWindow);
+    _events.removeWhere((t) => t.isBefore(cutoff));
+    _events.add(now);
+    final countInWindow = _events.length;
+    var escalated = false;
+    if (countInWindow >= liveRebufferEscalationThreshold && _level < maxLevel) {
+      _level++;
+      escalated = true;
+    }
+    return LiveRebufferEscalationResult(
+      escalated: escalated,
+      level: _level,
+      targetWaitSeconds: targetWaitSeconds,
+      countInWindow: countInWindow,
+    );
+  }
+
+  /// Reports playback stability at [now]. When [bufferAtTarget] stays `true`
+  /// continuously for [liveRebufferDecayStableDuration], the level drops by
+  /// one step. Any `false` report resets the streak to zero.
+  LiveRebufferDecayResult recordStablePlayback(
+    DateTime now, {
+    required bool bufferAtTarget,
+  }) {
+    if (!enabled || _level == 0 || !bufferAtTarget) {
+      _stableSince = null;
+      return LiveRebufferDecayResult(
+        decayed: false,
+        level: _level,
+        targetWaitSeconds: targetWaitSeconds,
+        stableSeconds: 0,
+      );
+    }
+    _stableSince ??= now;
+    final elapsed = now.difference(_stableSince!);
+    if (elapsed >= liveRebufferDecayStableDuration) {
+      final stableSeconds = elapsed.inSeconds;
+      _level--;
+      _stableSince = _level > 0 ? now : null;
+      return LiveRebufferDecayResult(
+        decayed: true,
+        level: _level,
+        targetWaitSeconds: targetWaitSeconds,
+        stableSeconds: stableSeconds,
+      );
+    }
+    return LiveRebufferDecayResult(
+      decayed: false,
+      level: _level,
+      targetWaitSeconds: targetWaitSeconds,
+      stableSeconds: elapsed.inSeconds,
+    );
+  }
+
+  /// Clears the accumulated stable-playback streak without changing [level].
+  void clearStableStreak() {
+    _stableSince = null;
+  }
+
+  /// Resets level, event history, and stable streak back to level 0.
+  void reset() {
+    _level = 0;
+    _events.clear();
+    _stableSince = null;
+  }
+
+  /// Rebuilds the policy for a new configured buffer duration while preserving
+  /// the current level within the new ladder's bounds.
+  LiveRebufferRecoveryPolicy reconfigure(int nextConfiguredSeconds) {
+    final next = LiveRebufferRecoveryPolicy(
+      configuredSeconds: nextConfiguredSeconds,
+      initialLevel: _level,
+    );
+    if (next.enabled) {
+      next._events.addAll(_events);
+    }
+    return next;
+  }
 }
 
 /// Human-readable Japanese label for a buffer duration in seconds.

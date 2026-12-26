@@ -198,6 +198,7 @@ EpgEvent bsTitleFromExtended(EpgEvent event) {
       extendedText: event.extendedText,
       genreLevel1: event.genreLevel1,
       genreLevel2: event.genreLevel2,
+      freeCaMode: event.freeCaMode,
     );
   }
   return event;
@@ -261,6 +262,9 @@ EpgEvent _mergeCopies(EpgEvent a, EpgEvent b) => EpgEvent(
       extendedText: a.extendedText ?? b.extendedText,
       genreLevel1: a.genreLevel1 ?? b.genreLevel1,
       genreLevel2: a.genreLevel2 ?? b.genreLevel2,
+      freeCaMode: (a.freeCaMode == true || b.freeCaMode == true)
+          ? true
+          : (a.freeCaMode ?? b.freeCaMode),
     );
 
 List<EpgEvent> _parseSectionEvents(Uint8List plain, int start, int end) {
@@ -275,9 +279,11 @@ List<EpgEvent> _parseSectionEvents(Uint8List plain, int start, int end) {
     final bDh = plain[p + 7];
     final bDm = plain[p + 8];
     final bDs = plain[p + 9];
-    // The descriptors length is the low 12 bits; the high nibble
-    // is running_status / free_CA_mode (zero in the measured data).
-    final dlen = _u16be(plain, p + 10) & 0x0fff;
+    // The descriptors length is the low 12 bits; bit 12 (0x1000) is
+    // ARIB STD-B10 EIT `free_CA_mode` (1 = scrambled/paid, 0 = free).
+    final meta = _u16be(plain, p + 10);
+    final freeCaMode = (meta & 0x1000) != 0;
+    final dlen = meta & 0x0fff;
     if (p + 12 + dlen > end) break; // truncated tail: stop this section
     if (mjd == 0 ||
         mjd == 0xffff ||
@@ -318,6 +324,7 @@ List<EpgEvent> _parseSectionEvents(Uint8List plain, int start, int end) {
       extendedText: fields.extendedText,
       genreLevel1: fields.genreLevel1,
       genreLevel2: fields.genreLevel2,
+      freeCaMode: freeCaMode,
     ));
     p += 12 + dlen;
   }
@@ -372,50 +379,89 @@ _EventFields _parseDescriptors(Uint8List plain, int start, int end) {
           while (ip + 2 <= iend && ip + 2 <= body.length) {
             final dl = body[ip];
             if (ip + 1 + dl > body.length) break;
-            final label = _text(body.sublist(ip + 1, ip + 1 + dl));
+            final labelBytes = body.sublist(ip + 1, ip + 1 + dl);
             ip += 1 + dl;
             if (ip >= body.length) break;
             final il = body[ip];
             if (ip + 1 + il > body.length) break;
-            final value = _text(body.sublist(ip + 1, ip + 1 + il));
+            final valueBytes = body.sublist(ip + 1, ip + 1 + il);
             ip += 1 + il;
-            part.items.add(EpgExtendedItem(label: label, value: value));
+            part.items.add(
+              _RawExtItem(labelBytes: labelBytes, valueBytes: valueBytes),
+            );
           }
           if (ip < body.length) {
             final tl = body[ip];
             if (ip + 1 + tl <= body.length) {
-              part.text = _text(body.sublist(ip + 1, ip + 1 + tl));
+              part.textBytes = body.sublist(ip + 1, ip + 1 + tl);
             }
           }
           extParts[number] = part;
         }
       case 0x54: // content_descriptor
         if (body.isNotEmpty) {
-          fields.genreLevel1 = body[0] >> 4;
-          fields.genreLevel2 = body[0] & 0x0f;
+          // CS broadcasters often prepend an extension entry (level-1 nibble
+          // 0x0e) ahead of the standard genre entry; pick the first non-0x0e
+          // entry so genre labels and genre search do not drop those events.
+          var chosen = 0;
+          for (var i = 0; i + 1 < body.length; i += 2) {
+            if (body[i] >> 4 != 0x0e) {
+              chosen = i;
+              break;
+            }
+          }
+          fields.genreLevel1 = body[chosen] >> 4;
+          fields.genreLevel2 = body[chosen] & 0x0f;
         }
     }
     p += 2 + len;
   }
-  // Merge the extended parts in descriptor_number order; items
-  // with the same label continue each other (split across parts).
+  // Merge extended parts in descriptor_number order at the raw ARIB byte
+  // level before decoding so 2-byte characters and GL/GR shift states
+  // split across 0x4E descriptors decode intact (ARIB STD-B10 6.2.7).
   final numbers = extParts.keys.toList()..sort();
-  final texts = <String>[];
+  final rawMerged = <_MergedExtItem>[];
+  final textBytes = BytesBuilder(copy: false);
   for (final n in numbers) {
     final part = extParts[n]!;
     for (final item in part.items) {
-      if (fields.items.isNotEmpty &&
-          (item.label.isEmpty || fields.items.last.label == item.label)) {
-        final last = fields.items.removeLast();
-        fields.items.add(EpgExtendedItem(
-            label: last.label, value: last.value + item.value));
-      } else if (item.label.isNotEmpty || item.value.isNotEmpty) {
-        fields.items.add(item);
+      if (item.labelBytes.isEmpty) {
+        if (rawMerged.isNotEmpty) {
+          rawMerged.last.segments.last.addAll(item.valueBytes);
+        } else if (item.valueBytes.isNotEmpty) {
+          rawMerged.add(
+            _MergedExtItem(label: '', segments: [List<int>.of(item.valueBytes)]),
+          );
+        }
+        continue;
+      }
+      final label = _text(item.labelBytes);
+      if (rawMerged.isNotEmpty && rawMerged.last.label == label) {
+        // Explicit repeated label: decode independently and concatenate.
+        rawMerged.last.segments.add(List<int>.of(item.valueBytes));
+      } else if (label.isNotEmpty || item.valueBytes.isNotEmpty) {
+        rawMerged.add(
+          _MergedExtItem(
+            label: label,
+            segments: [List<int>.of(item.valueBytes)],
+          ),
+        );
       }
     }
-    if (part.text != null && part.text!.isNotEmpty) texts.add(part.text!);
+    if (part.textBytes != null && part.textBytes!.isNotEmpty) {
+      textBytes.add(part.textBytes!);
+    }
   }
-  if (texts.isNotEmpty) fields.extendedText = texts.join();
+  for (final merged in rawMerged) {
+    final value = merged.segments.map(_text).join();
+    if (merged.label.isNotEmpty || value.isNotEmpty) {
+      fields.items.add(EpgExtendedItem(label: merged.label, value: value));
+    }
+  }
+  if (textBytes.isNotEmpty) {
+    final decodedText = _text(textBytes.takeBytes());
+    if (decodedText.isNotEmpty) fields.extendedText = decodedText;
+  }
   for (final item in fields.items) {
     if (item.label == '番組内容') {
       fields.description = item.value;
@@ -434,9 +480,23 @@ bool _isJpn(List<int> body, int off) =>
     body[off + 1] == 0x70 && // 'p'
     body[off + 2] == 0x6e; // 'n'
 
+class _RawExtItem {
+  const _RawExtItem({required this.labelBytes, required this.valueBytes});
+
+  final List<int> labelBytes;
+  final List<int> valueBytes;
+}
+
+class _MergedExtItem {
+  const _MergedExtItem({required this.label, required this.segments});
+
+  final String label;
+  final List<List<int>> segments;
+}
+
 class _ExtPart {
-  final items = <EpgExtendedItem>[];
-  String? text;
+  final items = <_RawExtItem>[];
+  List<int>? textBytes;
 }
 
 /// Adler-32 of [data] (the zlib stream trailer checksum).

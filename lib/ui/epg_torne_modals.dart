@@ -4,8 +4,8 @@ library;
 
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -50,9 +50,21 @@ Widget? buildFloatingEpgFocusPreview({
   required int startHourJst,
   required int startMinute,
   required bool isDark,
+  Channel? channel,
+  Color? cellBgColor,
+  Gradient? cellBgGradient,
+  bool isPast = false,
+  double titleFontSize = 11.5,
+  double minuteSqSize = 15.0,
+  double minuteFontSize = 9.5,
+  double badgeScale = 1.0,
+  String? excerpt,
 }) {
   if (anchorGlobalRect == null || anchorGlobalRect.isEmpty) return null;
   final mq = MediaQuery.of(context);
+  final p = TornePalette.fromBrightness(
+    isDark ? Brightness.dark : Brightness.light,
+  );
   final safeRect = Rect.fromLTWH(
     anchorGlobalRect.left - 2.5,
     anchorGlobalRect.top - 2.5,
@@ -62,9 +74,27 @@ Widget? buildFloatingEpgFocusPreview({
   if (safeRect.isEmpty) return null;
 
   final minuteStr = startMinute.toString().padLeft(2, '0');
-  final minuteColor = isReserved
-      ? Colors.white.withValues(alpha: 0.24)
-      : torneEpgHourColor(startHourJst);
+  // Minute box uses high-contrast start time band color (soft gray for ended programmes).
+  final minuteColor = isPast
+      ? p.epgPastMinuteBg
+      : epgMinuteBoxColor(startHourJst);
+  final Gradient? resolvedGradient = isReserved
+      ? epgReservedHourGradient(
+          epgReservedBandHourJst(event.start, event.end),
+          isDark: isDark,
+        )
+      : cellBgGradient;
+  final resolvedBg = cellBgColor ?? (isPast ? p.epgPastBg : p.epgCellBg);
+  final titleColor = isReserved
+      ? Colors.white
+      : isPast
+      ? p.epgPastText
+      : (isDark ? Colors.white.withValues(alpha: 0.95) : const Color(0xFF1F1F1F));
+  final descFontSize = (titleFontSize * 0.84).clamp(8.5, 12.0);
+  final showDesc =
+      excerpt != null && excerpt.isNotEmpty && safeRect.height >= 44.0;
+  final isPaid = isPaidBroadcastEvent(event, channel: channel);
+  final effectiveBadgeScale = badgeScale > 0 ? badgeScale : (minuteSqSize / 15.0);
 
   return Positioned.fromRect(
     rect: safeRect,
@@ -72,47 +102,67 @@ Widget? buildFloatingEpgFocusPreview({
       child: TorneEpgRainbowFocusBox(
         child: Container(
           decoration: BoxDecoration(
-            gradient: isReserved ? TornePalette.fromBrightness(isDark ? Brightness.dark : Brightness.light).epgReservedGradient : null,
-            color: isReserved
-                ? null
-                : (isDark ? const Color(0xFF1F232D) : Colors.white),
+            gradient: resolvedGradient,
+            color: resolvedGradient == null ? resolvedBg : null,
           ),
-          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+          padding: const EdgeInsets.only(right: 4, bottom: 2),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Container(
-                width: 15,
-                height: 15,
-                color: minuteColor,
-                alignment: Alignment.center,
-                child: Text(
-                  minuteStr,
-                  style: appDateTimeTextStyle(
-                    const TextStyle(
-                      fontSize: 9.5,
-                      fontWeight: FontWeight.w700,
-                      color: Colors.white,
-                      height: 1.0,
-                    ),
-                  ),
-                ),
+              EpgMinuteBox(
+                minuteText: minuteStr,
+                backgroundColor: minuteColor,
+                badgeScale: effectiveBadgeScale,
+                maxHeight: math.max(10.0, safeRect.height - 6.0),
               ),
-              const SizedBox(width: 4),
+              const SizedBox(width: 3),
               Expanded(
-                child: BroadcastTitleLine(
-                  rawTitle: event.title ?? '番組情報なし',
-                  maxLines: 3,
-                  darkSurface: isReserved || isDark,
-                  inverted: isReserved,
-                  style: appProgramTitleTextStyle(
-                    TextStyle(
-                      fontSize: 11.5,
-                      height: 1.24,
-                      color: isReserved
-                          ? Colors.white
-                          : (isDark ? Colors.white : const Color(0xFF222327)),
-                    ),
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 1.0),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      BroadcastTitleLine(
+                        rawTitle: event.title ?? '番組情報なし',
+                        maxLines: showDesc ? 2 : 3,
+                        darkSurface: isReserved || isDark,
+                        inverted: isReserved,
+                        isPaid: isPaid,
+                        outlineOrangeBadges: true,
+                        mutedPast: isPast,
+                        badgeScale: effectiveBadgeScale,
+                        style: appProgramTitleTextStyle(
+                          TextStyle(
+                            fontSize: titleFontSize,
+                            height: 1.24,
+                            color: titleColor,
+                          ),
+                        ),
+                      ),
+                      if (showDesc)
+                        Flexible(
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 2),
+                            child: Text(
+                              excerpt,
+                              maxLines: 3,
+                              overflow: TextOverflow.ellipsis,
+                              style: appDetailBodyTextStyle(
+                                TextStyle(
+                                  fontSize: descFontSize,
+                                  height: 1.25,
+                                  color: isReserved
+                                      ? Colors.white.withValues(alpha: 0.88)
+                                      : isPast
+                                      ? p.epgPastText
+                                      : p.textMuted,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
               ),
@@ -122,6 +172,203 @@ Widget? buildFloatingEpgFocusPreview({
       ),
     ),
   );
+}
+
+/// Immediately creates a schedule using default quality and automatic nasne
+/// selection (matching one-tap right-drawer reservation), then shows the
+/// sky-blue completion dialog.
+Future<bool> createImmediateTorneEpgSchedule({
+  required BuildContext context,
+  required WidgetRef ref,
+  required RegisteredNasne reg,
+  required List<RegisteredNasne> activeRegs,
+  required Channel channel,
+  required EpgEvent event,
+}) async {
+  final now = DateTime.now();
+  final isLiveNow = !event.start.isAfter(now) && event.end.isAfter(now);
+  final defQ = ref.read(defaultRecordingQualityProvider);
+  final quality = defQ == 100 ? 100 : 230;
+  final isMultiNasne = activeRegs.length > 1;
+
+  NewRecordSchedule buildCandidate(RegisteredNasne target) {
+    final details = ref.read(hddDetailsProvider(target)).value;
+    final extAvailable =
+        details != null &&
+        externalDestinationAvailable([for (final d in details) d.entry]);
+    return NewRecordSchedule(
+      start: event.start,
+      durationSeconds: math.max(60, event.duration.inSeconds),
+      channel: ScheduleChannel(
+        broadcastingType: channel.broadcastingType,
+        channelType: channel.broadcastingType,
+        serviceId: channel.serviceId,
+      ),
+      networkId: channel.networkId,
+      eventId: event.eventId,
+      desiredQualityMode: quality,
+      priorityFlag: 0,
+      recordDestinationId: effectiveRecordDestination(
+        recordDestinationInternal,
+        externalAvailable: extAvailable,
+      ),
+    );
+  }
+
+  Future<bool?> showConflicts(
+    List<RecordSchedule> conflicts,
+    RegisteredNasne unit,
+  ) {
+    final channels = [
+      ...(ref.read(channelsProvider(unit)).value ?? const <Channel>[]),
+      ...(ref.read(bsChannelsProvider(unit)).value ?? const <Channel>[]),
+      ...(ref.read(csChannelsProvider(unit)).value ?? const <Channel>[]),
+    ];
+    return showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('競合する予約があります'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('次の既存予約と時間が重なります:'),
+            const SizedBox(height: 8),
+            for (final c in conflicts)
+              Text(
+                '・${formatDateTimeJst(c.start)} '
+                '${channelDisplayName(channels, c.channel)} '
+                '(${formatDurationSeconds(c.durationSeconds)})',
+                style: appDateTimeTextStyle(),
+              ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('キャンセル'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('このまま作成'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  try {
+    RegisteredNasne target;
+    if (isMultiNasne) {
+      final reachable = <RegisteredNasne>[];
+      final conflictMap = <String, bool>{};
+      final freeMap = <String, int>{};
+      final allConflicts = <RecordSchedule>[];
+      Object? err;
+
+      final results = await Future.wait([
+        for (final r in activeRegs)
+          () async {
+            try {
+              final svc = ref.read(deviceServicesProvider(r));
+              final conflicts = await svc.schedules.checkConflicts(
+                buildCandidate(r),
+              );
+              var hdds = ref.read(hddDetailsProvider(r)).value;
+              if (hdds == null) {
+                try {
+                  hdds = await ref
+                      .read(hddDetailsProvider(r).future)
+                      .timeout(const Duration(seconds: 3));
+                } catch (_) {
+                  hdds = null;
+                }
+              }
+              return (
+                reg: r,
+                conflicts: conflicts,
+                free: freeBytesForDestination(hdds, recordDestinationInternal),
+                err: null as Object?,
+              );
+            } catch (e) {
+              return (
+                reg: r,
+                conflicts: const <RecordSchedule>[],
+                free: -1,
+                err: e,
+              );
+            }
+          }(),
+      ]);
+
+      for (final res in results) {
+        if (res.err != null) {
+          err ??= res.err;
+          continue;
+        }
+        reachable.add(res.reg);
+        conflictMap[res.reg.host] = res.conflicts.isNotEmpty;
+        freeMap[res.reg.host] = res.free;
+        allConflicts.addAll(res.conflicts);
+      }
+
+      if (!context.mounted) return false;
+      if (reachable.isEmpty) {
+        showSnack(
+          context,
+          err != null ? userMessageForError(err) : '予約を作成できませんでした',
+        );
+        return false;
+      }
+      final auto = selectAutoScheduleNasne(
+        candidates: reachable,
+        hasConflictByHost: conflictMap,
+        freeBytesByHost: freeMap,
+        preferredReg: reg,
+      );
+      if (auto == null) {
+        final proceed = await showConflicts(allConflicts, reg);
+        if (proceed != true || !context.mounted) return false;
+        target = reachable.any((r) => r.host == reg.host)
+            ? reg
+            : reachable.first;
+      } else {
+        target = auto;
+      }
+    } else {
+      target = reg;
+      final conflicts = await ref
+          .read(deviceServicesProvider(target))
+          .schedules
+          .checkConflicts(buildCandidate(target));
+      if (!context.mounted) return false;
+      if (conflicts.isNotEmpty) {
+        final proceed = await showConflicts(conflicts, target);
+        if (proceed != true || !context.mounted) return false;
+      }
+    }
+
+    await ref
+        .read(deviceServicesProvider(target))
+        .schedules
+        .createSchedule(buildCandidate(target));
+    ref.invalidate(schedulesProvider(target));
+    if (context.mounted) {
+      await showTorneDoneDialog(
+        context: context,
+        title: isLiveNow ? '録画開始' : '録画予約の完了',
+        headline: isLiveNow
+            ? '以下の番組の録画を開始しました。'
+            : '以下の番組を録画予約しました。',
+        programmeTitle: event.title ?? '',
+      );
+    }
+    return true;
+  } catch (e) {
+    if (context.mounted) showSnack(context, userMessageForError(e));
+    return false;
+  }
 }
 
 /// Opens the official torne EPG right-slide action drawer for an [EpgEvent].
@@ -138,6 +385,14 @@ Future<void> openTorneEpgActionDrawer({
   VoidCallback? onWatch,
   required VoidCallback onOpenDetail,
   Rect? anchorGlobalRect,
+  Color? cellBgColor,
+  Gradient? cellBgGradient,
+  bool isPast = false,
+  double titleFontSize = 11.5,
+  double minuteSqSize = 15.0,
+  double minuteFontSize = 9.5,
+  double badgeScale = 1.0,
+  String? excerpt,
 }) async {
   final now = DateTime.now();
   final isReserved = matchedOwned != null;
@@ -156,6 +411,15 @@ Future<void> openTorneEpgActionDrawer({
     startHourJst: jstStart.hour,
     startMinute: jstStart.minute,
     isDark: isDark,
+    channel: channel,
+    cellBgColor: cellBgColor,
+    cellBgGradient: cellBgGradient,
+    isPast: isPast,
+    titleFontSize: titleFontSize,
+    minuteSqSize: minuteSqSize,
+    minuteFontSize: minuteFontSize,
+    badgeScale: badgeScale,
+    excerpt: excerpt,
   );
 
   await showTorneRightActionDrawer(
@@ -181,19 +445,13 @@ Future<void> openTorneEpgActionDrawer({
               ? Icons.radio_button_checked_rounded
               : Icons.schedule_rounded,
           onTap: () => unawaited(
-            showTorneEpgReserveDialog(
+            createImmediateTorneEpgSchedule(
               context: context,
               ref: ref,
               reg: reg,
               activeRegs: activeRegs,
               channel: channel,
               event: event,
-              channelLogo: channelLogo,
-              channelNumber: channelNumber,
-              matchedOwned: null,
-              onWatch: onWatch,
-              onOpenDetail: onOpenDetail,
-              anchorGlobalRect: anchorGlobalRect,
             ),
           ),
         ),
@@ -215,6 +473,14 @@ Future<void> openTorneEpgActionDrawer({
               onWatch: onWatch,
               onOpenDetail: onOpenDetail,
               anchorGlobalRect: anchorGlobalRect,
+              cellBgColor: cellBgColor,
+              cellBgGradient: cellBgGradient,
+              isPast: isPast,
+              titleFontSize: titleFontSize,
+              minuteSqSize: minuteSqSize,
+              minuteFontSize: minuteFontSize,
+              badgeScale: badgeScale,
+              excerpt: excerpt,
             ),
           ),
         ),
@@ -364,13 +630,21 @@ Future<void> showTorneEpgReserveDialog({
   VoidCallback? onWatch,
   required VoidCallback onOpenDetail,
   Rect? anchorGlobalRect,
+  Color? cellBgColor,
+  Gradient? cellBgGradient,
+  bool isPast = false,
+  double titleFontSize = 11.5,
+  double minuteSqSize = 15.0,
+  double minuteFontSize = 9.5,
+  double badgeScale = 1.0,
+  String? excerpt,
 }) {
   return showGeneralDialog<void>(
     context: context,
     barrierDismissible: true,
     barrierLabel: '閉じる',
     barrierColor: Colors.transparent,
-    transitionDuration: const Duration(milliseconds: 180),
+    transitionDuration: const Duration(milliseconds: 185),
     pageBuilder: (dialogCtx, anim, _) {
       final p = TornePalette.of(dialogCtx);
       final jstStart = jstWallClock(event.start);
@@ -382,71 +656,87 @@ Future<void> showTorneEpgReserveDialog({
         startHourJst: jstStart.hour,
         startMinute: jstStart.minute,
         isDark: p.isDark,
+        channel: channel,
+        cellBgColor: cellBgColor,
+        cellBgGradient: cellBgGradient,
+        isPast: isPast,
+        titleFontSize: titleFontSize,
+        minuteSqSize: minuteSqSize,
+        minuteFontSize: minuteFontSize,
+        badgeScale: badgeScale,
+        excerpt: excerpt,
       );
       final backdropColor =
           p.isDark ? const Color(0x850A0C10) : const Color(0x8FFFFFFF);
+      final cardScale = Tween<double>(begin: 0.95, end: 1.0).animate(
+        CurvedAnimation(
+          parent: anim,
+          curve: const Cubic(0.22, 1.0, 0.36, 1.0),
+        ),
+      );
 
       return Material(
         type: MaterialType.transparency,
-        child: Stack(
-          children: [
-            Positioned.fill(
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () => Navigator.of(dialogCtx).pop(),
+        child: FocusScope(
+          autofocus: true,
+          onKeyEvent: swallowActivateRepeatKeyEvent,
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => Navigator.of(dialogCtx).pop(),
+                  child: FadeTransition(
+                    opacity: anim,
+                    child: ColoredBox(color: backdropColor),
+                  ),
+                ),
+              ),
+              ?focusPreview,
+              Positioned(
+                left: 16,
+                bottom: MediaQuery.paddingOf(dialogCtx).bottom + 22,
                 child: FadeTransition(
                   opacity: anim,
-                  child: ColoredBox(color: backdropColor),
+                  child: TorneCloseFab(
+                    onPressed: () => Navigator.of(dialogCtx).pop(),
+                  ),
                 ),
               ),
-            ),
-            ?focusPreview,
-            Positioned(
-              left: 16,
-              bottom: MediaQuery.paddingOf(dialogCtx).bottom + 22,
-              child: FadeTransition(
-                opacity: anim,
-                child: TorneCloseFab(
-                  onPressed: () => Navigator.of(dialogCtx).pop(),
+              Center(
+                child: ScaleTransition(
+                  scale: cardScale,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 20,
+                    ),
+                    child: _TorneEpgReserveModalBody(
+                      parentContext: context,
+                      reg: reg,
+                      activeRegs: activeRegs,
+                      channel: channel,
+                      event: event,
+                      channelLogo: channelLogo,
+                      channelNumber: channelNumber,
+                      matchedOwned: matchedOwned,
+                      onWatch: onWatch,
+                      onOpenDetail: () {
+                        Navigator.of(dialogCtx).pop();
+                        onOpenDetail();
+                      },
+                    ),
+                  ),
                 ),
               ),
-            ),
-            Center(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 20,
-                ),
-                child: _TorneEpgReserveModalBody(
-                  parentContext: context,
-                  reg: reg,
-                  activeRegs: activeRegs,
-                  channel: channel,
-                  event: event,
-                  channelLogo: channelLogo,
-                  channelNumber: channelNumber,
-                  matchedOwned: matchedOwned,
-                  onWatch: onWatch,
-                  onOpenDetail: () {
-                    Navigator.of(dialogCtx).pop();
-                    onOpenDetail();
-                  },
-                ),
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
       );
     },
     transitionBuilder: (_, anim, _, child) {
       final curved = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
-      return FadeTransition(
-        opacity: curved,
-        child: ScaleTransition(
-          scale: Tween<double>(begin: 0.95, end: 1.0).animate(curved),
-          child: child,
-        ),
-      );
+      return FadeTransition(opacity: curved, child: child);
     },
   );
 }
@@ -635,7 +925,7 @@ class _TorneEpgReserveModalBodyState
                 return (
                   reg: r,
                   conflicts: conflicts,
-                  free: totalFreeBytesForHdds(hdds),
+                  free: freeBytesForDestination(hdds, _destinationId),
                   err: null as Object?,
                 );
               } catch (e) {
@@ -803,179 +1093,118 @@ class _TorneEpgReserveModalBodyState
     final canReserve = _isReserved || event.end.isAfter(now);
     final resolvedUnit = _resolvedUnit();
     final hdds = ref.watch(hddDetailsProvider(resolvedUnit)).value;
-    final freeBytes = totalFreeBytesForHdds(hdds);
+    final freeBytes = freeBytesForDestination(hdds, _destinationId);
     final extAvailable =
         hdds != null &&
         externalDestinationAvailable([for (final d in hdds) d.entry]);
     final sizeStr = estimateEpgRecordingSizeGb(event.duration, _quality);
     final freeStr = _formatFreeGb(freeBytes);
 
-    final durMin = math.max(1, event.duration.inMinutes);
-    final dh = (durMin ~/ 60).toString().padLeft(2, '0');
-    final dm = (durMin % 60).toString().padLeft(2, '0');
-    final baseTimeStr =
-        '${formatDateTimeWithWeekdayJst(event.start)}-${formatTimeJst(event.end)} '
-        '($dh時間$dm分)';
+    final baseTimeStr = formatTorneEpgDateTimeRange(event.start, event.end);
     final timeStr = _isReserved ? '$baseTimeStr $sizeStr' : baseTimeStr;
+    final recordingNow =
+        _isReserved &&
+        event.end.isAfter(now) &&
+        isScheduleCurrentlyRecording(widget.matchedOwned!.schedule, now: now);
+    final isPaid = isPaidBroadcastEvent(event, channel: widget.channel);
 
     return TorneDoubleRimDialog(
       maxWidth: 316,
       showReservedClockBadge: _isReserved,
-      child: FocusScope(
-        autofocus: true,
-        onKeyEvent: swallowActivateRepeatKeyEvent,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // Station header + quality/nasne icons + info trigger
-              Row(
-                children: [
-                  if (widget.channelLogo != null) ...[
-                    ChannelLogoPlate(
-                      bytes: widget.channelLogo!,
-                      width: 26,
-                      height: 15,
-                      darkSurface: p.isDark,
-                    ),
-                    const SizedBox(width: 5),
-                  ],
-                  if (widget.channelNumber != null) ...[
-                    Text(
-                      widget.channelNumber!,
-                      style: appChannelNumberTextStyle(
-                        TextStyle(
-                          fontSize: 12,
-                          color: p.textSecondary,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                  ],
-                  Expanded(
-                    child: Text(
-                      widget.channel.serviceName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: appChannelNameTextStyle(
-                        TextStyle(
-                          fontSize: 11.5,
-                          color: p.textSecondary,
-                        ),
-                      ),
-                    ),
+      isRecordingBadge: recordingNow,
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Station header + quality/nasne icons
+            Row(
+              children: [
+                if (widget.channelLogo != null) ...[
+                  ChannelLogoPlate(
+                    bytes: widget.channelLogo!,
+                    width: 26,
+                    height: 15,
+                    darkSurface: p.isDark,
+                    borderRadius: 2,
                   ),
-                  if (_isReserved) ...[
-                    TorneReserveModeBadge(label: _quality == 100 ? 'DR' : '3倍'),
-                    const SizedBox(width: 5),
-                    TorneNasneIcon(
-                      unitNumber: _unitNumberFor(resolvedUnit),
-                      color: const Color(0xFF9A9C9F),
-                    ),
-                    const SizedBox(width: 4),
-                  ],
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(
-                      minWidth: 26,
-                      minHeight: 26,
-                    ),
-                    iconSize: 18,
-                    tooltip: '番組情報を見る',
-                    icon: Icon(Icons.info_outline_rounded, color: p.textMuted),
-                    onPressed: widget.onOpenDetail,
-                  ),
+                  const SizedBox(width: 5),
                 ],
-              ),
-              const SizedBox(height: 3),
-
-              // Programme title
-              BroadcastTitleLine(
-                rawTitle: event.title ?? '番組情報なし',
-                maxLines: 2,
-                darkSurface: p.isDark,
-                style: appProgramTitleTextStyle(
-                  TextStyle(
-                    fontSize: 13,
-                    height: 1.28,
-                    color: p.textPrimary,
+                if (widget.channelNumber != null) ...[
+                  Text(
+                    widget.channelNumber!,
+                    style: appChannelNumberTextStyle(
+                      TextStyle(
+                        fontSize: 12,
+                        color: p.textSecondary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                ],
+                Expanded(
+                  child: Text(
+                    widget.channel.serviceName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: appChannelNameTextStyle(
+                      TextStyle(
+                        fontSize: 11.5,
+                        color: p.textSecondary,
+                      ),
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 5),
-
-              // Datetime strip (+ size when reserved)
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                decoration: BoxDecoration(
-                  color: p.isDark
-                      ? Colors.white.withValues(alpha: 0.07)
-                      : Colors.black.withValues(alpha: 0.06),
-                  borderRadius: BorderRadius.circular(3),
+                if (_isReserved) ...[
+                  TorneReserveModeBadge(label: _quality == 100 ? 'DR' : '3倍'),
+                  const SizedBox(width: 5),
+                ],
+                TorneNasneIcon(
+                  unitNumber: _unitNumberFor(resolvedUnit),
+                  color: const Color(0xFF9A9C9F),
                 ),
-                child: Text(
-                  timeStr,
-                  style: appDateTimeTextStyle(
-                    TextStyle(fontSize: 11, color: p.textSecondary),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 6),
-
-              // 録画先 (nasne unit selector on multi-nasne create, or drive selector)
-              if (_isMultiNasne && !_isReserved) ...[
-                Text(
-                  '録画先 nasne',
-                  textAlign: TextAlign.center,
-                  style: appGothicTextStyle(
-                    TextStyle(fontSize: 10, color: p.textMuted),
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Builder(
-                  builder: (btnCtx) => Torne3DButton(
-                    height: 32,
-                    onPressed: _saving
-                        ? null
-                        : () async {
-                            final picked = await showTorneGoldDropdown<String>(
-                              context: context,
-                              anchorContext: btnCtx,
-                              items: [
-                                const TorneDropdownItem(
-                                  value: _autoHostToken,
-                                  label: '自動選択',
-                                ),
-                                for (var i = 0;
-                                    i < widget.activeRegs.length;
-                                    i++)
-                                  TorneDropdownItem(
-                                    value: widget.activeRegs[i].host,
-                                    label: widget
-                                            .activeRegs[i]
-                                            .friendlyName
-                                            .trim()
-                                            .isNotEmpty
-                                        ? widget.activeRegs[i].friendlyName
-                                        : 'nasne ${i + 1}',
-                                  ),
-                              ],
-                              currentValue: _targetHost,
-                            );
-                            if (picked != null && mounted) {
-                              setState(() => _targetHost = picked);
-                            }
-                          },
-                    child: Text(_targetHostLabel()),
-                  ),
-                ),
-                const SizedBox(height: 5),
               ],
+            ),
+            const SizedBox(height: 3),
 
+            // Programme title (full wrap, no artificial 2-line clip)
+            BroadcastTitleLine(
+              rawTitle: event.title ?? '番組情報なし',
+              maxLines: 5,
+              darkSurface: p.isDark,
+              isPaid: isPaid,
+              style: appProgramTitleTextStyle(
+                TextStyle(
+                  fontSize: 13,
+                  height: 1.28,
+                  color: p.textPrimary,
+                ),
+              ),
+            ),
+            const SizedBox(height: 5),
+
+            // Datetime strip (+ size when reserved)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+              decoration: BoxDecoration(
+                color: p.isDark
+                    ? Colors.white.withValues(alpha: 0.07)
+                    : Colors.black.withValues(alpha: 0.06),
+                borderRadius: BorderRadius.circular(3),
+              ),
+              child: Text(
+                timeStr,
+                style: appDateTimeTextStyle(
+                  TextStyle(fontSize: 11, color: p.textSecondary),
+                ),
+              ),
+            ),
+            const SizedBox(height: 6),
+
+            // 録画先 (nasne unit selector on multi-nasne create, or drive selector)
+            if (_isMultiNasne && !_isReserved) ...[
               Text(
-                '録画先ドライブ',
+                '録画先 nasne',
                 textAlign: TextAlign.center,
                 style: appGothicTextStyle(
                   TextStyle(fontSize: 10, color: p.textMuted),
@@ -991,159 +1220,294 @@ class _TorneEpgReserveModalBodyState
                           final picked = await showTorneGoldDropdown<String>(
                             context: context,
                             anchorContext: btnCtx,
+                            anchorOverButton: true,
                             items: [
                               const TorneDropdownItem(
-                                value: recordDestinationInternal,
-                                label: '内蔵HDD',
+                                value: _autoHostToken,
+                                label: '自動選択',
                               ),
-                              if (extAvailable ||
-                                  _destinationId == recordDestinationExternal)
-                                const TorneDropdownItem(
-                                  value: recordDestinationExternal,
-                                  label: '外付けHDD',
+                              for (var i = 0;
+                                  i < widget.activeRegs.length;
+                                  i++)
+                                TorneDropdownItem(
+                                  value: widget.activeRegs[i].host,
+                                  label: widget
+                                          .activeRegs[i]
+                                          .friendlyName
+                                          .trim()
+                                          .isNotEmpty
+                                      ? widget.activeRegs[i].friendlyName
+                                      : 'nasne ${i + 1}',
                                 ),
                             ],
-                            currentValue: _destinationId,
+                            currentValue: _targetHost,
                           );
                           if (picked != null && mounted) {
-                            setState(() => _destinationId = picked);
+                            setState(() => _targetHost = picked);
                           }
                         },
-                  child: Text(
-                    _destinationId == recordDestinationExternal
-                        ? '${_targetHostLabel()} (外付けHDD)'
-                        : _targetHostLabel(),
-                  ),
+                  child: Text(_targetHostLabel()),
                 ),
               ),
               const SizedBox(height: 5),
+            ],
 
-              // 録画モード (Strictly DR=100 & 3倍モード(標準)=230 ONLY)
-              Text(
-                '録画モード',
-                textAlign: TextAlign.center,
-                style: appGothicTextStyle(
-                  TextStyle(fontSize: 10, color: p.textMuted),
-                ),
+            Text(
+              '録画先ドライブ',
+              textAlign: TextAlign.center,
+              style: appGothicTextStyle(
+                TextStyle(fontSize: 10, color: p.textMuted),
               ),
-              const SizedBox(height: 2),
-              Builder(
-                builder: (btnCtx) => Torne3DButton(
-                  height: 32,
-                  autofocus: true,
-                  onPressed: _saving
-                      ? null
-                      : () async {
-                          final picked = await showTorneGoldDropdown<int>(
-                            context: context,
-                            anchorContext: btnCtx,
-                            items: const [
-                              TorneDropdownItem(value: 100, label: 'DR'),
-                              TorneDropdownItem(
-                                value: 230,
-                                label: '3倍モード(標準)',
-                              ),
-                            ],
-                            currentValue: _quality,
-                          );
-                          if (picked != null && mounted) {
-                            setState(() => _quality = picked);
-                          }
-                        },
-                  child: Text(_quality == 100 ? 'DR' : '3倍モード(標準)'),
-                ),
-              ),
-
-              // HDD capacity row
-              Padding(
-                padding: const EdgeInsets.fromLTRB(4, 8, 4, 4),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      'HDD容量',
-                      style: appGothicTextStyle(
-                        TextStyle(fontSize: 11, color: p.textSecondary),
-                      ),
-                    ),
-                    Text(
-                      '$sizeStr / $freeStr',
-                      style: appDateTimeTextStyle(
-                        TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w700,
-                          color: p.textPrimary,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-
-              // Priority flag toggle (`優先録画`)
-              GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: _saving
+            ),
+            const SizedBox(height: 2),
+            Builder(
+              builder: (btnCtx) => Torne3DButton(
+                height: 32,
+                onPressed: _saving
                     ? null
-                    : () => setState(() => _priority = !_priority),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 5),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      TorneSquareCheck(checked: _priority),
-                      const SizedBox(width: 8),
-                      Text(
-                        '優先録画',
-                        style: appGothicTextStyle(
-                          TextStyle(fontSize: 12, color: p.textSecondary),
-                        ),
-                      ),
-                    ],
-                  ),
+                    : () async {
+                        final picked = await showTorneGoldDropdown<String>(
+                          context: context,
+                          anchorContext: btnCtx,
+                          anchorOverButton: true,
+                          items: [
+                            const TorneDropdownItem(
+                              value: recordDestinationInternal,
+                              label: '内蔵HDD',
+                            ),
+                            if (extAvailable ||
+                                _destinationId == recordDestinationExternal)
+                              const TorneDropdownItem(
+                                value: recordDestinationExternal,
+                                label: '外付けHDD',
+                              ),
+                          ],
+                          currentValue: _destinationId,
+                        );
+                        if (picked != null && mounted) {
+                          setState(() => _destinationId = picked);
+                        }
+                      },
+                child: Text(
+                  _destinationId == recordDestinationExternal
+                      ? '外付けHDD'
+                      : '内蔵HDD',
                 ),
               ),
-              const SizedBox(height: 4),
+            ),
+            const SizedBox(height: 5),
 
-              // Bottom pill buttons
-              Row(
+            // 録画モード (Strictly DR=100 & 3倍モード(標準)=230 ONLY)
+            Text(
+              '録画モード',
+              textAlign: TextAlign.center,
+              style: appGothicTextStyle(
+                TextStyle(fontSize: 10, color: p.textMuted),
+              ),
+            ),
+            const SizedBox(height: 2),
+            Builder(
+              builder: (btnCtx) => Torne3DButton(
+                height: 32,
+                autofocus: true,
+                onPressed: _saving
+                    ? null
+                    : () async {
+                        final picked = await showTorneGoldDropdown<int>(
+                          context: context,
+                          anchorContext: btnCtx,
+                          anchorOverButton: true,
+                          items: const [
+                            TorneDropdownItem(value: 100, label: 'DR'),
+                            TorneDropdownItem(
+                              value: 230,
+                              label: '3倍モード(標準)',
+                            ),
+                          ],
+                          currentValue: _quality,
+                        );
+                        if (picked != null && mounted) {
+                          setState(() => _quality = picked);
+                        }
+                      },
+                child: Text(_quality == 100 ? 'DR' : '3倍モード(標準)'),
+              ),
+            ),
+
+            // HDD capacity row
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 8, 4, 4),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Expanded(
-                    child: Torne3DButton(
-                      height: 34,
-                      borderRadius: 999,
-                      innerRadius: 999,
-                      onPressed: (!_isReserved && widget.onWatch == null) || _saving
-                          ? null
-                          : _handleCancelOrTune,
-                      child: Text(
-                        _isReserved
-                            ? '取り消し'
-                            : (isLiveNow ? '視聴する' : '選局する'),
-                      ),
+                  Text(
+                    'HDD容量',
+                    style: appGothicTextStyle(
+                      TextStyle(fontSize: 11, color: p.textSecondary),
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Torne3DButton(
-                      height: 34,
-                      borderRadius: 999,
-                      innerRadius: 999,
-                      onPressed: (!canReserve || _saving) ? null : _submit,
-                      child: Text(
-                        _saving
-                            ? '送信中…'
-                            : _isReserved
-                            ? '更新する'
-                            : isLiveNow
-                            ? '録画する'
-                            : '予約する',
+                  Text(
+                    '$sizeStr / $freeStr',
+                    style: appDateTimeTextStyle(
+                      TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: p.textPrimary,
                       ),
                     ),
                   ),
                 ],
               ),
-            ],
+            ),
+
+            // Priority flag toggle (`優先録画`) — Fire TV focusable
+            _TorneReservePriorityCheckbox(
+              checked: _priority,
+              enabled: !_saving,
+              onToggle: () => setState(() => _priority = !_priority),
+            ),
+            const SizedBox(height: 4),
+
+            // Bottom pill buttons
+            Row(
+              children: [
+                Expanded(
+                  child: Torne3DButton(
+                    height: 34,
+                    borderRadius: 999,
+                    innerRadius: 999,
+                    onPressed: (!_isReserved && widget.onWatch == null) || _saving
+                        ? null
+                        : _handleCancelOrTune,
+                    child: Text(
+                      _isReserved
+                          ? '取り消し'
+                          : (isLiveNow ? '視聴する' : '選局する'),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Torne3DButton(
+                    height: 34,
+                    borderRadius: 999,
+                    innerRadius: 999,
+                    onPressed: (!canReserve || _saving) ? null : _submit,
+                    child: Text(
+                      _saving
+                          ? '送信中…'
+                          : _isReserved
+                          ? '更新する'
+                          : isLiveNow
+                          ? '録画する'
+                          : '予約する',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _TorneReservePriorityCheckbox extends StatefulWidget {
+  const _TorneReservePriorityCheckbox({
+    required this.checked,
+    required this.enabled,
+    required this.onToggle,
+  });
+
+  final bool checked;
+  final bool enabled;
+  final VoidCallback onToggle;
+
+  @override
+  State<_TorneReservePriorityCheckbox> createState() =>
+      _TorneReservePriorityCheckboxState();
+}
+
+class _TorneReservePriorityCheckboxState
+    extends State<_TorneReservePriorityCheckbox> {
+  final GlobalKey _checkKey = GlobalKey();
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = TornePalette.of(context);
+    void activate() {
+      if (!widget.enabled) return;
+      final checkCtx = _checkKey.currentContext;
+      if (checkCtx != null) {
+        showTorneTapRing(checkCtx, borderRadius: BorderRadius.circular(6));
+      }
+      widget.onToggle();
+    }
+
+    return FocusableActionDetector(
+      enabled: widget.enabled,
+      onShowFocusHighlight: (v) {
+        if (_focused != v) setState(() => _focused = v);
+      },
+      shortcuts: const <ShortcutActivator, Intent>{
+        SingleActivator(LogicalKeyboardKey.select, includeRepeats: false):
+            ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.enter, includeRepeats: false):
+            ActivateIntent(),
+        SingleActivator(
+          LogicalKeyboardKey.numpadEnter,
+          includeRepeats: false,
+        ): ActivateIntent(),
+        SingleActivator(
+          LogicalKeyboardKey.gameButtonA,
+          includeRepeats: false,
+        ): ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.space, includeRepeats: false):
+            ActivateIntent(),
+      },
+      actions: <Type, Action<Intent>>{
+        ActivateIntent: CallbackAction<ActivateIntent>(
+          onInvoke: (_) {
+            activate();
+            return null;
+          },
+        ),
+      },
+      child: MouseRegion(
+        cursor: widget.enabled
+            ? SystemMouseCursors.click
+            : SystemMouseCursors.basic,
+        child: GestureDetector(
+          key: const ValueKey('torne_reserve_priority_checkbox'),
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.enabled ? activate : null,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+            decoration: _focused
+                ? BoxDecoration(
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: p.focusAmber, width: 2.0),
+                  )
+                : null,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                KeyedSubtree(
+                  key: _checkKey,
+                  child: TorneSquareCheck(checked: widget.checked),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '優先録画',
+                  style: appGothicTextStyle(
+                    TextStyle(fontSize: 12, color: p.textSecondary),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),

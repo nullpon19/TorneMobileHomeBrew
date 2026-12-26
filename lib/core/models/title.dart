@@ -147,6 +147,29 @@ class RecordedTitle {
     );
   }
 
+  static final RegExp _xmlProtectTag = RegExp(
+    r'<titleProtectFlag\b[^>]*(?:/>|>.*?</titleProtectFlag>)',
+    dotAll: true,
+  );
+  static final RegExp _xmlNewTag = RegExp(
+    r'<titleNewFlag\b[^>]*(?:/>|>.*?</titleNewFlag>)',
+    dotAll: true,
+  );
+
+  static String? _patchXmlTag(
+    String? xml,
+    RegExp pattern,
+    String tagName,
+    String value,
+  ) {
+    if (xml == null) return null;
+    final elem = '<$tagName>$value</$tagName>';
+    if (pattern.hasMatch(xml)) {
+      return xml.replaceFirst(pattern, elem);
+    }
+    return xml.replaceFirst('</item>', '$elem</item>');
+  }
+
   /// A copy of this title with only the protection flag changed.
   ///
   /// Used to reflect a successful protection update in the loaded
@@ -172,7 +195,46 @@ class RecordedTitle {
       recordSizeRaw: recordSizeRaw,
       lastPlaybackTime: lastPlaybackTime,
       resumePointSeconds: resumePointSeconds,
-      sourceItemXml: sourceItemXml,
+      sourceItemXml: _patchXmlTag(
+        sourceItemXml,
+        _xmlProtectTag,
+        'titleProtectFlag',
+        protect ? '1' : '0',
+      ),
+      description: description,
+      longDescription: longDescription,
+      channelName: channelName,
+      genre: genre,
+      copyCountRemaining: copyCountRemaining,
+      res: res,
+    );
+  }
+
+  /// A copy of this title with only the unwatched (`newFlag`) flag changed.
+  RecordedTitle withNewFlag(bool isNew) {
+    return RecordedTitle(
+      id: id,
+      title: title,
+      scheduledStart: scheduledStart,
+      scheduledDurationSeconds: scheduledDurationSeconds,
+      channel: channel,
+      desiredQualityMode: desiredQualityMode,
+      genreId: genreId,
+      genreType: genreType,
+      reservationCreatorId: reservationCreatorId,
+      protectFlag: protectFlag,
+      newFlag: isNew,
+      recordingFlag: recordingFlag,
+      recordDestinationId: recordDestinationId,
+      recordSizeRaw: recordSizeRaw,
+      lastPlaybackTime: lastPlaybackTime,
+      resumePointSeconds: resumePointSeconds,
+      sourceItemXml: _patchXmlTag(
+        sourceItemXml,
+        _xmlNewTag,
+        'titleNewFlag',
+        isNew ? '1' : '0',
+      ),
       description: description,
       longDescription: longDescription,
       channelName: channelName,

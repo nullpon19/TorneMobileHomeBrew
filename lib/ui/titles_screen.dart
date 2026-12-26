@@ -70,6 +70,7 @@ import '../app/providers.dart';
 import '../app/state.dart';
 import '../app/ui_control_mode.dart';
 import '../core/core.dart';
+import 'app_shell.dart';
 import 'app_typography.dart';
 import 'channel_badge.dart';
 import 'dlna_browser_view.dart';
@@ -80,6 +81,7 @@ import 'live_chase_policy.dart';
 import 'multi_nasne_policy.dart';
 import 'playback_launcher.dart';
 import 'player_screen.dart';
+import 'player_seek_preview.dart';
 import 'recording_stop_action.dart';
 import 'title_list_filter.dart';
 import 'titles_classic_view.dart';
@@ -677,14 +679,81 @@ Future<void> setRecordedTitlesProtectionBatch({
   }
 }
 
+/// Sets or clears a title's unwatched (`titleNewFlag`) flag via X_UpdateTitle
+/// (real-device verified) and patches the loaded list state in place.
+Future<bool> setRecordedTitleNewFlag({
+  required BuildContext context,
+  required WidgetRef ref,
+  required RegisteredNasne reg,
+  required RecordedTitle title,
+  required bool isNew,
+}) async {
+  try {
+    await ref
+        .read(deviceServicesProvider(reg))
+        .titles
+        .setTitleNewFlag(title, isNew: isNew);
+  } on NasneError catch (e) {
+    ref.read(diagLogProvider)(DiagCategory.ui, 'title newFlag update failed: $e');
+    if (context.mounted) showSnack(context, userMessageForError(e));
+    return false;
+  } catch (e) {
+    ref.read(diagLogProvider)(DiagCategory.ui, 'title newFlag update failed: $e');
+    if (context.mounted) showSnack(context, '未視聴状態を変更できませんでした');
+    return false;
+  }
+  ref.read(titlesProvider(reg).notifier).applyNewFlag(title.id, isNew);
+  if (!context.mounted) return true;
+  showSnack(context, isNew ? '未視聴に戻しました' : '視聴済みにしました');
+  return true;
+}
+
+/// Applies [isNew] sequentially to multiple recorded titles (folder/batch menu).
+Future<void> setRecordedTitlesNewFlagBatch({
+  required BuildContext context,
+  required WidgetRef ref,
+  required List<({RegisteredNasne reg, RecordedTitle title})> targets,
+  required bool isNew,
+}) async {
+  var updated = 0;
+  var failed = 0;
+  for (final item in targets) {
+    if (item.title.recordingFlag) continue;
+    try {
+      await ref
+          .read(deviceServicesProvider(item.reg))
+          .titles
+          .setTitleNewFlag(item.title, isNew: isNew);
+      ref
+          .read(titlesProvider(item.reg).notifier)
+          .applyNewFlag(item.title.id, isNew);
+      updated++;
+    } catch (_) {
+      failed++;
+    }
+  }
+  if (!context.mounted) return;
+  if (failed == 0) {
+    showSnack(
+      context,
+      '$updated件を${isNew ? '未視聴に戻しました' : '視聴済みにしました'}',
+    );
+  } else {
+    showSnack(context, '$updated件を更新、$failed件は変更できませんでした');
+  }
+}
+
 /// Launches playback for [title] on [reg], used by both detail view & right drawer.
+/// When [playlistQueue] is non-empty, plays each queued title back-to-back.
 Future<void> launchRecordedTitlePlayback({
   required BuildContext context,
   required WidgetRef ref,
   required RegisteredNasne reg,
   required RecordedTitle title,
   bool? useMobileOverride,
+  PlaybackQuality? qualityOverride,
   bool forceFromStart = false,
+  List<({RegisteredNasne reg, RecordedTitle title})>? playlistQueue,
 }) async {
   final services = ref.read(deviceServicesProvider(reg));
   final engine = services.playback;
@@ -696,11 +765,14 @@ Future<void> launchRecordedTitlePlayback({
     showSnack(context, '再生可能なコンテンツがありません');
     return;
   }
-  final bool useMobile =
-      useMobileOverride ?? ref.read(playbackQualityProvider);
-  final res = useMobile
-      ? (title.mobileRes ?? title.originalRes ?? title.res.first)
-      : (title.originalRes ?? title.mobileRes ?? title.res.first);
+  final PlaybackQuality preferredQuality =
+      qualityOverride ??
+      (useMobileOverride != null
+          ? (useMobileOverride ? PlaybackQuality.mobile : PlaybackQuality.dr)
+          : ref.read(playbackQualityChoiceProvider));
+  final res =
+      title.res.resForPreferredQuality(preferredQuality) ?? title.res.first;
+  final bool useMobile = res.quality == PlaybackQuality.mobile.value;
 
   Duration? initialStart;
   if (!forceFromStart) {
@@ -739,8 +811,36 @@ Future<void> launchRecordedTitlePlayback({
       initialStart: initialStart,
       detailMeta: detailMeta,
       detailBody: detailBody,
+      playlistQueue: playlistQueue,
     ),
     unsupportedSubject: '録画の再生',
+  );
+}
+
+/// Launches continuous sequential playback across [targets] (checked items or
+/// folder episodes), filtering out entries without playable resources.
+Future<void> launchContinuousRecordedPlayback({
+  required BuildContext context,
+  required WidgetRef ref,
+  required List<({RegisteredNasne reg, RecordedTitle title})> targets,
+}) async {
+  final playable = [
+    for (final item in targets)
+      if (item.title.res.isNotEmpty) item,
+  ];
+  if (playable.isEmpty) {
+    showSnack(context, '再生可能なコンテンツがありません');
+    return;
+  }
+  final first = playable.first;
+  final rest = playable.length > 1 ? playable.sublist(1) : null;
+  await launchRecordedTitlePlayback(
+    context: context,
+    ref: ref,
+    reg: first.reg,
+    title: first.title,
+    forceFromStart: playable.length > 1,
+    playlistQueue: rest,
   );
 }
 
@@ -1050,6 +1150,7 @@ Widget _buildRecordedPlayerScreen({
   required String? detailMeta,
   required String? detailBody,
   String? initialCornerNotice,
+  List<({RegisteredNasne reg, RecordedTitle title})>? playlistQueue,
 }) {
   final canSwitchQuality =
       title.originalRes != null &&
@@ -1066,11 +1167,19 @@ Widget _buildRecordedPlayerScreen({
           title.scheduledDurationSeconds,
         )
       : null;
-  final nextTarget = _resolveNextRecordedEpisode(
-    container: container,
-    currentReg: reg,
-    currentTitle: title,
-  );
+  final bool hasExplicitQueue =
+      playlistQueue != null && playlistQueue.isNotEmpty;
+  final ({RegisteredNasne reg, RecordedTitle title})? nextTarget =
+      hasExplicitQueue
+          ? playlistQueue.first
+          : _resolveNextRecordedEpisode(
+              container: container,
+              currentReg: reg,
+              currentTitle: title,
+            );
+  final remainingQueue = hasExplicitQueue && playlistQueue.length > 1
+      ? playlistQueue.sublist(1)
+      : null;
   final initialChannelMeta = _resolveCachedRecordedChannelMetadata(
     container,
     reg,
@@ -1139,10 +1248,12 @@ Widget _buildRecordedPlayerScreen({
               await nextSession.stop();
               return null;
             }
+            final nextEngine =
+                container.read(deviceServicesProvider(nextReg)).playback;
             return _buildRecordedPlayerScreen(
               container: container,
               reg: nextReg,
-              engine: engine,
+              engine: nextEngine,
               title: nextTitle,
               session: nextSession,
               useMobile: useMobile,
@@ -1153,6 +1264,7 @@ Widget _buildRecordedPlayerScreen({
                 longDescription: nextTitle.longDescription,
               ),
               initialCornerNotice: '次のエピソードを再生します',
+              playlistQueue: remainingQueue,
             );
           }
         : null,
@@ -1233,6 +1345,16 @@ Widget _buildRecordedPlayerScreen({
           title.id,
           durationSeconds: title.scheduledDurationSeconds ?? 0,
         ),
+    seekThumbnailSource: SeekThumbnailSource(
+      loadMap: () => container
+          .read(deviceServicesProvider(reg))
+          .titles
+          .fetchThumbnailMap(title.id),
+      loadEntry: (entry) => container
+          .read(deviceServicesProvider(reg))
+          .titles
+          .fetchThumbnailEntry(title.id, entry),
+    ),
   );
 }
 
@@ -1508,6 +1630,13 @@ class _TitleList extends ConsumerStatefulWidget {
 class _TitleListState extends ConsumerState<_TitleList> {
   final _searchController = TextEditingController();
   late final PageController _pageController = PageController();
+  final FocusNode _topChromeFocusNode = FocusNode(debugLabel: 'titlesTopChrome');
+  final FocusNode _sortTabFocusNode = FocusNode(debugLabel: 'titlesSortTab');
+  final FocusNode _searchBarFocusNode = FocusNode(debugLabel: 'titlesSearchBar');
+  final FocusNode _listFocusNode = FocusNode(debugLabel: 'titlesList');
+  late final Map<int, bool Function()> _tabBackHandlers;
+  late final Map<int, bool Function()> _tabInitialFocusHandlers;
+  bool _pendingInitialListFocus = false;
   String _query = '';
   bool _searchTitle = true;
   bool _searchDescription = true;
@@ -1523,12 +1652,299 @@ class _TitleListState extends ConsumerState<_TitleList> {
   int _headerDropEpoch = 0;
   int _listStaggerEpoch = 0;
   int _sortFlipEpoch = 0;
+  bool _lastAnimWasFlip = false;
   Map<String, double> _preSortTopByKey = {};
-  final Map<String, BuildContext> _rowContexts = {};
+  final Map<int, Map<String, BuildContext>> _rowContextsByPage = {};
+  bool _filtersDirty = false;
+  // Session snapshot of already-seen NEW title keys so brand-new unwatched
+  // titles show Red NEW during their first visit and switch to Cyan-Purple NEW
+  // on the next visit/restart while still unwatched.
+  Set<String>? _seenBeforeVisit;
+  final Set<String> _recordedInVisit = <String>{};
+
+  void _captureSeenSnapshotAndRecord(
+    Iterable<RecordedTitle> titles,
+    Map<RecordedTitle, RegisteredNasne> ownerByTitle,
+    RegisteredNasne fallbackReg,
+  ) {
+    final notifier = ref.read(seenNewTitlesProvider.notifier);
+    final persisted = ref.read(seenNewTitlesProvider);
+    if (_seenBeforeVisit == null && notifier.isLoaded) {
+      _seenBeforeVisit = Set<String>.from(persisted);
+    }
+    if (_seenBeforeVisit == null) return;
+    final newlySeen = <String>[];
+    for (final t in titles) {
+      if (!t.newFlag) continue;
+      final owner = ownerByTitle[t] ?? fallbackReg;
+      final k = ownedItemKey(owner, t.id);
+      if (!_seenBeforeVisit!.contains(k) && _recordedInVisit.add(k)) {
+        newlySeen.add(k);
+      }
+    }
+    if (newlySeen.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          unawaited(ref.read(seenNewTitlesProvider.notifier).markSeen(newlySeen));
+        }
+      });
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _tabBackHandlers = ref.read(tabBackHandlersProvider);
+    _tabInitialFocusHandlers = ref.read(tabInitialFocusHandlersProvider);
+    _tabBackHandlers[AppTabs.titles] = _handleTitlesBack;
+    _tabInitialFocusHandlers[AppTabs.titles] = _focusInitialTitlesTarget;
+    unawaited(_loadPersistedFilters());
+  }
+
+  List<FocusNode> _sortedFocusableDescendants(FocusNode root) {
+    final targets = root.traversalDescendants
+        .where(
+          (n) =>
+              n.canRequestFocus &&
+              !n.skipTraversal &&
+              n.context != null &&
+              n.rect.width > 0 &&
+              n.rect.height > 0,
+        )
+        .toList();
+    targets.sort((a, b) => a.rect.center.dx.compareTo(b.rect.center.dx));
+    return targets;
+  }
+
+  bool _focusLeftNavigationRail(double referenceY) {
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null || !box.attached || !box.hasSize) return false;
+    final leftEdge = box.localToGlobal(Offset.zero).dx;
+    if (leftEdge <= 1.0) return false;
+    final scope =
+        FocusManager.instance.primaryFocus?.nearestScope ??
+        _topChromeFocusNode.nearestScope;
+    if (scope == null) return false;
+    final leftNodes = scope.traversalDescendants.where((n) {
+      if (!n.canRequestFocus || n.skipTraversal || n.context == null) {
+        return false;
+      }
+      final r = n.rect;
+      return r.width > 0 && r.height > 0 && r.right <= leftEdge + 2.0;
+    }).toList();
+    if (leftNodes.isEmpty) return false;
+    leftNodes.sort(
+      (a, b) => (a.rect.center.dy - referenceY).abs().compareTo(
+        (b.rect.center.dy - referenceY).abs(),
+      ),
+    );
+    leftNodes.first.requestFocus();
+    return true;
+  }
+
+  bool _focusFirstListItem() {
+    final nodes = _listFocusNode.traversalDescendants
+        .where(
+          (n) =>
+              n.canRequestFocus &&
+              !n.skipTraversal &&
+              n.context != null &&
+              n.rect.width > 0 &&
+              n.rect.height > 0,
+        )
+        .toList();
+    if (nodes.isEmpty) return false;
+    nodes.sort((a, b) => a.rect.top.compareTo(b.rect.top));
+    nodes.first.requestFocus();
+    return true;
+  }
+
+  bool _focusKeywordInput() {
+    final targets = _sortedFocusableDescendants(_searchBarFocusNode);
+    if (targets.isEmpty) return false;
+    targets.first.requestFocus();
+    return true;
+  }
+
+  bool _focusSortTab() {
+    if (_sortTabFocusNode.canRequestFocus && _sortTabFocusNode.context != null) {
+      _sortTabFocusNode.requestFocus();
+      return true;
+    }
+    final targets = _sortedFocusableDescendants(_topChromeFocusNode);
+    if (targets.isEmpty) return false;
+    targets.first.requestFocus();
+    return true;
+  }
+
+  bool _focusInitialTitlesTarget() {
+    if (_focusFirstListItem()) {
+      _pendingInitialListFocus = false;
+      return true;
+    }
+    _pendingInitialListFocus = true;
+    return _focusKeywordInput();
+  }
+
+  /// Fire TV multi-step Back handler for Titles:
+  /// 1st Back (from list) -> Keyword input (Right -> Filter settings)
+  /// 2nd Back (from search bar) -> Sort tab (Right -> Multi-select)
+  /// 3rd Back (from top header) -> returns false so AppShell focuses left rail.
+  bool _handleTitlesBack() {
+    if (widget.selectionMode) {
+      widget.onExitSelectionMode();
+      return true;
+    }
+    if (_listFocusNode.hasFocus) {
+      return _focusKeywordInput();
+    }
+    if (_searchBarFocusNode.hasFocus) {
+      return _focusSortTab();
+    }
+    if (_topChromeFocusNode.hasFocus) {
+      return false;
+    }
+    return false;
+  }
+
+  KeyEventResult _handleTopChromeKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final targets = _sortedFocusableDescendants(_topChromeFocusNode);
+    if (targets.isEmpty) return KeyEventResult.ignored;
+    final curIdx = targets.indexWhere((n) => n.hasPrimaryFocus || n.hasFocus);
+    final cur = curIdx >= 0 ? targets[curIdx] : targets.first;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowRight) {
+      if (curIdx < 0) {
+        targets.first.requestFocus();
+      } else if (curIdx + 1 < targets.length) {
+        targets[curIdx + 1].requestFocus();
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowLeft) {
+      if (curIdx > 0) {
+        targets[curIdx - 1].requestFocus();
+      } else {
+        _focusLeftNavigationRail(cur.rect.center.dy);
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowDown) {
+      final searchTargets = _sortedFocusableDescendants(_searchBarFocusNode);
+      if (searchTargets.isNotEmpty) {
+        final targetDx = cur.rect.center.dx;
+        searchTargets.sort(
+          (a, b) => (a.rect.center.dx - targetDx).abs().compareTo(
+            (b.rect.center.dx - targetDx).abs(),
+          ),
+        );
+        searchTargets.first.requestFocus();
+        return KeyEventResult.handled;
+      }
+    }
+    if (key == LogicalKeyboardKey.arrowUp) {
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  KeyEventResult _handleSearchBarKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final targets = _sortedFocusableDescendants(_searchBarFocusNode);
+    if (targets.isEmpty) return KeyEventResult.ignored;
+    final curIdx = targets.indexWhere((n) => n.hasPrimaryFocus || n.hasFocus);
+    final cur = curIdx >= 0 ? targets[curIdx] : targets.first;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowRight) {
+      if (curIdx < 0) {
+        targets.first.requestFocus();
+      } else if (curIdx + 1 < targets.length) {
+        targets[curIdx + 1].requestFocus();
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowLeft) {
+      if (curIdx > 0) {
+        targets[curIdx - 1].requestFocus();
+      } else {
+        _focusLeftNavigationRail(cur.rect.center.dy);
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowUp) {
+      final topTargets = _sortedFocusableDescendants(_topChromeFocusNode);
+      if (topTargets.isNotEmpty) {
+        final targetDx = cur.rect.center.dx;
+        topTargets.sort(
+          (a, b) => (a.rect.center.dx - targetDx).abs().compareTo(
+            (b.rect.center.dx - targetDx).abs(),
+          ),
+        );
+        topTargets.first.requestFocus();
+        return KeyEventResult.handled;
+      }
+    }
+    if (key == LogicalKeyboardKey.arrowDown) {
+      if (_focusFirstListItem()) return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  Future<void> _loadPersistedFilters() async {
+    final store = ref.read(keyValueStoreProvider);
+    final raw = await store.read(TorneTitleFilterState.storageKey);
+    if (!mounted || _filtersDirty) return;
+    final restored = TorneTitleFilterState.tryDecodeJson(raw);
+    if (restored == null) return;
+    setState(() {
+      _query = restored.query;
+      _searchController.text = restored.query;
+      _searchTitle = restored.searchTitle;
+      _searchDescription = restored.searchDescription;
+      _channelKey = restored.channelKey;
+      _genre = restored.genre;
+      _weekday = restored.weekday;
+      _unwatchedOnly = restored.unwatchedOnly;
+      _lockedOnly = restored.lockedOnly;
+      _nasneHostFilter = restored.nasneHostFilter;
+    });
+  }
+
+  void _persistFilters() {
+    _filtersDirty = true;
+    final snapshot = TorneTitleFilterState(
+      query: _query,
+      searchTitle: _searchTitle,
+      searchDescription: _searchDescription,
+      channelKey: _channelKey,
+      genre: _genre,
+      weekday: _weekday,
+      unwatchedOnly: _unwatchedOnly,
+      lockedOnly: _lockedOnly,
+      nasneHostFilter: _nasneHostFilter,
+    );
+    unawaited(
+      ref
+          .read(keyValueStoreProvider)
+          .write(TorneTitleFilterState.storageKey, snapshot.encodeJson()),
+    );
+  }
+
+  Map<String, BuildContext> _contextsForPage(int pageIdx) =>
+      _rowContextsByPage.putIfAbsent(pageIdx, () => <String, BuildContext>{});
 
   void _snapshotMountedRowTops() {
+    final activeMap = _rowContextsByPage[_nasnePageIdx] ??
+        (_rowContextsByPage.isNotEmpty
+            ? _rowContextsByPage.values.first
+            : const <String, BuildContext>{});
     final snap = <String, double>{};
-    for (final entry in _rowContexts.entries.toList()) {
+    for (final entry in activeMap.entries.toList()) {
       final ctx = entry.value;
       if (!ctx.mounted) continue;
       final obj = ctx.findRenderObject();
@@ -1541,13 +1957,23 @@ class _TitleListState extends ConsumerState<_TitleList> {
 
   @override
   void dispose() {
-    _rowContexts.clear();
+    if (_tabBackHandlers[AppTabs.titles] == _handleTitlesBack) {
+      _tabBackHandlers.remove(AppTabs.titles);
+    }
+    if (_tabInitialFocusHandlers[AppTabs.titles] == _focusInitialTitlesTarget) {
+      _tabInitialFocusHandlers.remove(AppTabs.titles);
+    }
+    _rowContextsByPage.clear();
+    _topChromeFocusNode.dispose();
+    _sortTabFocusNode.dispose();
+    _searchBarFocusNode.dispose();
+    _listFocusNode.dispose();
     _searchController.dispose();
     _pageController.dispose();
     super.dispose();
   }
 
-  void _clearFilters() {
+  void _clearFilters({bool showResetToast = false}) {
     setState(() {
       _searchController.clear();
       _query = '';
@@ -1559,8 +1985,13 @@ class _TitleListState extends ConsumerState<_TitleList> {
       _unwatchedOnly = false;
       _lockedOnly = false;
       _nasneHostFilter = null;
+      _lastAnimWasFlip = false;
       _listStaggerEpoch++;
     });
+    _persistFilters();
+    if (showResetToast && mounted) {
+      showSnack(context, '検索・絞り込み条件をすべてリセットしました');
+    }
   }
 
   void _cycleSortOrder() {
@@ -1569,6 +2000,7 @@ class _TitleListState extends ConsumerState<_TitleList> {
     final nextIdx = (orders.indexOf(_sort) + 1) % orders.length;
     setState(() {
       _sort = orders[nextIdx];
+      _lastAnimWasFlip = true;
       _sortFlipEpoch++;
     });
   }
@@ -1593,11 +2025,22 @@ class _TitleListState extends ConsumerState<_TitleList> {
 
   @override
   Widget build(BuildContext context) {
+    _tabBackHandlers[AppTabs.titles] = _handleTitlesBack;
+    _tabInitialFocusHandlers[AppTabs.titles] = _focusInitialTitlesTarget;
     ref.listen<int>(tabIndexProvider, (prev, next) {
       if (prev != AppTabs.titles && next == AppTabs.titles) {
-        setState(() => _headerDropEpoch++);
+        // Re-snapshot seen IDs on each return visit to Titles so titles seen
+        // on the previous visit transition from Red NEW to Cyan-Purple NEW.
+        final persisted = ref.read(seenNewTitlesProvider);
+        setState(() {
+          _seenBeforeVisit = Set<String>.from(persisted);
+          _recordedInVisit.clear();
+          _headerDropEpoch++;
+        });
       }
     });
+    // Watch seenNewTitlesProvider so once async KV load settles we snapshot it.
+    ref.watch(seenNewTitlesProvider);
     final p = TornePalette.of(context);
     final uiMode = ref.watch(uiControlModeProvider);
     final thumbShape = ref.watch(titleThumbShapeProvider);
@@ -1616,7 +2059,6 @@ class _TitleListState extends ConsumerState<_TitleList> {
       for (final r in activeRegs) r.host: <RecordedTitle>[],
     };
     final Map<String, TitleCounts?> countsByHost = {};
-    final String? countsLabel;
     final bool stillLoading;
     final bool hasAnySnapshot;
     final bool loadFailed;
@@ -1634,9 +2076,6 @@ class _TitleListState extends ConsumerState<_TitleList> {
         titlesByHost[reg.host]?.add(t);
       }
       visibleScopeTitles = allTitles;
-      countsLabel = counts != null
-          ? '全 ${counts.count} 件 (上限 ${counts.max} 件)'
-          : null;
       stillLoading =
           snapshot == null || !snapshot.complete || progress.isLoading;
       hasAnySnapshot = snapshot != null;
@@ -1652,9 +2091,6 @@ class _TitleListState extends ConsumerState<_TitleList> {
               activeRegs.any((r) => r.host == _nasneHostFilter)
           ? _nasneHostFilter
           : null;
-      var totalCount = 0;
-      var totalMax = 0;
-      var countLoaded = 0;
       var anySnapshot = false;
       var anyLoading = false;
       Object? err;
@@ -1663,11 +2099,6 @@ class _TitleListState extends ConsumerState<_TitleList> {
       for (final r in activeRegs) {
         final c = ref.watch(titleCountsProvider(r)).value;
         countsByHost[r.host] = c;
-        if (c != null) {
-          totalCount += c.count;
-          totalMax += c.max;
-          countLoaded++;
-        }
         final progress = ref.watch(titlesProvider(r));
         final snapshot = progress.value;
         if (snapshot != null) {
@@ -1694,9 +2125,6 @@ class _TitleListState extends ConsumerState<_TitleList> {
 
       allTitles = combinedAll;
       visibleScopeTitles = combinedVisible;
-      countsLabel = countLoaded > 0
-          ? '全 $totalCount 件（${activeRegs.length}台合計・上限 $totalMax 件）'
-          : null;
       stillLoading = anyLoading;
       hasAnySnapshot = anySnapshot;
       loadFailed = !anySnapshot && !anyLoading && err != null;
@@ -1739,48 +2167,60 @@ class _TitleListState extends ConsumerState<_TitleList> {
       for (final r in activeRegs)
         r.host: watchRecordedChannelAssets(ref, r),
     };
+    _captureSeenSnapshotAndRecord(allTitles, ownerByTitle, reg);
+
+    // Build `011 NHK総合1・秋田` display labels for the filter dropdown.
+    final channelDisplayLabels = <String, String>{};
+    for (final t in allTitles) {
+      final key = titleChannelKey(t);
+      if (key == null || channelDisplayLabels.containsKey(key)) continue;
+      final owner = ownerByTitle[t] ?? reg;
+      final meta = resolveRecordedMetaFromAssets(
+        t,
+        channelAssetsByHost[owner.host],
+      );
+      if (meta.number != null && !key.startsWith(meta.number!)) {
+        channelDisplayLabels[key] = '${meta.number} $key';
+      } else {
+        channelDisplayLabels[key] = key;
+      }
+    }
 
     final pageCount = isMultiNasne ? activeRegs.length + 1 : 1;
     final safePageIdx = _nasnePageIdx.clamp(0, pageCount - 1);
     final useCarousel = isMultiNasne && !hasAnyFilter && !widget.selectionMode;
 
-    // Count strip text
+    // Count strip text (HTML spec: `○件ヒット` / `全○件` / `全○件:nasne名`)
     final String stripText;
     if (stillLoading) {
       stripText = filteredCount != null
-          ? '読み込み中… 条件に合うのは現在 $filteredCount 件'
-          : '読み込み中… ${allTitles.length} 件を表示';
+          ? '読み込み中… $filteredCount件ヒット'
+          : '読み込み中… 全${allTitles.length}件';
     } else if (hasAnyFilter && filteredCount != null) {
-      stripText = '条件に合うのは $filteredCount 件';
+      stripText = '$filteredCount件ヒット';
     } else if (useCarousel && safePageIdx > 0) {
       final pageReg = activeRegs[safePageIdx - 1];
       final pc = countsByHost[pageReg.host];
       final pt = titlesByHost[pageReg.host] ?? const [];
-      stripText = pc != null
-          ? '全 ${pc.count} 件（${_unitLabel(activeRegs, safePageIdx - 1)}・上限 ${pc.max} 件）'
-          : '全 ${pt.length} 件:${_unitLabel(activeRegs, safePageIdx - 1)}';
+      final unitCount = pc?.count ?? pt.length;
+      stripText = '全$unitCount件:${_unitLabel(activeRegs, safePageIdx - 1)}';
+    } else if (isMultiNasne) {
+      var sum = 0;
+      var hasCount = false;
+      for (final r in activeRegs) {
+        final c = countsByHost[r.host];
+        if (c != null) {
+          sum += c.count;
+          hasCount = true;
+        }
+      }
+      stripText = '全${hasCount ? sum : visibleScopeTitles.length}件';
     } else {
-      stripText = countsLabel ?? '全 ${visibleScopeTitles.length} 件';
+      final c = countsByHost[reg.host];
+      stripText = '全${c?.count ?? visibleScopeTitles.length}件';
     }
 
-    // Selected targets across current visible scope for floating drawer or batch delete
-    final allViewForSelection = applyTitleListView(
-      useCarousel && safePageIdx > 0
-          ? (titlesByHost[activeRegs[safePageIdx - 1].host] ?? const [])
-          : visibleScopeTitles,
-      filter: filter,
-      sort: _sort,
-    );
-    final deletableItems =
-        <({String key, RegisteredNasne reg, RecordedTitle title})>[
-          for (final t in allViewForSelection)
-            if (canBatchDeleteRecordedTitle(t))
-              (
-                key: ownedItemKey(ownerByTitle[t] ?? reg, t.id),
-                reg: ownerByTitle[t] ?? reg,
-                title: t,
-              ),
-        ];
+    // Selected targets across current visible scope for floating drawer
     final checkedTargetsAll =
         <({String key, RegisteredNasne reg, RecordedTitle title})>[
           for (final t in visibleScopeTitles)
@@ -1793,152 +2233,217 @@ class _TitleListState extends ConsumerState<_TitleList> {
                 title: t,
               ),
         ];
-    final selectedDeletableTargets =
-        <({RegisteredNasne reg, RecordedTitle title})>[
-          for (final d in deletableItems)
-            if (widget.batchSelectedKeys.contains(d.key))
-              (reg: d.reg, title: d.title),
-        ];
-    final allVisibleSelected =
-        deletableItems.isNotEmpty &&
-        selectedDeletableTargets.length == deletableItems.length;
 
     final topInset = MediaQuery.paddingOf(context).top;
-    final headerTotalH = topInset + 118.0 + (failedLabels.isNotEmpty ? 22.0 : 0.0);
+    // 44px top bar + 22px count strip + 43px search toolbar = 109px (HTML exact)
+    final headerTotalH = topInset + 109.0 + (failedLabels.isNotEmpty ? 22.0 : 0.0);
 
-    return DecoratedBox(
-      decoration: BoxDecoration(gradient: p.canvasGradient),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final twoPane = constraints.maxWidth >= twoPaneBreakpoint;
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.f5): () =>
+            unawaited(refreshTitlesTabProviders(ref, activeRegs)),
+        const SingleActivator(LogicalKeyboardKey.keyR, meta: true): () =>
+            unawaited(refreshTitlesTabProviders(ref, activeRegs)),
+        const SingleActivator(LogicalKeyboardKey.keyR, control: true): () =>
+            unawaited(refreshTitlesTabProviders(ref, activeRegs)),
+      },
+      child: DecoratedBox(
+        decoration: BoxDecoration(gradient: p.canvasGradient),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final twoPane = constraints.maxWidth >= twoPaneBreakpoint;
 
-          Future<void> openSingleDrawer(
-            RecordedTitle t,
-            RegisteredNasne owner,
-            String itemKey,
-          ) async {
-            final unitIdx = unitNumberByHost[owner.host] ?? 1;
-            await showTorneRightActionDrawer(
-              context: context,
-              actions: [
-                if (!t.recordingFlag)
-                  TorneDrawerAction(
-                    label: t.protectFlag ? 'ロック解除' : 'ロックする',
-                    icon: t.protectFlag
-                        ? Icons.lock_open_rounded
-                        : Icons.lock_rounded,
-                    onTap: () => unawaited(
-                      setRecordedTitleProtection(
-                        context: context,
-                        ref: ref,
-                        reg: owner,
-                        title: t,
-                        protect: !t.protectFlag,
+            Future<void> openSingleDrawer(
+              RecordedTitle t,
+              RegisteredNasne owner,
+              String itemKey,
+            ) async {
+              final unitIdx = unitNumberByHost[owner.host] ?? 1;
+              await showTorneRightActionDrawer(
+                context: context,
+                actions: [
+                  if (!t.recordingFlag)
+                    TorneDrawerAction(
+                      label: t.protectFlag ? 'ロック解除' : 'ロックする',
+                      icon: t.protectFlag
+                          ? Icons.lock_open_rounded
+                          : Icons.lock_rounded,
+                      onTap: () => unawaited(
+                        setRecordedTitleProtection(
+                          context: context,
+                          ref: ref,
+                          reg: owner,
+                          title: t,
+                          protect: !t.protectFlag,
+                        ),
                       ),
                     ),
-                  ),
-                TorneDrawerAction(
-                  label: '番組情報を見る',
-                  icon: Icons.info_outline_rounded,
-                  onTap: () => widget.onSelect(t, owner, isMultiNasne, twoPane),
-                ),
-                TorneDrawerAction(
-                  label: '再生する',
-                  icon: Icons.play_arrow_rounded,
-                  onTap: () => unawaited(
-                    launchRecordedTitlePlayback(
-                      context: context,
-                      ref: ref,
-                      reg: owner,
-                      title: t,
+                  if (!t.recordingFlag)
+                    TorneDrawerAction(
+                      label: t.newFlag ? '視聴済みにする' : '未視聴に戻す',
+                      icon: t.newFlag
+                          ? Icons.visibility_rounded
+                          : Icons.visibility_off_rounded,
+                      onTap: () => unawaited(
+                        setRecordedTitleNewFlag(
+                          context: context,
+                          ref: ref,
+                          reg: owner,
+                          title: t,
+                          isNew: !t.newFlag,
+                        ),
+                      ),
                     ),
-                  ),
-                ),
-                if (resumeStartOf(t) != null)
                   TorneDrawerAction(
-                    label: 'はじめから再生',
-                    icon: Icons.replay_rounded,
+                    label: '番組情報を見る',
+                    icon: Icons.info_outline_rounded,
+                    onTap: () =>
+                        widget.onSelect(t, owner, isMultiNasne, twoPane),
+                  ),
+                  TorneDrawerAction(
+                    label: '再生する',
+                    icon: Icons.play_arrow_rounded,
                     onTap: () => unawaited(
                       launchRecordedTitlePlayback(
                         context: context,
                         ref: ref,
                         reg: owner,
                         title: t,
-                        forceFromStart: true,
                       ),
                     ),
                   ),
-                TorneDrawerAction(
-                  label: t.recordingFlag ? '録画を停止して削除' : '削除する',
-                  icon: Icons.delete_outline_rounded,
-                  onTap: () => unawaited(
-                    deleteRecordedTitle(
-                      context: context,
-                      ref: ref,
-                      reg: owner,
-                      title: t,
-                    ),
-                  ),
-                ),
-              ],
-              headerNote: isMultiNasne ? 'nasne $unitIdx' : null,
-            );
-          }
-
-          Future<void> openBatchDrawer() async {
-            if (checkedTargetsAll.isEmpty) return;
-            final nonRec = [
-              for (final x in checkedTargetsAll)
-                if (!x.title.recordingFlag)
-                  (reg: x.reg, title: x.title),
-            ];
-            final allLocked =
-                nonRec.isNotEmpty && nonRec.every((x) => x.title.protectFlag);
-            final deletable = [
-              for (final x in checkedTargetsAll)
-                if (canBatchDeleteRecordedTitle(x.title))
-                  (reg: x.reg, title: x.title),
-            ];
-            await showTorneRightActionDrawer(
-              context: context,
-              headerNote: '選択中 ${checkedTargetsAll.length}件',
-              actions: [
-                if (nonRec.isNotEmpty)
-                  TorneDrawerAction(
-                    label: allLocked ? 'ロック解除' : 'ロックする',
-                    icon: allLocked
-                        ? Icons.lock_open_rounded
-                        : Icons.lock_rounded,
-                    onTap: () => unawaited(
-                      setRecordedTitlesProtectionBatch(
-                        context: context,
-                        ref: ref,
-                        targets: nonRec,
-                        protect: !allLocked,
+                  if (resumeStartOf(t) != null)
+                    TorneDrawerAction(
+                      label: 'はじめから再生',
+                      icon: Icons.replay_rounded,
+                      onTap: () => unawaited(
+                        launchRecordedTitlePlayback(
+                          context: context,
+                          ref: ref,
+                          reg: owner,
+                          title: t,
+                          forceFromStart: true,
+                        ),
                       ),
                     ),
-                  ),
-                TorneDrawerAction(
-                  label: '選択をすべて解除',
-                  icon: Icons.check_circle_outline_rounded,
-                  onTap: widget.onExitSelectionMode,
-                ),
-                if (deletable.isNotEmpty)
                   TorneDrawerAction(
-                    label: '削除する (${deletable.length}件)',
+                    label: t.recordingFlag ? '録画を停止して削除' : '削除する',
                     icon: Icons.delete_outline_rounded,
                     onTap: () => unawaited(
-                      batchDeleteRecordedTitles(
+                      deleteRecordedTitle(
                         context: context,
                         ref: ref,
-                        targets: deletable,
-                        onCompleted: widget.onExitSelectionMode,
+                        reg: owner,
+                        title: t,
                       ),
                     ),
                   ),
-              ],
-            );
-          }
+                ],
+                headerNote: isMultiNasne ? 'nasne $unitIdx' : null,
+              );
+            }
+
+            Future<void> openBatchDrawer({
+              List<({RegisteredNasne reg, RecordedTitle title})>?
+              overrideTargets,
+              List<TorneDrawerAction> leadingActions = const [],
+              String? fallbackHeaderNote,
+            }) async {
+              final List<({RegisteredNasne reg, RecordedTitle title})>
+              effectiveTargets =
+                  overrideTargets ??
+                  [
+                    for (final x in checkedTargetsAll)
+                      (reg: x.reg, title: x.title),
+                  ];
+              if (effectiveTargets.isEmpty && leadingActions.isEmpty) return;
+              final allTargets = [
+                for (final x in effectiveTargets) (reg: x.reg, title: x.title),
+              ];
+              final nonRec = [
+                for (final x in effectiveTargets)
+                  if (!x.title.recordingFlag) (reg: x.reg, title: x.title),
+              ];
+              final allLocked =
+                  nonRec.isNotEmpty && nonRec.every((x) => x.title.protectFlag);
+              final allNew =
+                  nonRec.isNotEmpty && nonRec.every((x) => x.title.newFlag);
+              final deletable = [
+                for (final x in effectiveTargets)
+                  if (canBatchDeleteRecordedTitle(x.title))
+                    (reg: x.reg, title: x.title),
+              ];
+              await showTorneRightActionDrawer(
+                context: context,
+                headerNote: effectiveTargets.isNotEmpty
+                    ? '選択中 ${effectiveTargets.length}件'
+                    : fallbackHeaderNote,
+                actions: [
+                  ...leadingActions,
+                  if (allTargets.isNotEmpty)
+                    TorneDrawerAction(
+                      label: '連続再生する',
+                      icon: Icons.play_arrow_rounded,
+                      onTap: () => unawaited(
+                        launchContinuousRecordedPlayback(
+                          context: context,
+                          ref: ref,
+                          targets: allTargets,
+                        ),
+                      ),
+                    ),
+                  if (nonRec.isNotEmpty)
+                    TorneDrawerAction(
+                      label: allLocked ? 'ロック解除' : 'ロックする',
+                      icon: allLocked
+                          ? Icons.lock_open_rounded
+                          : Icons.lock_rounded,
+                      onTap: () => unawaited(
+                        setRecordedTitlesProtectionBatch(
+                          context: context,
+                          ref: ref,
+                          targets: nonRec,
+                          protect: !allLocked,
+                        ),
+                      ),
+                    ),
+                  if (nonRec.isNotEmpty)
+                    TorneDrawerAction(
+                      label: allNew ? '視聴済みにする' : '未視聴に戻す',
+                      icon: allNew
+                          ? Icons.visibility_rounded
+                          : Icons.visibility_off_rounded,
+                      onTap: () => unawaited(
+                        setRecordedTitlesNewFlagBatch(
+                          context: context,
+                          ref: ref,
+                          targets: nonRec,
+                          isNew: !allNew,
+                        ),
+                      ),
+                    ),
+                  if (effectiveTargets.isNotEmpty)
+                    TorneDrawerAction(
+                      label: '選択をすべて解除',
+                      icon: Icons.check_circle_outline_rounded,
+                      onTap: widget.onExitSelectionMode,
+                    ),
+                  if (deletable.isNotEmpty)
+                    TorneDrawerAction(
+                      label: '削除する (${deletable.length}件)',
+                      icon: Icons.delete_outline_rounded,
+                      onTap: () => unawaited(
+                        batchDeleteRecordedTitles(
+                          context: context,
+                          ref: ref,
+                          targets: deletable,
+                          onCompleted: widget.onExitSelectionMode,
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            }
 
           Widget buildListArea() {
             if (loadFailed) {
@@ -1968,6 +2473,7 @@ class _TitleListState extends ConsumerState<_TitleList> {
                       : (titlesByHost[activeRegs[idx - 1].host] ??
                             const <RecordedTitle>[]);
                   return _buildTitleListScroll(
+                    pageIdx: idx,
                     reg: reg,
                     isMultiNasne: isMultiNasne,
                     unitNumberByHost: unitNumberByHost,
@@ -1982,11 +2488,13 @@ class _TitleListState extends ConsumerState<_TitleList> {
                     hasAnyFilter: hasAnyFilter,
                     twoPane: twoPane,
                     onOpenSingleDrawer: openSingleDrawer,
+                    onOpenBatchDrawer: openBatchDrawer,
                   );
                 },
               );
             }
             return _buildTitleListScroll(
+              pageIdx: 0,
               reg: reg,
               isMultiNasne: isMultiNasne,
               unitNumberByHost: unitNumberByHost,
@@ -2001,19 +2509,74 @@ class _TitleListState extends ConsumerState<_TitleList> {
               hasAnyFilter: hasAnyFilter,
               twoPane: twoPane,
               onOpenSingleDrawer: openSingleDrawer,
+              onOpenBatchDrawer: openBatchDrawer,
             );
+          }
+
+          if (_pendingInitialListFocus &&
+              uiMode.isTv &&
+              hasAnySnapshot &&
+              visibleScopeTitles.isNotEmpty) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted || !_pendingInitialListFocus) return;
+              if (ref.read(tabIndexProvider) != AppTabs.titles) {
+                _pendingInitialListFocus = false;
+                return;
+              }
+              if (_focusFirstListItem()) {
+                _pendingInitialListFocus = false;
+              }
+            });
           }
 
           final Widget mainStack = Stack(
             children: [
-              Positioned.fill(child: buildListArea()),
+              Positioned.fill(
+                child: Focus(
+                  focusNode: _listFocusNode,
+                  canRequestFocus: false,
+                  skipTraversal: true,
+                  child: buildListArea(),
+                ),
+              ),
+              // HTML spec: search toolbar belongs to body (does NOT drop with
+              // `.top-chrome-drop`), while top bar + count strip + sort/filter
+              // tabs drop cleanly into place via TorneHeaderDropEntrance.
+              Positioned(
+                top: topInset + 66.0 + (failedLabels.isNotEmpty ? 22.0 : 0.0),
+                left: 0,
+                right: 0,
+                child: Focus(
+                  focusNode: _searchBarFocusNode,
+                  canRequestFocus: false,
+                  skipTraversal: true,
+                  onKeyEvent: _handleSearchBarKeyEvent,
+                  child: _buildTorneSearchToolbar(
+                    p: p,
+                    uiMode: uiMode,
+                    historyEntries: historyEntries,
+                    channelChoices: channelChoices,
+                    channelDisplayLabels: channelDisplayLabels,
+                    genreChoices: genreChoices,
+                    activeRegs: activeRegs,
+                    channelKey: channelKey,
+                    genre: genre,
+                    nasneHostFilter: nasneHostFilter,
+                  ),
+                ),
+              ),
               Positioned(
                 top: 0,
                 left: 0,
                 right: 0,
                 child: TorneHeaderDropEntrance(
                   triggerEpoch: _headerDropEpoch,
-                  child: _buildTorneTopChrome(
+                  child: Focus(
+                    focusNode: _topChromeFocusNode,
+                    canRequestFocus: false,
+                    skipTraversal: true,
+                    onKeyEvent: _handleTopChromeKeyEvent,
+                    child: _buildTorneTopChrome(
                     p: p,
                     uiMode: uiMode,
                     topInset: topInset,
@@ -2026,164 +2589,28 @@ class _TitleListState extends ConsumerState<_TitleList> {
                     failedLabels: failedLabels,
                     historyEntries: historyEntries,
                     channelChoices: channelChoices,
+                    channelDisplayLabels: channelDisplayLabels,
                     genreChoices: genreChoices,
                     channelKey: channelKey,
                     genre: genre,
                     nasneHostFilter: nasneHostFilter,
                   ),
+                  ),
                 ),
               ),
-              if (!widget.selectionMode && widget.batchSelectedKeys.isNotEmpty)
+              if (widget.batchSelectedKeys.isNotEmpty)
                 Positioned(
                   right: 12,
-                  bottom: 12,
-                  child: GestureDetector(
-                    onTap: () => unawaited(openBatchDrawer()),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 13,
-                        vertical: 8,
-                      ),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.45),
-                        ),
-                        gradient: const LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          colors: [Color(0xFFE11D74), Color(0xFFB01056)],
-                        ),
-                        boxShadow: const [
-                          BoxShadow(
-                            color: Color(0x59000000),
-                            blurRadius: 12,
-                            offset: Offset(0, 4),
-                          ),
-                        ],
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            '選択中 ${widget.batchSelectedKeys.length}件・操作メニュー ›',
-                            style: appGothicTextStyle(
-                              const TextStyle(
-                                color: Colors.white,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
+                  bottom: 12 + MediaQuery.paddingOf(context).bottom,
+                  child: _TorneFloatingSelectionPill(
+                    count: widget.batchSelectedKeys.length,
+                    onPressed: () => unawaited(openBatchDrawer()),
                   ),
                 ),
             ],
           );
 
-          final Widget leftPane = widget.selectionMode
-              ? Column(
-                  children: [
-                    Material(
-                      color: Theme.of(
-                        context,
-                      ).colorScheme.surfaceContainerHighest,
-                      child: SafeArea(
-                        bottom: false,
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 8,
-                          ),
-                          child: Wrap(
-                            spacing: 8,
-                            runSpacing: 6,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [
-                              Text(
-                                '${widget.batchSelectedKeys.length} 件選択中',
-                                style: appGothicTextStyle(
-                                  const TextStyle(fontWeight: FontWeight.w700),
-                                ),
-                              ),
-                              FilledButton.icon(
-                                key: const ValueKey(
-                                  'titles_batch_delete_button',
-                                ),
-                                icon: const Icon(
-                                  Icons.delete_outline,
-                                  size: 18,
-                                ),
-                                label: Text(
-                                  '選択を削除 (${selectedDeletableTargets.length})',
-                                ),
-                                style: FilledButton.styleFrom(
-                                  backgroundColor: Theme.of(
-                                    context,
-                                  ).colorScheme.error,
-                                  foregroundColor: Theme.of(
-                                    context,
-                                  ).colorScheme.onError,
-                                ),
-                                onPressed: selectedDeletableTargets.isEmpty
-                                    ? null
-                                    : () => unawaited(
-                                        batchDeleteRecordedTitles(
-                                          context: context,
-                                          ref: ref,
-                                          targets: selectedDeletableTargets,
-                                          onCompleted:
-                                              widget.onExitSelectionMode,
-                                        ),
-                                      ),
-                              ),
-                              OutlinedButton.icon(
-                                key: const ValueKey(
-                                  'titles_batch_toggle_all_button',
-                                ),
-                                icon: Icon(
-                                  allVisibleSelected
-                                      ? Icons.deselect
-                                      : Icons.select_all,
-                                  size: 18,
-                                ),
-                                label: Text(
-                                  allVisibleSelected
-                                      ? '全解除'
-                                      : '表示中を全選択 (${deletableItems.length})',
-                                ),
-                                onPressed: deletableItems.isEmpty
-                                    ? null
-                                    : () {
-                                        if (allVisibleSelected) {
-                                          widget.onSetBatchSelection(const {});
-                                        } else {
-                                          widget.onSetBatchSelection({
-                                            for (final d in deletableItems)
-                                              d.key,
-                                          });
-                                        }
-                                      },
-                              ),
-                              TextButton(
-                                key: const ValueKey(
-                                  'titles_batch_cancel_button',
-                                ),
-                                onPressed: widget.onExitSelectionMode,
-                                child: const Text('終了'),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    const Divider(height: 1),
-                    Expanded(child: mainStack),
-                  ],
-                )
-              : mainStack;
+          final Widget leftPane = mainStack;
 
           if (!twoPane) return leftPane;
           RecordedTitle? selected;
@@ -2220,6 +2647,7 @@ class _TitleListState extends ConsumerState<_TitleList> {
           );
         },
       ),
+      ),
     );
   }
 
@@ -2236,6 +2664,7 @@ class _TitleListState extends ConsumerState<_TitleList> {
     required List<String> failedLabels,
     required List<TitleSearchHistoryEntry> historyEntries,
     required List<String> channelChoices,
+    required Map<String, String> channelDisplayLabels,
     required List<String> genreChoices,
     required String? channelKey,
     required String? genre,
@@ -2263,9 +2692,9 @@ class _TitleListState extends ConsumerState<_TitleList> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // Translucent top chrome bar
+            // Translucent top chrome bar (44px matching HTML CSS so 56px tabs hit count-strip midpoint)
             Container(
-              height: topInset + 50,
+              height: topInset + 44,
               padding: EdgeInsets.only(top: topInset, left: 72, right: 8),
               decoration: BoxDecoration(
                 gradient: p.chromeTopGradient,
@@ -2280,143 +2709,133 @@ class _TitleListState extends ConsumerState<_TitleList> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  SizedBox(width: hasAnyFilter ? 58 : 0),
                   Expanded(
-                    child: AnimatedOpacity(
-                      opacity: hasAnyFilter ? 0.0 : 1.0,
-                      duration: const Duration(milliseconds: 160),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Row(
+                    child: IgnorePointer(
+                      ignoring: hasAnyFilter,
+                      child: AnimatedSlide(
+                        offset: hasAnyFilter
+                            ? const Offset(0, -0.18)
+                            : Offset.zero,
+                        duration: const Duration(milliseconds: 180),
+                        curve: Curves.easeOutCubic,
+                        child: AnimatedOpacity(
+                          opacity: hasAnyFilter ? 0.0 : 1.0,
+                          duration: const Duration(milliseconds: 160),
+                          child: Column(
                             mainAxisAlignment: MainAxisAlignment.center,
                             children: [
-                              if (isMultiNasne && useCarousel) ...[
-                                SizedBox(
-                                  width: 64,
-                                  child: prevHeading != null
-                                      ? GestureDetector(
-                                          onTap: () => _setNasnePage(
-                                            safePageIdx - 1,
-                                            pageCount,
-                                          ),
-                                          child: Text(
-                                            prevHeading,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            textAlign: TextAlign.right,
-                                            style: appGothicTextStyle(
-                                              TextStyle(
-                                                fontSize: 10.5,
-                                                color: p.textMuted.withValues(
-                                                  alpha: 0.72,
+                              AnimatedBuilder(
+                                animation: _pageController,
+                                builder: (_, child) {
+                                  double dx = 0.0;
+                                  if (isMultiNasne &&
+                                      useCarousel &&
+                                      _pageController.hasClients &&
+                                      _pageController
+                                          .position
+                                          .haveDimensions) {
+                                    final curPage =
+                                        _pageController.page ??
+                                        safePageIdx.toDouble();
+                                    final delta = curPage - safePageIdx;
+                                    dx = (-delta * 96.0 * 0.28).clamp(
+                                      -36.0,
+                                      36.0,
+                                    );
+                                  }
+                                  return Transform.translate(
+                                    offset: Offset(dx, 0),
+                                    child: child,
+                                  );
+                                },
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    if (isMultiNasne && useCarousel) ...[
+                                      SizedBox(
+                                        width: 64,
+                                        child: prevHeading != null
+                                            ? _TornePeekHeadingButton(
+                                                label: prevHeading,
+                                                textAlign: TextAlign.right,
+                                                onPressed: () => _setNasnePage(
+                                                  safePageIdx - 1,
+                                                  pageCount,
                                                 ),
-                                              ),
-                                            ),
+                                              )
+                                            : null,
+                                      ),
+                                      const SizedBox(width: 8),
+                                    ],
+                                    Flexible(
+                                      child: Text(
+                                        currentHeading,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: appGothicTextStyle(
+                                          TextStyle(
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w700,
+                                            color: p.textPrimary,
                                           ),
-                                        )
-                                      : null,
-                                ),
-                                const SizedBox(width: 8),
-                              ],
-                              Flexible(
-                                child: Text(
-                                  currentHeading,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: appDisplayHeadingTextStyle(
-                                    TextStyle(
-                                      fontSize: 14,
-                                      color: p.textPrimary,
+                                        ),
+                                      ),
                                     ),
-                                  ),
+                                    if (isMultiNasne && useCarousel) ...[
+                                      const SizedBox(width: 8),
+                                      SizedBox(
+                                        width: 64,
+                                        child: nextHeading != null
+                                            ? _TornePeekHeadingButton(
+                                                label: nextHeading,
+                                                textAlign: TextAlign.left,
+                                                onPressed: () => _setNasnePage(
+                                                  safePageIdx + 1,
+                                                  pageCount,
+                                                ),
+                                              )
+                                            : null,
+                                      ),
+                                    ],
+                                  ],
                                 ),
                               ),
                               if (isMultiNasne && useCarousel) ...[
-                                const SizedBox(width: 8),
-                                SizedBox(
-                                  width: 64,
-                                  child: nextHeading != null
-                                      ? GestureDetector(
-                                          onTap: () => _setNasnePage(
-                                            safePageIdx + 1,
-                                            pageCount,
-                                          ),
-                                          child: Text(
-                                            nextHeading,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            textAlign: TextAlign.left,
-                                            style: appGothicTextStyle(
-                                              TextStyle(
-                                                fontSize: 10.5,
-                                                color: p.textMuted.withValues(
-                                                  alpha: 0.72,
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                        )
-                                      : null,
+                                const SizedBox(height: 3),
+                                TorneDebossedPageDots(
+                                  count: pageCount,
+                                  currentIndex: safePageIdx,
+                                  onSelect: (i) => _setNasnePage(i, pageCount),
                                 ),
                               ],
                             ],
                           ),
-                          if (isMultiNasne && useCarousel) ...[
-                            const SizedBox(height: 3),
-                            TorneDebossedPageDots(
-                              count: pageCount,
-                              currentIndex: safePageIdx,
-                              onSelect: (i) => _setNasnePage(i, pageCount),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    key: const ValueKey('titles_group_toggle_button'),
-                    visualDensity: VisualDensity.compact,
-                    iconSize: 20,
-                    icon: Icon(
-                      groupTitles ? Icons.folder : Icons.folder_outlined,
-                      color: groupTitles
-                          ? Theme.of(context).colorScheme.primary
-                          : p.textSecondary,
-                    ),
-                    tooltip: groupTitles ? '番組まとめ: ON' : '番組まとめ: OFF',
-                    onPressed: () {
-                      ref.read(groupTitlesProvider.notifier).set(!groupTitles);
-                    },
-                  ),
-                  if (uiMode.isTv && !widget.selectionMode)
-                    Padding(
-                      padding: const EdgeInsets.only(right: 2),
-                      child: Torne3DButton(
-                        key: const ValueKey('titles_multi_select_button'),
-                        height: 28,
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                        tooltip: '複数選択して削除',
-                        onPressed: () => widget.onEnterSelectionMode(),
-                        child: const Text(
-                          '複数選択',
-                          style: TextStyle(fontSize: 11),
                         ),
                       ),
                     ),
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    iconSize: 20,
-                    icon: Icon(Icons.refresh, color: p.textSecondary),
-                    tooltip: '更新',
-                    onPressed: () =>
-                        unawaited(refreshTitlesTabProviders(ref, activeRegs)),
                   ),
+                  // HTML spec: top-right is empty on touch (pull-to-refresh &
+                  // filter modal replace refresh/folder icons). On TV remote,
+                  // show the pink-lit toggleable `複数選択` button.
+                  if (uiMode.isTv)
+                    _TorneRemoteMultiSelectButton(
+                      key: const ValueKey('titles_multi_select_button'),
+                      active: widget.selectionMode,
+                      onPressed: () {
+                        if (widget.selectionMode) {
+                          widget.onExitSelectionMode();
+                        } else {
+                          widget.onEnterSelectionMode();
+                        }
+                      },
+                    )
+                  else
+                    const SizedBox(width: 64),
                 ],
               ),
             ),
 
-            // Translucent dark count strip
+            // Translucent dark count strip with deep top inner shadow
             Container(
               height: 22,
               decoration: BoxDecoration(
@@ -2428,21 +2847,49 @@ class _TitleListState extends ConsumerState<_TitleList> {
                   ),
                 ],
               ),
-              alignment: Alignment.center,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                child: Text(
-                  stripText,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: appCountTextStyle(
-                    TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                      color: p.textCountStrip,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  // Top deep inset shadow matching `inset 0 4px 7px rgba(0,0,0,0.78)`
+                  const Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    height: 8,
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [
+                              Color(0xC7000000),
+                              Color(0x40000000),
+                              Colors.transparent,
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   ),
-                ),
+                  Center(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      child: Text(
+                        stripText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: appCountTextStyle(
+                          TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: p.textCountStrip,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
 
@@ -2465,249 +2912,6 @@ class _TitleListState extends ConsumerState<_TitleList> {
                   ),
                 ),
               ),
-
-            // Translucent search toolbar row ([🔍 キーワード × ▼] + [•••])
-            Container(
-              height: 46,
-              padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
-              decoration: BoxDecoration(
-                gradient: p.searchStripGradient,
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.12),
-                    blurRadius: 3,
-                    offset: const Offset(0, 1),
-                  ),
-                ],
-              ),
-              child: Row(
-                children: [
-                  Icon(Icons.search_rounded, size: 20, color: p.textMuted),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Builder(
-                      builder: (searchPillCtx) => Torne3DBox(
-                        height: 32,
-                        borderRadius: 6,
-                        innerRadius: 4,
-                        padding: const EdgeInsets.only(left: 10, right: 2),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: uiMode.isTv
-                                  ? FireTvTextInputField(
-                                      controller: _searchController,
-                                      hintText: 'キーワード',
-                                      dialogTitle: 'タイトル・番組詳細で検索',
-                                      showClearButton: false,
-                                      frameless: true,
-                                      onChanged: (value) {
-                                        setState(() {
-                                          _query = value;
-                                          _listStaggerEpoch++;
-                                        });
-                                        if (value.trim().isNotEmpty) {
-                                          unawaited(
-                                            ref
-                                                .read(
-                                                  titleSearchHistoryProvider
-                                                      .notifier,
-                                                )
-                                                .addSearch(value),
-                                          );
-                                        }
-                                      },
-                                    )
-                                  : TextField(
-                                      controller: _searchController,
-                                      textInputAction: TextInputAction.search,
-                                      style: appGothicTextStyle(
-                                        TextStyle(
-                                          fontSize: 13,
-                                          color: p.textPrimary,
-                                        ),
-                                      ),
-                                      decoration: InputDecoration(
-                                        hintText: 'キーワード',
-                                        hintStyle: appGothicTextStyle(
-                                          TextStyle(
-                                            fontSize: 12.5,
-                                            color: p.textMuted,
-                                          ),
-                                        ),
-                                        border: InputBorder.none,
-                                        enabledBorder: InputBorder.none,
-                                        focusedBorder: InputBorder.none,
-                                        isDense: true,
-                                        contentPadding: EdgeInsets.zero,
-                                      ),
-                                      onChanged: (value) => setState(() {
-                                        _query = value;
-                                        _listStaggerEpoch++;
-                                      }),
-                                      onSubmitted: (value) {
-                                        if (value.trim().isNotEmpty) {
-                                          unawaited(
-                                            ref
-                                                .read(
-                                                  titleSearchHistoryProvider
-                                                      .notifier,
-                                                )
-                                                .addSearch(value),
-                                          );
-                                        }
-                                      },
-                                    ),
-                            ),
-                            if (_query.isNotEmpty)
-                              GestureDetector(
-                                behavior: HitTestBehavior.opaque,
-                                onTap: () {
-                                  _searchController.clear();
-                                  setState(() {
-                                    _query = '';
-                                    _listStaggerEpoch++;
-                                  });
-                                },
-                                child: SizedBox(
-                                  width: 24,
-                                  height: 28,
-                                  child: Icon(
-                                    Icons.close_rounded,
-                                    size: 16,
-                                    color: p.textMuted,
-                                  ),
-                                ),
-                              ),
-                            GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: () async {
-                                final entries = [
-                                  for (final h in historyEntries)
-                                    (keyword: h.keyword, locked: h.locked),
-                                ];
-                                final res = await showTorneHistoryDropdown(
-                                  context: context,
-                                  anchorContext: searchPillCtx,
-                                  entries: entries,
-                                  currentQuery: _query,
-                                );
-                                if (res == null || !mounted) return;
-                                if (res.kind == TorneHistoryActionKind.select) {
-                                  _searchController.text = res.keyword;
-                                  setState(() {
-                                    _query = res.keyword;
-                                    _listStaggerEpoch++;
-                                  });
-                                } else {
-                                  unawaited(
-                                    ref
-                                        .read(
-                                          titleSearchHistoryProvider.notifier,
-                                        )
-                                        .toggleLock(res.keyword),
-                                  );
-                                }
-                              },
-                              child: Tooltip(
-                                message: '検索履歴を表示',
-                                child: SizedBox(
-                                  width: 28,
-                                  height: 28,
-                                  child: Center(
-                                    child: Text(
-                                      '▼',
-                                      style: TextStyle(
-                                        fontSize: 10,
-                                        color: p.textMuted,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Torne3DButton(
-                    width: 44,
-                    height: 32,
-                    borderRadius: 6,
-                    innerRadius: 4,
-                    padding: EdgeInsets.zero,
-                    tooltip: '検索条件設定',
-                    onPressed: () {
-                      unawaited(
-                        showTorneTitleFilterDialog(
-                          context: context,
-                          channelChoices: channelChoices,
-                          genreChoices: genreChoices,
-                          activeRegs: activeRegs,
-                          initialChannelKey: channelKey,
-                          initialGenre: genre,
-                          initialWeekday: _weekday,
-                          initialNasneHost: nasneHostFilter,
-                          initialUnwatchedOnly: _unwatchedOnly,
-                          initialLockedOnly: _lockedOnly,
-                          initialSearchTitle: _searchTitle,
-                          initialSearchDescription: _searchDescription,
-                          initialGroupTitles: groupTitles,
-                          onUpdate: ({
-                            String? channelKey,
-                            String? genre,
-                            int? weekday,
-                            String? nasneHost,
-                            bool? unwatchedOnly,
-                            bool? lockedOnly,
-                            bool? searchTitle,
-                            bool? searchDescription,
-                            bool? groupTitles,
-                            bool resetAll = false,
-                          }) {
-                            if (resetAll) {
-                              _clearFilters();
-                              return;
-                            }
-                            if (groupTitles != null &&
-                                groupTitles != ref.read(groupTitlesProvider)) {
-                              ref
-                                  .read(groupTitlesProvider.notifier)
-                                  .set(groupTitles);
-                            }
-                            setState(() {
-                              _channelKey = channelKey;
-                              _genre = genre;
-                              _weekday = weekday;
-                              _nasneHostFilter = nasneHost;
-                              if (unwatchedOnly != null) {
-                                _unwatchedOnly = unwatchedOnly;
-                              }
-                              if (lockedOnly != null) {
-                                _lockedOnly = lockedOnly;
-                              }
-                              if (searchTitle != null) {
-                                _searchTitle = searchTitle;
-                              }
-                              if (searchDescription != null) {
-                                _searchDescription = searchDescription;
-                              }
-                              _listStaggerEpoch++;
-                            });
-                          },
-                        ),
-                      );
-                    },
-                    child: const Text(
-                      '•••',
-                      style: TextStyle(fontSize: 12, letterSpacing: 1),
-                    ),
-                  ),
-                ],
-              ),
-            ),
           ],
         ),
 
@@ -2716,6 +2920,7 @@ class _TitleListState extends ConsumerState<_TitleList> {
           top: topInset,
           left: 8,
           child: TorneDarkTab(
+            focusNode: _sortTabFocusNode,
             width: 60,
             height: 56,
             padding: const EdgeInsets.fromLTRB(3, 12, 3, 5),
@@ -2759,21 +2964,226 @@ class _TitleListState extends ConsumerState<_TitleList> {
           ),
         ),
 
-        // Sliding Gold Active-Filter Tab (54×56)
+        // Sliding Gold Active-Filter Tab (54×56) -> opens 検索条件設定 modal
         Positioned(
           top: topInset,
           left: 72,
           child: TorneGoldFilterTab(
             visible: hasAnyFilter,
-            onPressed: _clearFilters,
+            onPressed: () {
+              _openTitleFilterModal(
+                context: context,
+                channelChoices: channelChoices,
+                channelDisplayLabels: channelDisplayLabels,
+                genreChoices: genreChoices,
+                activeRegs: activeRegs,
+                channelKey: channelKey,
+                genre: genre,
+                nasneHostFilter: nasneHostFilter,
+                groupTitles: groupTitles,
+              );
+            },
           ),
         ),
       ],
     );
   }
 
+  Widget _buildTorneSearchToolbar({
+    required TornePalette p,
+    required UiControlMode uiMode,
+    required List<TitleSearchHistoryEntry> historyEntries,
+    required List<String> channelChoices,
+    required Map<String, String> channelDisplayLabels,
+    required List<String> genreChoices,
+    required List<RegisteredNasne> activeRegs,
+    required String? channelKey,
+    required String? genre,
+    required String? nasneHostFilter,
+  }) {
+    final groupTitles = ref.watch(groupTitlesProvider);
+    return Container(
+      height: 43,
+      padding: const EdgeInsets.fromLTRB(10, 6, 10, 7),
+      decoration: BoxDecoration(
+        gradient: p.searchStripGradient,
+        border: Border(
+          bottom: BorderSide(color: Colors.black.withValues(alpha: 0.14)),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.search_rounded, size: 16, color: p.textSecondary),
+          const SizedBox(width: 6),
+          Expanded(
+            child: TorneSearchInputBar(
+              controller: _searchController,
+              committedQuery: _query,
+              isTv: uiMode.isTv,
+              hintText: 'キーワード',
+              dialogTitle: 'タイトル・番組詳細で検索',
+              commitOnEnterOnly: true,
+              onCommit: (trimmed) {
+                setState(() {
+                  _query = trimmed;
+                  _lastAnimWasFlip = false;
+                  _listStaggerEpoch++;
+                });
+                _persistFilters();
+                if (trimmed.isNotEmpty) {
+                  unawaited(
+                    ref
+                        .read(titleSearchHistoryProvider.notifier)
+                        .addSearch(trimmed),
+                  );
+                }
+              },
+              onClear: () {
+                final hadCommitted = _query.isNotEmpty;
+                setState(() {
+                  _query = '';
+                  if (hadCommitted) {
+                    _lastAnimWasFlip = false;
+                    _listStaggerEpoch++;
+                  }
+                });
+                _persistFilters();
+              },
+              onOpenHistory: (anchorCtx) async {
+                final entries = [
+                  for (final h in historyEntries)
+                    (keyword: h.keyword, locked: h.locked),
+                ];
+                final selected = await showTorneHistoryDropdown(
+                  context: context,
+                  anchorContext: anchorCtx,
+                  entries: entries,
+                  currentQuery: _query,
+                  onToggleLock: (kw) => ref
+                      .read(titleSearchHistoryProvider.notifier)
+                      .toggleLock(kw),
+                  onClearUnlocked: () => ref
+                      .read(titleSearchHistoryProvider.notifier)
+                      .clearUnlocked(),
+                );
+                if (selected == null || !mounted) return;
+                _searchController.text = selected;
+                setState(() {
+                  _query = selected;
+                  _lastAnimWasFlip = false;
+                  _listStaggerEpoch++;
+                });
+                _persistFilters();
+              },
+            ),
+          ),
+          const SizedBox(width: 6),
+          Torne3DButton(
+            width: 30,
+            height: 30,
+            borderRadius: 6,
+            innerRadius: 4,
+            padding: EdgeInsets.zero,
+            tooltip: '検索条件設定',
+            onPressed: () {
+              _openTitleFilterModal(
+                context: context,
+                channelChoices: channelChoices,
+                channelDisplayLabels: channelDisplayLabels,
+                genreChoices: genreChoices,
+                activeRegs: activeRegs,
+                channelKey: channelKey,
+                genre: genre,
+                nasneHostFilter: nasneHostFilter,
+                groupTitles: groupTitles,
+              );
+            },
+            child: const Text(
+              '•••',
+              style: TextStyle(fontSize: 11.5, letterSpacing: 0.5),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openTitleFilterModal({
+    required BuildContext context,
+    required List<String> channelChoices,
+    required Map<String, String> channelDisplayLabels,
+    required List<String> genreChoices,
+    required List<RegisteredNasne> activeRegs,
+    required String? channelKey,
+    required String? genre,
+    required String? nasneHostFilter,
+    required bool groupTitles,
+  }) {
+    unawaited(
+      showTorneTitleFilterDialog(
+        context: context,
+        channelChoices: channelChoices,
+        channelDisplayLabels: channelDisplayLabels,
+        genreChoices: genreChoices,
+        activeRegs: activeRegs,
+        initialChannelKey: channelKey,
+        initialGenre: genre,
+        initialWeekday: _weekday,
+        initialNasneHost: nasneHostFilter,
+        initialUnwatchedOnly: _unwatchedOnly,
+        initialLockedOnly: _lockedOnly,
+        initialSearchTitle: _searchTitle,
+        initialSearchDescription: _searchDescription,
+        initialGroupTitles: groupTitles,
+        onUpdate: ({
+          String? channelKey,
+          String? genre,
+          int? weekday,
+          String? nasneHost,
+          bool? unwatchedOnly,
+          bool? lockedOnly,
+          bool? searchTitle,
+          bool? searchDescription,
+          bool? groupTitles,
+          bool resetAll = false,
+        }) {
+          if (resetAll) {
+            _clearFilters(showResetToast: true);
+            return;
+          }
+          if (groupTitles != null &&
+              groupTitles != ref.read(groupTitlesProvider)) {
+            ref.read(groupTitlesProvider.notifier).set(groupTitles);
+          }
+          setState(() {
+            _channelKey = channelKey;
+            _genre = genre;
+            _weekday = weekday;
+            _nasneHostFilter = nasneHost;
+            if (unwatchedOnly != null) {
+              _unwatchedOnly = unwatchedOnly;
+            }
+            if (lockedOnly != null) {
+              _lockedOnly = lockedOnly;
+            }
+            if (searchTitle != null) {
+              _searchTitle = searchTitle;
+            }
+            if (searchDescription != null) {
+              _searchDescription = searchDescription;
+            }
+            _lastAnimWasFlip = false;
+            _listStaggerEpoch++;
+          });
+          _persistFilters();
+        },
+      ),
+    );
+  }
+
   /// Scrollable card list for one pane (handles progressive loading per plan 100).
   Widget _buildTitleListScroll({
+    required int pageIdx,
     required RegisteredNasne reg,
     required bool isMultiNasne,
     required Map<String, int> unitNumberByHost,
@@ -2793,6 +3203,12 @@ class _TitleListState extends ConsumerState<_TitleList> {
       String itemKey,
     )
     onOpenSingleDrawer,
+    required Future<void> Function({
+      List<({RegisteredNasne reg, RecordedTitle title})>? overrideTargets,
+      List<TorneDrawerAction> leadingActions,
+      String? fallbackHeaderNote,
+    })
+    onOpenBatchDrawer,
   }) {
     if (list.isEmpty) {
       if (stillLoading) {
@@ -2803,19 +3219,19 @@ class _TitleListState extends ConsumerState<_TitleList> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Text('条件に合うタイトルがありません'),
+              const Text('ビデオがありません'),
               const SizedBox(height: 8),
               Torne3DButton(
                 width: 140,
                 height: 34,
-                onPressed: _clearFilters,
-                child: const Text('条件をクリア'),
+                onPressed: () => _clearFilters(showResetToast: true),
+                child: const Text('設定をリセット'),
               ),
             ],
           ),
         );
       }
-      return const Center(child: Text('録画済みのタイトルはありません'));
+      return const Center(child: Text('ビデオがありません'));
     }
 
     final view = applyTitleListView(list, filter: filter, sort: _sort);
@@ -2827,13 +3243,13 @@ class _TitleListState extends ConsumerState<_TitleList> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Text('条件に合うタイトルがありません'),
+            const Text('ビデオがありません'),
             const SizedBox(height: 8),
             Torne3DButton(
               width: 140,
               height: 34,
-              onPressed: _clearFilters,
-              child: const Text('条件をクリア'),
+              onPressed: () => _clearFilters(showResetToast: true),
+              child: const Text('設定をリセット'),
             ),
           ],
         ),
@@ -2842,7 +3258,8 @@ class _TitleListState extends ConsumerState<_TitleList> {
 
     final groupTitles = ref.watch(groupTitlesProvider);
     final List<Object> rows;
-    if (groupTitles) {
+    // HTML spec: flatten folders into individual episodes whenever any filter/search is active.
+    if (groupTitles && !hasAnyFilter) {
       final groups = groupRecordedTitles(view, sort: _sort);
       rows = [
         for (final group in groups)
@@ -2852,9 +3269,14 @@ class _TitleListState extends ConsumerState<_TitleList> {
       rows = [for (final t in view) t];
     }
 
+    final pageRowContexts = _contextsForPage(pageIdx);
     final showCheckCircle = !uiMode.isTv || widget.selectionMode;
 
-    Widget buildSingleCardWidget(RecordedTitle t, {bool indented = false}) {
+    Widget buildSingleCardWidget(
+      RecordedTitle t, {
+      bool indented = false,
+      double decorationOpacity = 1.0,
+    }) {
       final owner = ownerByTitle[t] ?? reg;
       final itemKey = ownedItemKey(owner, t.id);
       final channelMeta = resolveRecordedMetaFromAssets(
@@ -2871,28 +3293,38 @@ class _TitleListState extends ConsumerState<_TitleList> {
 
       void handleTap() {
         if (widget.selectionMode) {
-          if (deletable) {
-            widget.onToggleBatchSelection(itemKey);
-          } else {
-            showSnack(
-              context,
-              t.recordingFlag
-                  ? '録画中の番組は一括削除できません'
-                  : '保護されている番組は一括削除できません',
-            );
-          }
+          widget.onToggleBatchSelection(itemKey);
           return;
         }
         widget.onSelect(t, owner, isMultiNasne, twoPane);
       }
 
       void handleToggleCheck() {
-        if (widget.selectionMode && !deletable) {
-          handleTap();
-          return;
-        }
         widget.onToggleBatchSelection(itemKey);
       }
+
+      void handleLongPress() {
+        if (widget.selectionMode) {
+          if (widget.batchSelectedKeys.isEmpty) {
+            widget.onToggleBatchSelection(itemKey);
+            unawaited(
+              onOpenBatchDrawer(
+                overrideTargets: [(reg: owner, title: t)],
+              ),
+            );
+          } else {
+            unawaited(onOpenBatchDrawer());
+          }
+          return;
+        }
+        unawaited(onOpenSingleDrawer(t, owner, itemKey));
+      }
+
+      final seenBefore = _seenBeforeVisit;
+      final newBadgeKind = resolveTitleNewBadgeKind(
+        t,
+        previouslySeen: seenBefore?.contains(itemKey),
+      );
 
       return TorneSingleTitleCard(
         key: ValueKey('title:$itemKey'),
@@ -2912,10 +3344,10 @@ class _TitleListState extends ConsumerState<_TitleList> {
         searchTitle: filter.searchTitle,
         detailSnippet: detailSnippet,
         indentedChild: indented,
+        newBadgeKindOverride: newBadgeKind,
+        decorationOpacity: decorationOpacity,
         onTap: handleTap,
-        onLongPress: widget.selectionMode
-            ? handleTap
-            : () => unawaited(onOpenSingleDrawer(t, owner, itemKey)),
+        onLongPress: handleLongPress,
         onToggleCheck: handleToggleCheck,
       );
     }
@@ -2925,7 +3357,12 @@ class _TitleListState extends ConsumerState<_TitleList> {
       onRefresh: () => refreshTitlesTabProviders(ref, widget.activeRegs),
       child: ListView.builder(
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: EdgeInsets.fromLTRB(4, topPadding, 4, 72),
+        padding: EdgeInsets.fromLTRB(
+          4,
+          topPadding,
+          4,
+          72 + MediaQuery.paddingOf(context).bottom,
+        ),
         itemCount: rows.length,
         itemBuilder: (context, i) {
           final row = rows[i];
@@ -2934,8 +3371,7 @@ class _TitleListState extends ConsumerState<_TitleList> {
             final expanded = _expandedGroups.contains(row.key);
             final childKeys = <String>[
               for (final child in row.titles)
-                if (!widget.selectionMode || canBatchDeleteRecordedTitle(child))
-                  ownedItemKey(ownerByTitle[child] ?? reg, child.id),
+                ownedItemKey(ownerByTitle[child] ?? reg, child.id),
             ];
             final folderChecked =
                 childKeys.isNotEmpty &&
@@ -2946,14 +3382,28 @@ class _TitleListState extends ConsumerState<_TitleList> {
               index: i,
               flipEpoch: _sortFlipEpoch,
               staggerEpoch: _listStaggerEpoch,
+              lastAnimWasFlip: _lastAnimWasFlip,
               preSortTopByKey: _preSortTopByKey,
-              rowContexts: _rowContexts,
+              rowContexts: pageRowContexts,
               child: TorneFolderTitleCard(
                 key: ValueKey(rowKey),
                 group: row,
                 expanded: expanded,
                 checked: folderChecked,
                 showCheckCircle: showCheckCircle,
+                thumbShape: thumbShape,
+                selectionMode: widget.selectionMode,
+                newBadgeKindOverride: resolveFolderNewBadgeKind(
+                  row.titles,
+                  isPreviouslySeen: _seenBeforeVisit == null
+                      ? null
+                      : (child) {
+                          final owner = ownerByTitle[child] ?? reg;
+                          return _seenBeforeVisit!.contains(
+                            ownedItemKey(owner, child.id),
+                          );
+                        },
+                ),
                 onTap: () {
                   setState(() {
                     if (!_expandedGroups.add(row.key)) {
@@ -2971,6 +3421,59 @@ class _TitleListState extends ConsumerState<_TitleList> {
                   widget.onSetBatchSelection(next);
                 },
                 onLongPress: () {
+                  final allFolderTargets = [
+                    for (final child in row.titles)
+                      (reg: ownerByTitle[child] ?? reg, title: child),
+                  ];
+                  if (widget.selectionMode) {
+                    final selectedInFolder = childKeys
+                        .where(widget.batchSelectedKeys.contains)
+                        .length;
+                    final folderActions = <TorneDrawerAction>[
+                      if (!folderChecked && childKeys.isNotEmpty)
+                        TorneDrawerAction(
+                          label: 'このフォルダ内をすべて選択 (全${childKeys.length}件)',
+                          icon: Icons.library_add_check_rounded,
+                          onTap: () {
+                            final next = Set<String>.from(
+                              widget.batchSelectedKeys,
+                            )..addAll(childKeys);
+                            widget.onSetBatchSelection(next);
+                          },
+                        ),
+                      if (selectedInFolder > 0)
+                        TorneDrawerAction(
+                          label: 'このフォルダ内の選択を解除',
+                          icon: Icons.deselect_rounded,
+                          onTap: () {
+                            final next = Set<String>.from(
+                              widget.batchSelectedKeys,
+                            )..removeAll(childKeys);
+                            widget.onSetBatchSelection(next);
+                          },
+                        ),
+                      TorneDrawerAction(
+                        label: expanded ? 'フォルダを閉じる' : 'フォルダを開く',
+                        icon: expanded
+                            ? Icons.folder_open_rounded
+                            : Icons.folder_rounded,
+                        onTap: () {
+                          setState(() {
+                            if (!_expandedGroups.add(row.key)) {
+                              _expandedGroups.remove(row.key);
+                            }
+                          });
+                        },
+                      ),
+                    ];
+                    unawaited(
+                      onOpenBatchDrawer(
+                        leadingActions: folderActions,
+                        fallbackHeaderNote: 'フォルダ (全${row.titles.length}本)',
+                      ),
+                    );
+                    return;
+                  }
                   final targets = [
                     for (final child in row.titles)
                       if (!child.recordingFlag)
@@ -2979,8 +3482,9 @@ class _TitleListState extends ConsumerState<_TitleList> {
                   final allLocked =
                       targets.isNotEmpty &&
                       targets.every((x) => x.title.protectFlag);
-                  final firstChild = row.titles.first;
-                  final firstOwner = ownerByTitle[firstChild] ?? reg;
+                  final allNew =
+                      targets.isNotEmpty &&
+                      targets.every((x) => x.title.newFlag);
                   unawaited(
                     showTorneRightActionDrawer(
                       context: context,
@@ -3000,15 +3504,29 @@ class _TitleListState extends ConsumerState<_TitleList> {
                               ),
                             ),
                           ),
+                        if (targets.isNotEmpty)
+                          TorneDrawerAction(
+                            label: allNew ? '視聴済みにする' : '未視聴に戻す',
+                            icon: allNew
+                                ? Icons.visibility_rounded
+                                : Icons.visibility_off_rounded,
+                            onTap: () => unawaited(
+                              setRecordedTitlesNewFlagBatch(
+                                context: context,
+                                ref: ref,
+                                targets: targets,
+                                isNew: !allNew,
+                              ),
+                            ),
+                          ),
                         TorneDrawerAction(
                           label: '連続再生する',
                           icon: Icons.play_arrow_rounded,
                           onTap: () => unawaited(
-                            launchRecordedTitlePlayback(
+                            launchContinuousRecordedPlayback(
                               context: context,
                               ref: ref,
-                              reg: firstOwner,
-                              title: firstChild,
+                              targets: allFolderTargets,
                             ),
                           ),
                         ),
@@ -3029,9 +3547,26 @@ class _TitleListState extends ConsumerState<_TitleList> {
                     ),
                   );
                 },
-                childrenBuilder: () => [
-                  for (final child in row.titles)
-                    buildSingleCardWidget(child, indented: true),
+                childrenBuilder: (decOpacity) => [
+                  for (var ci = 0; ci < row.titles.length; ci++)
+                    _TorneAnimatedListRow(
+                      key: ValueKey(
+                        'anim:child:${ownedItemKey(ownerByTitle[row.titles[ci]] ?? reg, row.titles[ci].id)}',
+                      ),
+                      rowKey:
+                          'title:${ownedItemKey(ownerByTitle[row.titles[ci]] ?? reg, row.titles[ci].id)}',
+                      index: ci,
+                      flipEpoch: _sortFlipEpoch,
+                      staggerEpoch: 0,
+                      lastAnimWasFlip: _lastAnimWasFlip,
+                      preSortTopByKey: _preSortTopByKey,
+                      rowContexts: pageRowContexts,
+                      child: buildSingleCardWidget(
+                        row.titles[ci],
+                        indented: true,
+                        decorationOpacity: decOpacity,
+                      ),
+                    ),
                 ],
               ),
             );
@@ -3045,8 +3580,9 @@ class _TitleListState extends ConsumerState<_TitleList> {
             index: i,
             flipEpoch: _sortFlipEpoch,
             staggerEpoch: _listStaggerEpoch,
+            lastAnimWasFlip: _lastAnimWasFlip,
             preSortTopByKey: _preSortTopByKey,
-            rowContexts: _rowContexts,
+            rowContexts: pageRowContexts,
             child: buildSingleCardWidget(title),
           );
         },
@@ -3064,6 +3600,7 @@ class _TorneAnimatedListRow extends StatefulWidget {
     required this.index,
     required this.flipEpoch,
     required this.staggerEpoch,
+    required this.lastAnimWasFlip,
     required this.preSortTopByKey,
     required this.rowContexts,
     required this.child,
@@ -3073,6 +3610,7 @@ class _TorneAnimatedListRow extends StatefulWidget {
   final int index;
   final int flipEpoch;
   final int staggerEpoch;
+  final bool lastAnimWasFlip;
   final Map<String, double> preSortTopByKey;
   final Map<String, BuildContext> rowContexts;
   final Widget child;
@@ -3096,40 +3634,55 @@ class _TorneAnimatedListRowState extends State<_TorneAnimatedListRow>
   void initState() {
     super.initState();
     widget.rowContexts[widget.rowKey] = context;
-    if (widget.flipEpoch == 0 && widget.staggerEpoch > 0) {
+    if (widget.lastAnimWasFlip && widget.flipEpoch > 0) {
+      _scheduleFlip(isFreshMount: true);
+    } else if (!widget.lastAnimWasFlip && widget.staggerEpoch > 0) {
       _startStagger();
     }
+  }
+
+  void _scheduleFlip({required bool isFreshMount}) {
+    final preTop = widget.preSortTopByKey[widget.rowKey];
+    if (isFreshMount && preTop == null) {
+      _modeFlip = true;
+      _flipDy = 110.0;
+      _controller.duration = const Duration(milliseconds: 340);
+      unawaited(_controller.forward(from: 0.0));
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final obj = context.findRenderObject();
+      if (obj is! RenderBox || !obj.attached || !obj.hasSize) return;
+      final afterTop = obj.localToGlobal(Offset.zero).dy;
+      final dy = ((preTop ?? (afterTop + 110.0)) - afterTop).clamp(
+        -900.0,
+        900.0,
+      );
+      if (dy.abs() <= 1.0) return;
+      setState(() {
+        _modeFlip = true;
+        _flipDy = dy;
+      });
+      _controller.duration = const Duration(milliseconds: 340);
+      unawaited(_controller.forward(from: 0.0));
+    });
   }
 
   @override
   void didUpdateWidget(covariant _TorneAnimatedListRow oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.rowKey != widget.rowKey) {
-      if (widget.rowContexts[oldWidget.rowKey] == context) {
-        widget.rowContexts.remove(oldWidget.rowKey);
+    if (oldWidget.rowKey != widget.rowKey ||
+        !identical(oldWidget.rowContexts, widget.rowContexts)) {
+      if (oldWidget.rowContexts[oldWidget.rowKey] == context) {
+        oldWidget.rowContexts.remove(oldWidget.rowKey);
       }
       widget.rowContexts[widget.rowKey] = context;
     }
     if (widget.flipEpoch != oldWidget.flipEpoch) {
-      final preTop = widget.preSortTopByKey[widget.rowKey];
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        final obj = context.findRenderObject();
-        if (obj is! RenderBox || !obj.attached || !obj.hasSize) return;
-        final afterTop = obj.localToGlobal(Offset.zero).dy;
-        final dy = ((preTop ?? (afterTop - 110.0)) - afterTop).clamp(
-          -900.0,
-          900.0,
-        );
-        if (dy.abs() <= 1.0) return;
-        setState(() {
-          _modeFlip = true;
-          _flipDy = dy;
-        });
-        _controller.duration = const Duration(milliseconds: 340);
-        unawaited(_controller.forward(from: 0.0));
-      });
-    } else if (widget.staggerEpoch != oldWidget.staggerEpoch) {
+      _scheduleFlip(isFreshMount: false);
+    } else if (widget.staggerEpoch != oldWidget.staggerEpoch &&
+        widget.staggerEpoch > 0) {
       _startStagger();
     }
   }
@@ -3388,10 +3941,10 @@ class TitleDetailView extends ConsumerStatefulWidget {
 }
 
 class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
-  /// Optional per-visit quality override (`false` = original, `true` = mobile).
+  /// Optional per-visit quality override (`DR` / `3倍` / `モバイル`).
   /// Null until changed on this detail screen; falls back to the saved
   /// settings default without overwriting it.
-  bool? _useMobileChoice;
+  PlaybackQuality? _qualityChoice;
 
   /// A playback start is in flight (plan 35). Starting takes a
   /// second or more (credentials -> HEAD -> AKE -> proxy); the
@@ -3424,7 +3977,7 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.title.id != widget.title.id ||
         oldWidget.reg.host != widget.reg.host) {
-      _useMobileChoice = null;
+      _qualityChoice = null;
       if (_scrollController.hasClients) {
         _scrollController.jumpTo(0);
       }
@@ -3492,13 +4045,11 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
     final credentialSummary = ref.watch(credentialSummaryProvider);
     final credentialsMissing =
         credentialSummary.hasValue && credentialSummary.value == null;
-    final mobileRes = t.mobileRes;
-    final originalRes = t.originalRes;
-    final bool useMobile =
-        _useMobileChoice ?? ref.watch(playbackQualityProvider);
-    final originalLabel = originalRes?.quality == null
-        ? '元画質'
-        : '元画質 (${resQualityLabel(originalRes!.quality)})';
+    final availableQualities = t.res.availableQualities;
+    final PlaybackQuality preferredQuality =
+        _qualityChoice ?? ref.watch(playbackQualityChoiceProvider);
+    final effectiveQuality =
+        t.res.effectiveQuality(preferredQuality) ?? PlaybackQuality.dr;
     final channelText =
         t.channelName ?? channelDisplayName(allChannels, t.channel);
     final metaParts = <String>[
@@ -3664,15 +4215,18 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
                 style: TextStyle(color: Theme.of(context).colorScheme.error),
               ),
             ),
-            if (mobileRes != null)
-              SegmentedButton<bool>(
+            if (availableQualities.length >= 2)
+              SegmentedButton<PlaybackQuality>(
                 segments: [
-                  ButtonSegment(value: false, label: Text(originalLabel)),
-                  const ButtonSegment(value: true, label: Text('モバイル')),
+                  for (final q in availableQualities)
+                    ButtonSegment(
+                      value: q,
+                      label: Text(t.res.qualityLabel(q)),
+                    ),
                 ],
-                selected: {useMobile},
+                selected: {effectiveQuality},
                 onSelectionChanged: (selection) =>
-                    setState(() => _useMobileChoice = selection.first),
+                    setState(() => _qualityChoice = selection.first),
               ),
           ],
         ),
@@ -3731,10 +4285,337 @@ class _TitleDetailViewState extends ConsumerState<TitleDetailView> {
         ref: ref,
         reg: reg,
         title: title,
-        useMobileOverride: _useMobileChoice,
+        qualityOverride: _qualityChoice,
       );
     } finally {
       if (mounted) setState(() => _starting = false);
     }
+  }
+}
+
+/// Focusable pink floating action pill shown when 1+ titles are checked.
+class _TorneFloatingSelectionPill extends StatefulWidget {
+  const _TorneFloatingSelectionPill({
+    required this.count,
+    required this.onPressed,
+  });
+
+  final int count;
+  final VoidCallback onPressed;
+
+  @override
+  State<_TorneFloatingSelectionPill> createState() =>
+      _TorneFloatingSelectionPillState();
+}
+
+class _TorneFloatingSelectionPillState
+    extends State<_TorneFloatingSelectionPill> {
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = TornePalette.of(context);
+    return Builder(
+      builder: (pillCtx) {
+        void activate() {
+          showTorneTapRing(pillCtx, borderRadius: BorderRadius.circular(999));
+          widget.onPressed();
+        }
+
+        return FocusableActionDetector(
+          onShowFocusHighlight: (v) {
+            if (_focused != v) setState(() => _focused = v);
+          },
+          shortcuts: const <ShortcutActivator, Intent>{
+            SingleActivator(
+              LogicalKeyboardKey.select,
+              includeRepeats: false,
+            ): ActivateIntent(),
+            SingleActivator(
+              LogicalKeyboardKey.enter,
+              includeRepeats: false,
+            ): ActivateIntent(),
+            SingleActivator(
+              LogicalKeyboardKey.numpadEnter,
+              includeRepeats: false,
+            ): ActivateIntent(),
+            SingleActivator(
+              LogicalKeyboardKey.gameButtonA,
+              includeRepeats: false,
+            ): ActivateIntent(),
+          },
+          actions: <Type, Action<Intent>>{
+            ActivateIntent: CallbackAction<ActivateIntent>(
+              onInvoke: (_) {
+                activate();
+                return null;
+              },
+            ),
+          },
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: activate,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 13,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: _focused
+                        ? p.focusAmber
+                        : Colors.white.withValues(alpha: 0.45),
+                    width: _focused ? 2.2 : 1.0,
+                  ),
+                  gradient: const LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [Color(0xFFE11D74), Color(0xFFB01056)],
+                  ),
+                  boxShadow: [
+                    const BoxShadow(
+                      color: Color(0x59000000),
+                      blurRadius: 12,
+                      offset: Offset(0, 4),
+                    ),
+                    if (_focused)
+                      BoxShadow(
+                        color: p.focusAmber.withValues(alpha: 0.45),
+                        blurRadius: 8,
+                        spreadRadius: 1.5,
+                      ),
+                  ],
+                ),
+                child: Text(
+                  '選択中 ${widget.count}件・操作メニュー ›',
+                  style: appGothicTextStyle(
+                    const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Focusable adjacent nasne heading label in multi-nasne top bar.
+class _TornePeekHeadingButton extends StatefulWidget {
+  const _TornePeekHeadingButton({
+    required this.label,
+    required this.textAlign,
+    required this.onPressed,
+  });
+
+  final String label;
+  final TextAlign textAlign;
+  final VoidCallback onPressed;
+
+  @override
+  State<_TornePeekHeadingButton> createState() =>
+      _TornePeekHeadingButtonState();
+}
+
+class _TornePeekHeadingButtonState extends State<_TornePeekHeadingButton> {
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = TornePalette.of(context);
+    return FocusableActionDetector(
+      onShowFocusHighlight: (v) {
+        if (_focused != v) setState(() => _focused = v);
+      },
+      shortcuts: const <ShortcutActivator, Intent>{
+        SingleActivator(
+          LogicalKeyboardKey.select,
+          includeRepeats: false,
+        ): ActivateIntent(),
+        SingleActivator(
+          LogicalKeyboardKey.enter,
+          includeRepeats: false,
+        ): ActivateIntent(),
+        SingleActivator(
+          LogicalKeyboardKey.numpadEnter,
+          includeRepeats: false,
+        ): ActivateIntent(),
+        SingleActivator(
+          LogicalKeyboardKey.gameButtonA,
+          includeRepeats: false,
+        ): ActivateIntent(),
+      },
+      actions: <Type, Action<Intent>>{
+        ActivateIntent: CallbackAction<ActivateIntent>(
+          onInvoke: (_) {
+            widget.onPressed();
+            return null;
+          },
+        ),
+      },
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onPressed,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 2),
+            decoration: _focused
+                ? BoxDecoration(
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(color: p.focusAmber, width: 1.6),
+                  )
+                : null,
+            child: Text(
+              widget.label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: widget.textAlign,
+              style: appGothicTextStyle(
+                TextStyle(
+                  fontSize: 10.5,
+                  color: _focused
+                      ? p.textPrimary
+                      : p.textMuted.withValues(alpha: 0.72),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Top-right Fire TV remote multi-select toggle button: normal 3D convex
+/// button when off, glossy pink gradient with white text when active.
+class _TorneRemoteMultiSelectButton extends StatefulWidget {
+  const _TorneRemoteMultiSelectButton({
+    super.key,
+    required this.active,
+    required this.onPressed,
+  });
+
+  final bool active;
+  final VoidCallback onPressed;
+
+  @override
+  State<_TorneRemoteMultiSelectButton> createState() =>
+      _TorneRemoteMultiSelectButtonState();
+}
+
+class _TorneRemoteMultiSelectButtonState
+    extends State<_TorneRemoteMultiSelectButton> {
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = TornePalette.of(context);
+    if (!widget.active) {
+      return Torne3DButton(
+        height: 28,
+        padding: const EdgeInsets.symmetric(horizontal: 9),
+        tooltip: '複数選択モードを開始',
+        onPressed: widget.onPressed,
+        child: const Text(
+          '複数選択',
+          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+        ),
+      );
+    }
+    return Builder(
+      builder: (btnCtx) {
+        void activate() {
+          showTorneTapRing(btnCtx, borderRadius: BorderRadius.circular(6));
+          widget.onPressed();
+        }
+
+        return FocusableActionDetector(
+          onShowFocusHighlight: (v) {
+            if (_focused != v) setState(() => _focused = v);
+          },
+          shortcuts: const <ShortcutActivator, Intent>{
+            SingleActivator(
+              LogicalKeyboardKey.select,
+              includeRepeats: false,
+            ): ActivateIntent(),
+            SingleActivator(
+              LogicalKeyboardKey.enter,
+              includeRepeats: false,
+            ): ActivateIntent(),
+            SingleActivator(
+              LogicalKeyboardKey.numpadEnter,
+              includeRepeats: false,
+            ): ActivateIntent(),
+            SingleActivator(
+              LogicalKeyboardKey.gameButtonA,
+              includeRepeats: false,
+            ): ActivateIntent(),
+          },
+          actions: <Type, Action<Intent>>{
+            ActivateIntent: CallbackAction<ActivateIntent>(
+              onInvoke: (_) {
+                activate();
+                return null;
+              },
+            ),
+          },
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: activate,
+              child: Tooltip(
+                message: '複数選択モードを終了',
+                child: Container(
+                  height: 28,
+                  padding: const EdgeInsets.symmetric(horizontal: 9),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(6),
+                    gradient: const LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Color(0xFFFF63B3), Color(0xFFD81B6E)],
+                    ),
+                    border: Border.all(
+                      color: _focused
+                          ? p.focusAmber
+                          : const Color(0xFFFBCFE8),
+                      width: _focused ? 2.0 : 1.0,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: p.focusAmber,
+                        blurRadius: 0,
+                        spreadRadius: _focused ? 1.5 : 0,
+                      ),
+                    ],
+                  ),
+                  child: Text(
+                    '複数選択',
+                    style: appGothicTextStyle(
+                      const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
   }
 }

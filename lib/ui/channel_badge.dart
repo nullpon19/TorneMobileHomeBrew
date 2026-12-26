@@ -191,12 +191,14 @@ class ChannelLogoPlate extends StatelessWidget {
     this.width = 42,
     this.height = 24,
     this.darkSurface = false,
+    this.borderRadius = 4,
   });
 
   final Uint8List bytes;
   final double width;
   final double height;
   final bool darkSurface;
+  final double borderRadius;
 
   @override
   Widget build(BuildContext context) {
@@ -209,7 +211,7 @@ class ChannelLogoPlate extends StatelessWidget {
         child: ConstrainedBox(
           constraints: BoxConstraints(maxWidth: width, maxHeight: height),
           child: ClipRRect(
-            borderRadius: BorderRadius.circular(4),
+            borderRadius: BorderRadius.circular(borderRadius),
             child: Image.memory(
               bytes,
               fit: BoxFit.contain,

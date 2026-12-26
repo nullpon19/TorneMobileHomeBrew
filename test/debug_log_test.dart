@@ -77,6 +77,7 @@ void main() {
       );
       final decoded = DebugSettings.decodeCategories(
         settings.encodeCategories(),
+        knownRaw: DebugSettings.encodeKnownCategories(),
       );
       expect(decoded, {DiagCategory.ake, DiagCategory.ui});
       // Null means the default: all categories.

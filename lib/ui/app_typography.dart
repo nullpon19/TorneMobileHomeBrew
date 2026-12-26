@@ -80,6 +80,7 @@ TextStyle appProgramTitleTextStyle([TextStyle? base, bool? torneStyle]) {
     fontFamily: appTitleFontFamily,
     fontFamilyFallback: appTitleFontFallback,
     fontWeight: FontWeight.w400,
+    letterSpacing: effective.letterSpacing ?? -0.6,
   );
 }
 

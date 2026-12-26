@@ -8,8 +8,10 @@
 /// - Nasuka3dPainter & "ナス" comment generator cover all states without error
 library;
 
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
@@ -395,7 +397,16 @@ void main() {
         HomeAssistantStage.idle,
       );
 
+      // Short tap triggers immediate playful speech & action (does not open Office dialog).
       await tester.tap(find.byKey(const ValueKey('nasukaCharacterTapTarget')));
+      await tester.pump();
+      expect(find.text('何について調べますか？'), findsNothing);
+      await tester.pump(const Duration(milliseconds: 500));
+
+      // Long press opens the classic Office "お前を消す方法" dialog.
+      await tester.longPress(
+        find.byKey(const ValueKey('nasukaCharacterTapTarget')),
+      );
       await tester.pump();
 
       expect(find.text('何について調べますか？'), findsOneWidget);
@@ -443,7 +454,9 @@ void main() {
       for (var i = 0; i < 5; i++) {
         await tester.pump(const Duration(milliseconds: 500));
       }
-      await tester.tap(find.byKey(const ValueKey('nasukaCharacterTapTarget')));
+      await tester.longPress(
+        find.byKey(const ValueKey('nasukaCharacterTapTarget')),
+      );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 700));
 
@@ -692,7 +705,8 @@ void main() {
       );
     });
 
-    test('Nasuka3dPainter paints all 11 actions without error', () {
+    test('Nasuka3dPainter paints all 30 actions (props & costumes) without error', () {
+      expect(NasukaAction.values.length, greaterThanOrEqualTo(30));
       for (final action in NasukaAction.values) {
         for (final p in const [0.0, 0.35, 0.65, 0.92]) {
           final recorder = ui.PictureRecorder();
@@ -710,6 +724,111 @@ void main() {
           recorder.endRecording().dispose();
         }
       }
+    });
+
+    test('buildNasukaEntryGreeting, EPG cross-recommendation & blue highlight spans work', () {
+      final now = DateTime(2026, 12, 26, 19, 0);
+      final greetings = <String>{
+        for (var i = 0; i < 40; i++)
+          buildNasukaEntryGreeting(now: now, seed: i),
+      };
+      expect(greetings.length, greaterThanOrEqualTo(12));
+      for (final g in greetings) {
+        expect(g, contains('ナス'));
+        expect(g, isNot(contains('ゲス')));
+      }
+
+      // Cross-recommendation combining a recorded anime title & cached EPG guide
+      final recTitles = [
+        const RecordedTitle(
+          id: 't1',
+          title: 'わくわくアニメ第1話',
+          genre: 'アニメ',
+          newFlag: true,
+        ),
+      ];
+      final guide = EpgGuide(
+        broadcastingType: 2,
+        services: [
+          EpgServiceGuide(
+            channel: const Channel(
+              broadcastingType: 2,
+              networkId: 32736,
+              transportStreamId: 32736,
+              serviceId: 1024,
+              serviceType: 1,
+              serviceName: 'テスト局',
+              channelNumber: 11,
+            ),
+            events: [
+              EpgEvent(
+                eventId: 100,
+                start: now.add(const Duration(hours: 2)),
+                duration: const Duration(minutes: 30),
+                title: 'おすすめ新作アニメSP',
+                genreLevel1: 0x7,
+              ),
+            ],
+          ),
+        ],
+      );
+      final crossLines = <String>{
+        for (var i = 0; i < 120; i++)
+          buildNasukaComment(
+            now: now,
+            titles: recTitles,
+            epgGuides: [guide],
+            seed: i,
+          ),
+      };
+      expect(
+        crossLines.any(
+          (l) => l.contains('わくわくアニメ第1話') && l.contains('おすすめ新作アニメSP'),
+        ),
+        isTrue,
+      );
+      expect(crossLines.length, greaterThanOrEqualTo(60));
+
+      // Blue highlight spans including mid-typewriter partial quote
+      const sample = '予約の「テスト番組」もおすすめナス！';
+      const base = TextStyle(color: Color(0xFF111111), fontSize: 12.5);
+      final fullSpans = buildNasukaSpeechSpans(
+        sample,
+        visibleChars: sample.runes.length,
+        baseStyle: base,
+      );
+      expect(
+        fullSpans.any(
+          (s) =>
+              s is TextSpan &&
+              s.text == '「テスト番組」' &&
+              s.style?.color == nasukaProgramHighlightColor,
+        ),
+        isTrue,
+      );
+      final partialSpans = buildNasukaSpeechSpans(
+        sample,
+        visibleChars: 6, // '予約の「テス'
+        baseStyle: base,
+      );
+      expect(
+        partialSpans.any(
+          (s) =>
+              s is TextSpan &&
+              s.text == '「テス' &&
+              s.style?.color == nasukaProgramHighlightColor,
+        ),
+        isTrue,
+      );
+
+      // Speech-to-costume linkage
+      final rng = math.Random(1);
+      expect(pickNasukaActionForSpeech('真実はいつもひとつナス！', rng), NasukaAction.detective);
+      expect(pickNasukaActionForSpeech('四次元ポケットで未来へ行くナス！', rng), NasukaAction.robotCat);
+      expect(pickNasukaActionForSpeech('コック帽でグルメ番組ナス！', rng), NasukaAction.chefHat);
+      expect(pickNasukaActionForSpeech('真っ赤なマントで守るナス！', rng), NasukaAction.heroCape);
+      expect(pickNasukaActionForSpeech('黄金の王冠ナス！', rng), NasukaAction.royalCrown);
+      expect(pickNasukaActionForSpeech('手裏剣シュパッとニンジャナス！', rng), NasukaAction.ninja);
     });
 
     test('buildNasukaComment generates cute schedule & recorded-title quips', () {
@@ -790,6 +909,208 @@ void main() {
       expect(find.byType(NasukaPipFrame), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
     });
+
+    test('resolveNasukaRemoteShortcut & buildNasukaShowcaseComment cover all remote keys and costumes', () {
+      KeyDownEvent down(LogicalKeyboardKey key) => KeyDownEvent(
+        physicalKey: PhysicalKeyboardKey.keyA,
+        logicalKey: key,
+        timeStamp: Duration.zero,
+      );
+      KeyRepeatEvent repeat(LogicalKeyboardKey key) => KeyRepeatEvent(
+        physicalKey: PhysicalKeyboardKey.keyA,
+        logicalKey: key,
+        timeStamp: Duration.zero,
+      );
+
+      expect(
+        resolveNasukaRemoteShortcut(
+          down(LogicalKeyboardKey.mediaPlayPause),
+          isEditingText: false,
+        ),
+        NasukaRemoteShortcutAction.speakNext,
+      );
+      expect(
+        resolveNasukaRemoteShortcut(
+          down(LogicalKeyboardKey.mediaPlay),
+          isEditingText: false,
+        ),
+        NasukaRemoteShortcutAction.speakNext,
+      );
+      expect(
+        resolveNasukaRemoteShortcut(
+          down(LogicalKeyboardKey.colorF3Blue),
+          isEditingText: false,
+        ),
+        NasukaRemoteShortcutAction.speakNext,
+      );
+      expect(
+        resolveNasukaRemoteShortcut(
+          down(LogicalKeyboardKey.keyN),
+          isEditingText: false,
+        ),
+        NasukaRemoteShortcutAction.speakNext,
+      );
+      expect(
+        resolveNasukaRemoteShortcut(
+          down(LogicalKeyboardKey.keyN),
+          isEditingText: true,
+        ),
+        isNull,
+      );
+      expect(
+        resolveNasukaRemoteShortcut(
+          down(LogicalKeyboardKey.mediaFastForward),
+          isEditingText: false,
+        ),
+        NasukaRemoteShortcutAction.cycleShowcase,
+      );
+      expect(
+        resolveNasukaRemoteShortcut(
+          down(LogicalKeyboardKey.colorF2Yellow),
+          isEditingText: false,
+        ),
+        NasukaRemoteShortcutAction.cycleShowcase,
+      );
+      expect(
+        resolveNasukaRemoteShortcut(
+          down(LogicalKeyboardKey.mediaRewind),
+          isEditingText: false,
+        ),
+        NasukaRemoteShortcutAction.replayLast,
+      );
+      expect(
+        resolveNasukaRemoteShortcut(
+          repeat(LogicalKeyboardKey.mediaPlayPause),
+          isEditingText: false,
+        ),
+        isNull,
+      );
+
+      expect(nasukaShowcaseActions.length, 15);
+      for (final action in nasukaShowcaseActions) {
+        for (var s = 0; s < 4; s++) {
+          final line = buildNasukaShowcaseComment(action, seed: s);
+          expect(line, contains('ナス'));
+          expect(line, isNot(contains('ゲス')));
+        }
+      }
+    });
+
+    testWidgets(
+      'TV remote mediaPlayPause/FastForward/Rewind trigger Nasuka on Home without stealing focus and stay silent off-Home',
+      (tester) async {
+        final focusNode = FocusNode(debugLabel: 'tv_home_button');
+        addTearDown(focusNode.dispose);
+        final avoidBottom = ValueNotifier<bool>(false);
+        addTearDown(avoidBottom.dispose);
+
+        final container = ProviderContainer(
+          overrides: [
+            uiControlModeProvider.overrideWithValue(UiControlMode.tv),
+            homeAssistantProvider.overrideWith(
+              () => _FixedAssistantNotifier(
+                const HomeAssistantState(
+                  enabled: true,
+                  stage: HomeAssistantStage.idle,
+                  triggerSeq: 1,
+                ),
+              ),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              home: Scaffold(
+                body: Stack(
+                  children: [
+                    Center(
+                      child: ElevatedButton(
+                        focusNode: focusNode,
+                        onPressed: () {},
+                        child: const Text('ホーム操作ボタン'),
+                      ),
+                    ),
+                    HomeAssistantOverlay(
+                      reg: _testReg,
+                      avoidBottomListenable: avoidBottom,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+        focusNode.requestFocus();
+        await tester.pump();
+        expect(focusNode.hasFocus, isTrue);
+
+        String currentBubbleText() {
+          final rich = tester.widget<RichText>(
+            find.descendant(
+              of: find.byType(HomeAssistantOverlay),
+              matching: find.byType(RichText),
+            ),
+          );
+          return rich.text.toPlainText();
+        }
+
+        // 1) Play/Pause -> speaks immediately without moving TV focus.
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.mediaPlayPause);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.mediaPlayPause);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 3500));
+        expect(focusNode.hasFocus, isTrue);
+        final firstLine = currentBubbleText();
+        expect(firstLine, contains('ナス'));
+
+        // 2) Fast-Forward -> cycles costume/prop showcase & speaks a showcase line.
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.mediaFastForward);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.mediaFastForward);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 3500));
+        expect(focusNode.hasFocus, isTrue);
+        final showcaseLine = currentBubbleText();
+        expect(showcaseLine, contains('ナス'));
+        expect(showcaseLine, isNot(equals(firstLine)));
+
+        // 3) Rewind -> replays the last spoken line cleanly from the start.
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.mediaRewind);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.mediaRewind);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 3500));
+        expect(focusNode.hasFocus, isTrue);
+        expect(currentBubbleText(), equals(showcaseLine));
+
+        // 4) When switched away from Home tab, Play/Pause must NOT trigger Nasuka.
+        container.read(tabIndexProvider.notifier).select(AppTabs.epg);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 9));
+        expect(
+          find.descendant(
+            of: find.byType(HomeAssistantOverlay),
+            matching: find.byType(RichText),
+          ),
+          findsNothing,
+        );
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.mediaPlayPause);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.mediaPlayPause);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 600));
+        expect(
+          find.descendant(
+            of: find.byType(HomeAssistantOverlay),
+            matching: find.byType(RichText),
+          ),
+          findsNothing,
+        );
+
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
   });
 }
 

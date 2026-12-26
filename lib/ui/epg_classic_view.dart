@@ -7,7 +7,9 @@ library;
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -20,6 +22,7 @@ import 'app_shell.dart';
 import 'app_typography.dart';
 import 'channel_badge.dart';
 import 'epg_genre.dart';
+import 'epg_header_layout.dart';
 import 'epg_screen.dart';
 import 'epg_search_screen.dart';
 import 'epg_subchannel_visibility.dart';
@@ -32,7 +35,6 @@ import 'widgets.dart';
 
 const double _classicPxPerMinute = 2.4;
 const double _classicRulerWidth = 40;
-const double _classicHeaderHeight = 54;
 
 class _ClassicChannelSnapPhysics extends ScrollPhysics {
   const _ClassicChannelSnapPhysics({required this.channelWidth, super.parent});
@@ -106,6 +108,12 @@ class _ClassicEpgGridScrollBehavior extends MaterialScrollBehavior {
 
   @override
   Set<PointerDeviceKind> get dragDevices => const <PointerDeviceKind>{};
+
+  @override
+  Set<LogicalKeyboardKey> get pointerAxisModifiers =>
+      defaultTargetPlatform == TargetPlatform.macOS
+          ? const <LogicalKeyboardKey>{}
+          : super.pointerAxisModifiers;
 }
 
 class _ClassicGuideGridScroll extends StatefulWidget {
@@ -131,10 +139,16 @@ class _ClassicGuideGridScroll extends StatefulWidget {
 }
 
 class _ClassicGuideGridScrollState extends State<_ClassicGuideGridScroll> {
+  static const double _trackpadPinchThreshold = 0.001;
+
   Drag? _horizontalDrag;
   Drag? _verticalDrag;
   bool _pinching = false;
   double _pinchStartZoom = 1.0;
+  PointerDeviceKind? _activeKind;
+  Timer? _horizontalWheelSnapTimer;
+  double? _horizontalWheelStartPixels;
+  double _horizontalWheelDirection = 0.0;
 
   ScrollPosition? get _horizontalPosition =>
       widget.gridController.hasClients ? widget.gridController.position : null;
@@ -144,6 +158,7 @@ class _ClassicGuideGridScrollState extends State<_ClassicGuideGridScroll> {
 
   @override
   void dispose() {
+    _horizontalWheelSnapTimer?.cancel();
     _horizontalDrag?.cancel();
     _verticalDrag?.cancel();
     super.dispose();
@@ -152,10 +167,17 @@ class _ClassicGuideGridScrollState extends State<_ClassicGuideGridScroll> {
   void _disposeHorizontalDrag() => _horizontalDrag = null;
   void _disposeVerticalDrag() => _verticalDrag = null;
 
-  void _startDrags(Offset globalPosition, Offset localPosition) {
+  void _startDrags(
+    Offset globalPosition,
+    Offset localPosition, {
+    Duration? sourceTimeStamp,
+    PointerDeviceKind? kind,
+  }) {
     final details = DragStartDetails(
+      sourceTimeStamp: sourceTimeStamp,
       globalPosition: globalPosition,
       localPosition: localPosition,
+      kind: kind,
     );
     final horizontal = _horizontalPosition;
     if (horizontal != null && _horizontalDrag == null) {
@@ -175,18 +197,31 @@ class _ClassicGuideGridScrollState extends State<_ClassicGuideGridScroll> {
   }
 
   void _handleScaleStart(ScaleStartDetails details) {
-    if (details.pointerCount >= 2) {
+    _horizontalWheelSnapTimer?.cancel();
+    _horizontalWheelStartPixels = null;
+    _activeKind = details.kind;
+    final isTrackpad = details.kind == PointerDeviceKind.trackpad;
+    if (!isTrackpad && details.pointerCount >= 2) {
       _pinching = true;
       _pinchStartZoom = widget.zoomScale;
       _cancelDrags();
       return;
     }
     _pinching = false;
-    _startDrags(details.focalPoint, details.localFocalPoint);
+    _startDrags(
+      details.focalPoint,
+      details.localFocalPoint,
+      sourceTimeStamp: details.sourceTimeStamp,
+      kind: details.kind,
+    );
   }
 
   void _handleScaleUpdate(ScaleUpdateDetails details) {
-    if (details.pointerCount >= 2 || (_pinching && details.scale != 1.0)) {
+    final isTrackpad = _activeKind == PointerDeviceKind.trackpad;
+    final isTrackpadPinch =
+        isTrackpad && (details.scale - 1.0).abs() > _trackpadPinchThreshold;
+    final isMultiTouchPinch = !isTrackpad && details.pointerCount >= 2;
+    if (isMultiTouchPinch || isTrackpadPinch || (_pinching && details.scale != 1.0)) {
       if (!_pinching) {
         _pinching = true;
         _pinchStartZoom = widget.zoomScale;
@@ -200,7 +235,12 @@ class _ClassicGuideGridScrollState extends State<_ClassicGuideGridScroll> {
     }
     if (_pinching) return;
     if (_horizontalDrag == null && _verticalDrag == null) {
-      _startDrags(details.focalPoint, details.localFocalPoint);
+      _startDrags(
+        details.focalPoint,
+        details.localFocalPoint,
+        sourceTimeStamp: details.sourceTimeStamp,
+        kind: _activeKind,
+      );
     }
     final d = details.focalPointDelta;
     _horizontalDrag?.update(
@@ -224,6 +264,7 @@ class _ClassicGuideGridScrollState extends State<_ClassicGuideGridScroll> {
   }
 
   void _handleScaleEnd(ScaleEndDetails details) {
+    _activeKind = null;
     if (_pinching) {
       _pinching = false;
       return;
@@ -241,6 +282,86 @@ class _ClassicGuideGridScrollState extends State<_ClassicGuideGridScroll> {
         primaryVelocity: velocity.dy,
       ),
     );
+  }
+
+  void _applyHorizontalWheelDelta(double dx) {
+    final horizontal = _horizontalPosition;
+    if (horizontal == null || !horizontal.hasPixels) return;
+    _horizontalWheelStartPixels ??= horizontal.pixels;
+    _horizontalWheelDirection = dx.sign;
+    final next = (horizontal.pixels + dx)
+        .clamp(horizontal.minScrollExtent, horizontal.maxScrollExtent)
+        .toDouble();
+    if (next != horizontal.pixels) {
+      horizontal.jumpTo(next);
+    }
+    _horizontalWheelSnapTimer?.cancel();
+    _horizontalWheelSnapTimer = Timer(const Duration(milliseconds: 140), () {
+      if (!mounted) return;
+      final pos = _horizontalPosition;
+      final startPixels = _horizontalWheelStartPixels;
+      final dir = _horizontalWheelDirection;
+      _horizontalWheelStartPixels = null;
+      _horizontalWheelDirection = 0.0;
+      if (pos == null || !pos.hasPixels || widget.channelWidth <= 0) return;
+      final cw = widget.channelWidth;
+      double target = resolveEpgSnapTarget(
+        pixels: pos.pixels,
+        channelWidth: cw,
+        minScrollExtent: pos.minScrollExtent,
+        maxScrollExtent: pos.maxScrollExtent,
+      );
+      if (startPixels != null && dir != 0.0) {
+        final startCol = (startPixels / cw).round();
+        final moved = pos.pixels - startPixels;
+        if (moved.abs() >= 12.0 &&
+            moved.abs() < cw * 0.5 &&
+            moved.sign == dir) {
+          target = ((startCol + dir.sign) * cw)
+              .clamp(pos.minScrollExtent, pos.maxScrollExtent)
+              .toDouble();
+        }
+      }
+      if ((pos.pixels - target).abs() > 0.5) {
+        unawaited(
+          widget.gridController.animateTo(
+            target,
+            duration: const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+          ),
+        );
+      }
+    });
+  }
+
+  void _handleInnerPointerSignal(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent) return;
+    final isShiftFlip =
+        defaultTargetPlatform != TargetPlatform.macOS &&
+        HardwareKeyboard.instance.isShiftPressed;
+    final double effDx;
+    final double effDy;
+    if (isShiftFlip &&
+        event.scrollDelta.dx == 0.0 &&
+        event.scrollDelta.dy != 0.0) {
+      effDx = event.scrollDelta.dy;
+      effDy = 0.0;
+    } else {
+      effDx = event.scrollDelta.dx;
+      effDy = event.scrollDelta.dy;
+    }
+    if (effDx == 0.0) return;
+    if (effDy == 0.0) {
+      // Claim the pure horizontal scroll before the outer horizontal
+      // SingleChildScrollView runs pointerScroll + goBallistic(0.0) snap-back.
+      GestureBinding.instance.pointerSignalResolver.register(event, (e) {
+        _applyHorizontalWheelDelta(effDx);
+      });
+    } else {
+      // 2D wheel (Magic Mouse): inner vertical Scrollable claims dy; also
+      // forward dx so diagonal scrolling moves both axes smoothly.
+      _applyHorizontalWheelDelta(effDx);
+    }
   }
 
   @override
@@ -267,6 +388,8 @@ class _ClassicGuideGridScrollState extends State<_ClassicGuideGridScroll> {
                     PointerDeviceKind.trackpad,
                     PointerDeviceKind.unknown,
                   },
+                  allowedButtonsFilter: (int buttons) =>
+                      buttons == kPrimaryButton,
                 ),
                 (ScaleGestureRecognizer instance) {
                   instance
@@ -288,7 +411,10 @@ class _ClassicGuideGridScrollState extends State<_ClassicGuideGridScroll> {
             physics: _ClassicChannelSnapPhysics(
               channelWidth: widget.channelWidth,
             ),
-            child: widget.child,
+            child: Listener(
+              onPointerSignal: _handleInnerPointerSignal,
+              child: widget.child,
+            ),
           ),
         ),
       ),
@@ -320,6 +446,8 @@ class _EpgClassicViewState extends ConsumerState<EpgClassicView>
   final GlobalKey _gridViewportKey = GlobalKey();
   late final Map<int, bool Function()> _tabBackHandlers;
   bool _syncing = false;
+  final EpgChromeHider _chromeHider = EpgChromeHider();
+  double _lastBodyOffset = 0.0;
   String? _pendingFocusTileKey;
   LiveWatchedChannelTarget? _pendingReturnTarget;
   double _lastChannelWidth = 180.0;
@@ -334,6 +462,7 @@ class _EpgClassicViewState extends ConsumerState<EpgClassicView>
     WidgetsBinding.instance.addObserver(this);
     _link(_rulerController, _bodyController);
     _link(_bodyController, _rulerController);
+    _bodyController.addListener(_trackChromeHiding);
     _tabBackHandlers = ref.read(tabBackHandlersProvider);
     _tabBackHandlers[AppTabs.epg] = _handleBackFromGrid;
   }
@@ -347,7 +476,10 @@ class _EpgClassicViewState extends ConsumerState<EpgClassicView>
     final oldBodyOffset =
         _bodyController.hasClients ? _bodyController.offset : 0.0;
     final focalX = localFocalPoint.dx;
-    final focalY = math.max(0.0, localFocalPoint.dy - _classicHeaderHeight);
+    final headerHeight = EpgHeaderLayout.forSize(
+      MediaQuery.sizeOf(context),
+    ).channelHeaderHeight;
+    final focalY = math.max(0.0, localFocalPoint.dy - headerHeight);
     _zoomBadgeTimer?.cancel();
     setState(() {
       _zoomScale = clamped;
@@ -428,6 +560,19 @@ class _EpgClassicViewState extends ConsumerState<EpgClassicView>
     }
   }
 
+  void _trackChromeHiding() {
+    if (!_bodyController.hasClients) return;
+    final position = _bodyController.position;
+    final offset = position.pixels;
+    final delta = offset - _lastBodyOffset;
+    _lastBodyOffset = offset;
+    if (position.userScrollDirection == ScrollDirection.idle) return;
+    final compact = EpgHeaderLayout.forSize(MediaQuery.sizeOf(context)).compact;
+    if (_chromeHider.update(compact: compact, offset: offset, delta: delta)) {
+      setState(() {});
+    }
+  }
+
   void _link(ScrollController from, ScrollController to) {
     from.addListener(() {
       if (_syncing || !to.hasClients) return;
@@ -465,6 +610,7 @@ class _EpgClassicViewState extends ConsumerState<EpgClassicView>
     _topBarFocusNode.dispose();
     _daySelectorFocusNode.dispose();
     _gridFocusNode.dispose();
+    _bodyController.removeListener(_trackChromeHiding);
     _rulerController.dispose();
     _bodyController.dispose();
     _gridController.dispose();
@@ -883,8 +1029,17 @@ class _EpgClassicViewState extends ConsumerState<EpgClassicView>
   static DateTime _jstDayStart(DateTime jstDate) =>
       jstDate.subtract(const Duration(hours: 9));
 
-  Widget _buildBandSelector({required bool showCs}) {
+  Widget _buildBandSelector({required bool showCs, bool compact = false}) {
     return SegmentedButton<int>(
+      style: compact
+          ? const ButtonStyle(
+              visualDensity: VisualDensity.compact,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              padding: WidgetStatePropertyAll(
+                EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+              ),
+            )
+          : null,
       segments: [
         const ButtonSegment<int>(
           value: terrestrialBroadcastingType,
@@ -927,6 +1082,7 @@ class _EpgClassicViewState extends ConsumerState<EpgClassicView>
         ? regs
         : (reg != null ? [reg] : const <RegisteredNasne>[]);
     final showCs = _hasCsChannels(activeRegs);
+    final layout = EpgHeaderLayout.forSize(MediaQuery.sizeOf(context));
     return LayoutBuilder(
       builder: (context, constraints) {
         final inlineBand = constraints.maxWidth >= epgInlineBandBreakpoint;
@@ -943,12 +1099,20 @@ class _EpgClassicViewState extends ConsumerState<EpgClassicView>
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     if (inlineBand) ...[
-                      Center(child: _buildBandSelector(showCs: showCs)),
+                      Center(
+                        child: _buildBandSelector(
+                          showCs: showCs,
+                          compact: layout.compact,
+                        ),
+                      ),
                       const SizedBox(width: 8),
                     ],
                     IconButton(
                       icon: const Icon(Icons.search),
                       tooltip: '番組検索',
+                      visualDensity: layout.compact
+                          ? VisualDensity.compact
+                          : VisualDensity.standard,
                       onPressed: () {
                         final searchReg =
                             _resolveActiveEpgReg(activeRegs, reg) ?? reg;
@@ -962,6 +1126,9 @@ class _EpgClassicViewState extends ConsumerState<EpgClassicView>
                     IconButton(
                       icon: const Icon(Icons.refresh),
                       tooltip: '更新',
+                      visualDensity: layout.compact
+                          ? VisualDensity.compact
+                          : VisualDensity.standard,
                       onPressed: () => unawaited(_refreshEpgBand(activeRegs)),
                     ),
                   ],
@@ -969,30 +1136,32 @@ class _EpgClassicViewState extends ConsumerState<EpgClassicView>
               );
 
         return Scaffold(
-          appBar: AppBar(
-            title: inlineBand && showHint && reg != null && uiMode.isTv
-                ? Row(
-                    children: [
-                      Text('番組表', style: appDisplayHeadingTextStyle()),
-                      const SizedBox(width: 12),
-                      Flexible(
-                        child: Text(
-                          '戻る / メニューで上部へ',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.bodySmall
-                              ?.copyWith(
-                                color: Theme.of(
-                                  context,
-                                ).colorScheme.onSurfaceVariant,
+          appBar: layout.compact
+              ? null
+              : AppBar(
+                  title: inlineBand && showHint && reg != null && uiMode.isTv
+                      ? Row(
+                          children: [
+                            Text('番組表', style: appDisplayHeadingTextStyle()),
+                            const SizedBox(width: 12),
+                            Flexible(
+                              child: Text(
+                                '戻る / メニューで上部へ',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.bodySmall
+                                    ?.copyWith(
+                                      color: Theme.of(
+                                        context,
+                                      ).colorScheme.onSurfaceVariant,
+                                    ),
                               ),
-                        ),
-                      ),
-                    ],
-                  )
-                : Text('番組表', style: appDisplayHeadingTextStyle()),
-            actions: [?actionsRow],
-          ),
+                            ),
+                          ],
+                        )
+                      : Text('番組表', style: appDisplayHeadingTextStyle()),
+                  actions: [?actionsRow],
+                ),
           body: reg == null
               ? NoDeviceView(
                   onRegister: () => ref
@@ -1001,10 +1170,44 @@ class _EpgClassicViewState extends ConsumerState<EpgClassicView>
                 )
               : ScrollConfiguration(
                   behavior: const _ClassicEpgScrollBehavior(),
-                  child: _buildBandGuide(
-                    reg,
-                    showBandRow: !inlineBand,
-                    showCs: showCs,
+                  child: SafeArea(
+                    top: layout.compact,
+                    bottom: false,
+                    left: false,
+                    right: false,
+                    child: Column(
+                      children: [
+                        if (layout.compact)
+                          _CollapsibleChrome(
+                            hidden: _chromeHider.hidden,
+                            child: SizedBox(
+                              height: layout.appBarHeight,
+                              child: Row(
+                                children: [
+                                  const SizedBox(width: 16),
+                                  Expanded(
+                                    child: Text(
+                                      '番組表',
+                                      style: appDisplayHeadingTextStyle(
+                                        const TextStyle(fontSize: 18),
+                                      ),
+                                    ),
+                                  ),
+                                  ?actionsRow,
+                                ],
+                              ),
+                            ),
+                          ),
+                        Expanded(
+                          child: _buildBandGuide(
+                            reg,
+                            layout: layout,
+                            showBandRow: !inlineBand,
+                            showCs: showCs,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
         );
@@ -1014,6 +1217,7 @@ class _EpgClassicViewState extends ConsumerState<EpgClassicView>
 
   Widget _buildBandGuide(
     RegisteredNasne reg, {
+    required EpgHeaderLayout layout,
     required bool showBandRow,
     required bool showCs,
   }) {
@@ -1058,15 +1262,24 @@ class _EpgClassicViewState extends ConsumerState<EpgClassicView>
     return Column(
       children: [
         if (showBandRow)
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            child: Focus(
-              focusNode: _topBarFocusNode,
-              canRequestFocus: false,
-              skipTraversal: true,
-              onKeyEvent: (node, event) =>
-                  _handleTopBarKeyEvent(node, event, inlineBand: false),
-              child: _buildBandSelector(showCs: showCs),
+          _CollapsibleChrome(
+            hidden: layout.compact && _chromeHider.hidden,
+            child: Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: layout.bandVerticalPadding,
+              ),
+              child: Focus(
+                focusNode: _topBarFocusNode,
+                canRequestFocus: false,
+                skipTraversal: true,
+                onKeyEvent: (node, event) =>
+                    _handleTopBarKeyEvent(node, event, inlineBand: false),
+                child: _buildBandSelector(
+                  showCs: showCs,
+                  compact: layout.compact,
+                ),
+              ),
             ),
           ),
         Expanded(
@@ -1101,6 +1314,7 @@ class _EpgClassicViewState extends ConsumerState<EpgClassicView>
                 }
               }
               return _ClassicGuideView(
+                layout: layout,
                 reg: guideReg,
                 guide: visibleGuide,
                 ownedSchedules: ownedSchedules,
@@ -1154,6 +1368,7 @@ class _EpgClassicViewState extends ConsumerState<EpgClassicView>
 
 class _ClassicGuideView extends StatefulWidget {
   const _ClassicGuideView({
+    required this.layout,
     required this.reg,
     required this.guide,
     required this.ownedSchedules,
@@ -1187,6 +1402,7 @@ class _ClassicGuideView extends StatefulWidget {
     this.onPendingFocusClaimed,
   });
 
+  final EpgHeaderLayout layout;
   final RegisteredNasne reg;
   final EpgGuide guide;
   final List<OwnedRecordSchedule> ownedSchedules;
@@ -1233,6 +1449,7 @@ class _ClassicGuideViewState extends State<_ClassicGuideView> {
   double _lastVpW = 0.0;
   double _lastVpH = 0.0;
   double _lastChW = 0.0;
+  bool _didScrollToNow = false;
 
   @override
   void initState() {
@@ -1262,6 +1479,10 @@ class _ClassicGuideViewState extends State<_ClassicGuideView> {
     if (!identical(oldWidget.gridController, widget.gridController)) {
       oldWidget.gridController.removeListener(_handleGridScroll);
       widget.gridController.addListener(_handleGridScroll);
+    }
+    if (!widget.scrolledToNow &&
+        (oldWidget.scrolledToNow || !identical(oldWidget.guide, widget.guide))) {
+      _didScrollToNow = false;
     }
   }
 
@@ -1429,7 +1650,8 @@ class _ClassicGuideViewState extends State<_ClassicGuideView> {
       recordingTitles: widget.recordingTitles,
     );
 
-    if (!widget.scrolledToNow && day == today) {
+    if (!widget.scrolledToNow && !_didScrollToNow && day == today) {
+      _didScrollToNow = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (widget.bodyController.hasClients) {
           final now = DateTime.now();
@@ -1485,6 +1707,7 @@ class _ClassicGuideViewState extends State<_ClassicGuideView> {
     return Column(
       children: [
         _ClassicDaySelector(
+          layout: widget.layout,
           days: days,
           selected: day,
           onSelect: widget.onSelectDay,
@@ -1504,7 +1727,7 @@ class _ClassicGuideViewState extends State<_ClassicGuideView> {
                     width: _classicRulerWidth,
                     child: Column(
                       children: [
-                        const SizedBox(height: _classicHeaderHeight),
+                        SizedBox(height: widget.layout.channelHeaderHeight),
                         Expanded(
                           child: _ClassicTimeRuler(
                             controller: widget.rulerController,
@@ -1575,6 +1798,7 @@ class _ClassicGuideViewState extends State<_ClassicGuideView> {
                                 children: [
                                   RepaintBoundary(
                                     child: _ClassicChannelHeader(
+                                      layout: widget.layout,
                                       services: widget.guide.services,
                                       startCol: startCol,
                                       endCol: endCol,
@@ -1624,7 +1848,7 @@ class _ClassicGuideViewState extends State<_ClassicGuideView> {
               ),
               if (widget.showZoomBadge || isZoomed)
                 Positioned(
-                  top: _classicHeaderHeight + 8,
+                  top: widget.layout.channelHeaderHeight + 8,
                   right: 12,
                   child: Material(
                     color: Colors.black.withValues(alpha: 0.72),
@@ -1673,6 +1897,7 @@ class _ClassicGuideViewState extends State<_ClassicGuideView> {
 
 class _ClassicDaySelector extends StatelessWidget {
   const _ClassicDaySelector({
+    required this.layout,
     required this.days,
     required this.selected,
     required this.onSelect,
@@ -1682,6 +1907,7 @@ class _ClassicDaySelector extends StatelessWidget {
     required this.onEscapeLeftToRail,
   });
 
+  final EpgHeaderLayout layout;
   final List<DateTime> days;
   final DateTime selected;
   final ValueChanged<DateTime> onSelect;
@@ -1759,15 +1985,30 @@ class _ClassicDaySelector extends StatelessWidget {
       skipTraversal: true,
       onKeyEvent: _handleKeyEvent,
       child: SizedBox(
-        height: 48,
+        height: layout.daySelectorHeight,
         child: ListView(
           scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+          padding: EdgeInsets.symmetric(
+            horizontal: 8,
+            vertical: layout.compact ? 2 : 6,
+          ),
           children: [
             for (final day in days)
               Padding(
                 padding: const EdgeInsets.only(right: 6),
                 child: ChoiceChip(
+                  visualDensity: layout.compact
+                      ? VisualDensity.compact
+                      : VisualDensity.standard,
+                  materialTapTargetSize: layout.compact
+                      ? MaterialTapTargetSize.shrinkWrap
+                      : MaterialTapTargetSize.padded,
+                  padding: layout.compact
+                      ? const EdgeInsets.symmetric(horizontal: 6)
+                      : null,
+                  labelStyle: layout.compact
+                      ? const TextStyle(fontSize: 12)
+                      : null,
                   label: Text(
                     day == today
                         ? '今日 ${day.month}/${day.day}'
@@ -1787,6 +2028,7 @@ class _ClassicDaySelector extends StatelessWidget {
 
 class _ClassicChannelHeader extends StatelessWidget {
   const _ClassicChannelHeader({
+    required this.layout,
     required this.services,
     required this.startCol,
     required this.endCol,
@@ -1795,6 +2037,7 @@ class _ClassicChannelHeader extends StatelessWidget {
     required this.metrics,
   });
 
+  final EpgHeaderLayout layout;
   final List<EpgServiceGuide> services;
   final int startCol;
   final int endCol;
@@ -1805,14 +2048,14 @@ class _ClassicChannelHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final compact = metrics.compactHeader;
+    final compact = metrics.compactHeader || layout.compact;
     final logoW = compact ? 28.0 : 38.0;
-    final logoH = compact ? 16.0 : 22.0;
+    final logoH = math.min(compact ? 16.0 : 22.0, layout.channelLogoHeight);
     final leftPad = startCol * channelWidth;
     final rightPad = math.max(0, services.length - endCol) * channelWidth;
 
     return SizedBox(
-      height: _classicHeaderHeight,
+      height: layout.channelHeaderHeight,
       child: Row(
         children: [
           if (leftPad > 0) SizedBox(width: leftPad),
@@ -1881,6 +2124,26 @@ class _ClassicChannelHeader extends StatelessWidget {
   }
 }
 
+class _CollapsibleChrome extends StatelessWidget {
+  const _CollapsibleChrome({required this.hidden, required this.child});
+
+  final bool hidden;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRect(
+      child: AnimatedAlign(
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOut,
+        alignment: Alignment.topCenter,
+        heightFactor: hidden ? 0.0 : 1.0,
+        child: IgnorePointer(ignoring: hidden, child: child),
+      ),
+    );
+  }
+}
+
 class _ClassicTimeRuler extends StatelessWidget {
   const _ClassicTimeRuler({
     required this.controller,
@@ -1902,6 +2165,7 @@ class _ClassicTimeRuler extends StatelessWidget {
     return SingleChildScrollView(
       controller: controller,
       physics: const NeverScrollableScrollPhysics(),
+      padding: EdgeInsets.only(bottom: MediaQuery.paddingOf(context).bottom),
       child: SizedBox(
         height: 24 * 60 * pxPerMinute,
         child: Stack(
@@ -1955,9 +2219,11 @@ OwnedRecordSchedule? _findClassicMatchingOwnedInService(
       continue;
     }
     final eid = parseScheduleEventId(s.desiredMatchingId);
+    if (eid == weeklyTargetNotFoundEventId) continue;
     if (eid != null &&
         eid == event.eventId &&
-        s.start.difference(event.start).abs() <= const Duration(hours: 6)) {
+        s.start.isBefore(event.end) &&
+        event.start.isBefore(s.end)) {
       return o;
     }
   }
@@ -1967,7 +2233,10 @@ OwnedRecordSchedule? _findClassicMatchingOwnedInService(
         s.channel.serviceId != channel.serviceId) {
       continue;
     }
-    if (parseScheduleEventId(s.desiredMatchingId) != null) continue;
+    if (parseScheduleEventId(s.desiredMatchingId) ==
+        weeklyTargetNotFoundEventId) {
+      continue;
+    }
     final exactMatch =
         s.start.difference(event.start).abs() <= const Duration(minutes: 2) &&
         s.end.difference(event.end).abs() <= const Duration(minutes: 2);
@@ -2037,6 +2306,7 @@ class _ClassicDayGrid extends StatelessWidget {
     final scrollChild = SingleChildScrollView(
       physics: onRefresh != null ? const AlwaysScrollableScrollPhysics() : null,
       controller: controller,
+      padding: EdgeInsets.only(bottom: MediaQuery.paddingOf(context).bottom),
       child: SizedBox(
         height: dayHeight,
         child: Stack(
@@ -2283,12 +2553,19 @@ class _ClassicEventTileState extends State<_ClassicEventTile> {
     final isVeryShort = height < m.titleFontSize * 1.55;
     final hideContent = widget.suppressed && !useReservedFill;
 
+    final isPaid = isPaidBroadcastEvent(
+      event,
+      channel: widget.channel,
+      parsed: parsedTitle,
+    );
+
     Widget buildTitleWidget(int maxLines, {bool compact = false}) {
       if (parsedTitle == null) return const SizedBox.shrink();
       final effectiveTitleStyle = compact
           ? titleStyle.copyWith(fontSize: compactFontSize, height: 1.1)
           : titleStyle;
-      if (parsedTitle.inlineBadges.isEmpty &&
+      if (!isPaid &&
+          parsedTitle.inlineBadges.isEmpty &&
           parsedTitle.attributeBadges.isEmpty) {
         return Text(
           parsedTitle.cleanTitle,
@@ -2301,6 +2578,18 @@ class _ClassicEventTileState extends State<_ClassicEventTile> {
         TextSpan(
           style: effectiveTitleStyle,
           children: [
+            if (isPaid)
+              WidgetSpan(
+                alignment: PlaceholderAlignment.middle,
+                child: Padding(
+                  padding: EdgeInsets.only(right: 2.5 * m.badgeScale),
+                  child: EpgPaidBroadcastBadge(
+                    inverted: useReservedFill,
+                    compact: compact,
+                    badgeScale: m.badgeScale,
+                  ),
+                ),
+              ),
             for (final kind in parsedTitle.inlineBadges)
               WidgetSpan(
                 alignment: PlaceholderAlignment.middle,

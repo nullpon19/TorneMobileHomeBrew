@@ -19,6 +19,140 @@ Color torneEpgHourColor(int hourJst) {
   };
 }
 
+/// High-contrast 3-hour-step 8-color palette dedicated to EPG minute boxes so
+/// white condensed digits remain crisp and vivid against every time band.
+Color epgMinuteBoxColor(int hourJst) {
+  final h = ((hourJst % 24) + 24) % 24;
+  return switch (h ~/ 3) {
+    0 => const Color(0xFF1F7508), // 0..2 deep vivid green
+    1 => const Color(0xFF1B7D86), // 3..5 rich deep teal
+    2 => const Color(0xFF0098DA), // 6..8 vivid high-contrast cyan
+    3 => const Color(0xFF3BA308), // 9..11 crisp vivid green
+    4 => const Color(0xFFE86A00), // 12..14 deep vivid orange
+    5 => const Color(0xFFF42A04), // 15..17 vibrant vermilion red
+    6 => const Color(0xFF4A24BA), // 18..20 deep royal indigo
+    _ => const Color(0xFF8E0072), // 21..23 deep vivid magenta
+  };
+}
+
+/// 3-hour-step horizontal glossy gradient for the left/right EPG hour rulers.
+/// Outer screen edge is deeper/darker; inner grid edge is brighter/luminous.
+LinearGradient epgHourRulerGradient(int hourJst, {required bool isLeft}) {
+  final h = ((hourJst % 24) + 24) % 24;
+  final colors = switch (h ~/ 3) {
+    0 => const [
+      Color(0xFF2B6926),
+      Color(0xFF256B0C),
+      Color(0xFF3D8D0F),
+      Color(0xFF53B61E),
+      Color(0xFF64C82C),
+    ], // 0..2
+    1 => const [
+      Color(0xFF2D6E70),
+      Color(0xFF368184),
+      Color(0xFF4D9898),
+      Color(0xFF6BB5B5),
+      Color(0xFF8CD2D2),
+    ], // 3..5
+    2 => const [
+      Color(0xFF2D9FE6),
+      Color(0xFF1FAFE3),
+      Color(0xFF3BD5F1),
+      Color(0xFF6AEDF5),
+      Color(0xFF95EFF8),
+    ], // 6..8
+    3 => const [
+      Color(0xFF38C344),
+      Color(0xFF47CD2E),
+      Color(0xFF7CEC2E),
+      Color(0xFFA9F942),
+      Color(0xFFC7F76F),
+    ], // 9..11
+    4 => const [
+      Color(0xFFE0782F),
+      Color(0xFFE6802B),
+      Color(0xFFFEAA38),
+      Color(0xFFFFDC50),
+      Color(0xFFFCEB79),
+    ], // 12..14
+    5 => const [
+      Color(0xFFC4403E),
+      Color(0xFFD43D22),
+      Color(0xFFF96324),
+      Color(0xFFFE983C),
+      Color(0xFFFFB14F),
+    ], // 15..17
+    6 => const [
+      Color(0xFF5A45B6),
+      Color(0xFF4A36C2),
+      Color(0xFF564EE7),
+      Color(0xFF6D82FA),
+      Color(0xFF809DFE),
+    ], // 18..20
+    _ => const [
+      Color(0xFF901D75),
+      Color(0xFF8B0477),
+      Color(0xFFA115A4),
+      Color(0xFFBF50E4),
+      Color(0xFFCE6CF8),
+    ], // 21..23
+  };
+  return LinearGradient(
+    begin: isLeft ? Alignment.centerLeft : Alignment.centerRight,
+    end: isLeft ? Alignment.centerRight : Alignment.centerLeft,
+    stops: const [0.0, 0.25, 0.55, 0.85, 1.0],
+    colors: colors,
+  );
+}
+
+/// Returns the JST hour (0..23) of the latest time band covered by a programme.
+/// Uses `end - 1s` when `end > start` so exact hour boundaries (e.g. 17:00-18:00)
+/// stay in the ending hour band (15..17) while cross-band programmes
+/// (e.g. 16:30-23:10 -> 23:09:59, 23:30-00:30 -> 00:29:59) adopt the latest band.
+int epgReservedBandHourJst(DateTime start, DateTime end) {
+  final sample = end.isAfter(start)
+      ? end.subtract(const Duration(seconds: 1))
+      : start;
+  return sample.toUtc().add(const Duration(hours: 9)).hour;
+}
+
+/// Vertical rich gradient for reserved programme cells in the target 3-hour band.
+LinearGradient epgReservedHourGradient(int hourJst, {bool isDark = false}) {
+  final h = ((hourJst % 24) + 24) % 24;
+  final colors = switch (h ~/ 3) {
+    0 => isDark
+        ? const [Color(0xFF337C16), Color(0xFF26620F), Color(0xFF1A4709)]
+        : const [Color(0xFF3D961A), Color(0xFF2E7611), Color(0xFF1F540A)],
+    1 => isDark
+        ? const [Color(0xFF408585), Color(0xFF306969), Color(0xFF224D4D)]
+        : const [Color(0xFF4FA2A2), Color(0xFF3C8282), Color(0xFF295F5F)],
+    2 => isDark
+        ? const [Color(0xFF2396B8), Color(0xFF187796), Color(0xFF105872)]
+        : const [Color(0xFF2DB4DA), Color(0xFF1F92B5), Color(0xFF146E8C)],
+    3 => isDark
+        ? const [Color(0xFF4FA31B), Color(0xFF3D8213), Color(0xFF2B610C)]
+        : const [Color(0xFF5DC020), Color(0xFF479D15), Color(0xFF33780D)],
+    4 => isDark
+        ? const [Color(0xFFC9731E), Color(0xFFA85911), Color(0xFF854209)]
+        : const [Color(0xFFE68924), Color(0xFFC96C14), Color(0xFFA3500A)],
+    5 => isDark
+        ? const [Color(0xFFC9441A), Color(0xFFA8300F), Color(0xFF852008)]
+        : const [Color(0xFFEA5322), Color(0xFFCC3B13), Color(0xFFA1270A)],
+    6 => isDark
+        ? const [Color(0xFF4A3CC4), Color(0xFF392CA2), Color(0xFF281E7D)]
+        : const [Color(0xFF5747E0), Color(0xFF4334C0), Color(0xFF2F2296)],
+    _ => isDark
+        ? const [Color(0xFF9E1174), Color(0xFF7E0A5E), Color(0xFF5E0347)]
+        : const [Color(0xFFB41385), Color(0xFF920C6F), Color(0xFF700356)],
+  };
+  return LinearGradient(
+    begin: Alignment.topCenter,
+    end: Alignment.bottomCenter,
+    stops: const [0.0, 0.52, 1.0],
+    colors: colors,
+  );
+}
+
 /// Immutable design-token bundle for light and dark torne surfaces.
 @immutable
 class TornePalette {
@@ -71,8 +205,17 @@ class TornePalette {
     required this.epgCellBorder,
     required this.epgPastBg,
     required this.epgPastText,
+    required this.epgPastMinuteBg,
     required this.epgDramaBg,
+    required this.epgDramaGradient,
+    required this.epgMovieBg,
+    required this.epgMovieGradient,
     required this.epgAnimeBg,
+    required this.epgAnimeGradient,
+    required this.epgGutterBase,
+    required this.epgReservedCreamGradient,
+    required this.epgNowLineColor,
+    required this.epgOrangeBadgeColor,
     required this.epgReservedGradient,
     required this.epgRecBarColor,
     required this.epgAttrBorder,
@@ -139,8 +282,17 @@ class TornePalette {
   final Color epgCellBorder;
   final Color epgPastBg;
   final Color epgPastText;
+  final Color epgPastMinuteBg;
   final Color epgDramaBg;
+  final LinearGradient epgDramaGradient;
+  final Color epgMovieBg;
+  final LinearGradient epgMovieGradient;
   final Color epgAnimeBg;
+  final LinearGradient epgAnimeGradient;
+  final Color epgGutterBase;
+  final LinearGradient epgReservedCreamGradient;
+  final Color epgNowLineColor;
+  final Color epgOrangeBadgeColor;
   final LinearGradient epgReservedGradient;
   final Color epgRecBarColor;
   final Color epgAttrBorder;
@@ -362,10 +514,39 @@ class TornePalette {
     focusAmber: Colors.amber,
     epgCellBg: Color(0xFFFFFFFF),
     epgCellBorder: Color(0xFFD7D9DF),
-    epgPastBg: Color(0xFFEDEDED),
-    epgPastText: Color(0xFF9A9CA2),
-    epgDramaBg: Color(0xFFC6F2FB),
-    epgAnimeBg: Color(0xFFFBCFEA),
+    epgPastBg: Color(0xFFF3F3F5),
+    epgPastText: Color(0xFFA6A8AE),
+    epgPastMinuteBg: Color(0xFFC2C4C8),
+    epgDramaBg: Color(0xFFB0ECF9),
+    epgDramaGradient: LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      stops: [0.0, 0.5, 1.0],
+      colors: [Color(0xFF9FE8F7), Color(0xFFB0ECF9), Color(0xFFC6F2FC)],
+    ),
+    epgMovieBg: Color(0xFFB0F8CB),
+    epgMovieGradient: LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      stops: [0.0, 0.5, 1.0],
+      colors: [Color(0xFFA1F5C0), Color(0xFFB0F8CB), Color(0xFFC6FCD9)],
+    ),
+    epgAnimeBg: Color(0xFFFFD1EC),
+    epgAnimeGradient: LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      stops: [0.0, 0.5, 1.0],
+      colors: [Color(0xFFFFC5E5), Color(0xFFFFD1EC), Color(0xFFFFDCF0)],
+    ),
+    epgGutterBase: Color(0xFFF3F3F5),
+    epgReservedCreamGradient: LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      stops: [0.0, 0.5, 1.0],
+      colors: [Color(0xFFFFEEB8), Color(0xFFFFE4B7), Color(0xFFFEDAB8)],
+    ),
+    epgNowLineColor: Color(0xFFD63B3B),
+    epgOrangeBadgeColor: Color(0xFFED8F27),
     epgReservedGradient: LinearGradient(
       begin: Alignment.topCenter,
       end: Alignment.bottomCenter,
@@ -557,15 +738,44 @@ class TornePalette {
     focusAmber: Colors.amberAccent,
     epgCellBg: Color(0xFF181A20),
     epgCellBorder: Color(0xFF2B2F3A),
-    epgPastBg: Color(0xFF22252D),
-    epgPastText: Color(0xFF6F7582),
+    epgPastBg: Color(0xFF252932),
+    epgPastText: Color(0xFF7B818E),
+    epgPastMinuteBg: Color(0xFF474C58),
     epgDramaBg: Color(0xFF1B3440),
+    epgDramaGradient: LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      stops: [0.0, 0.5, 1.0],
+      colors: [Color(0xFF1E3E4C), Color(0xFF18323E), Color(0xFF132731)],
+    ),
+    epgMovieBg: Color(0xFF173826),
+    epgMovieGradient: LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      stops: [0.0, 0.5, 1.0],
+      colors: [Color(0xFF1A402B), Color(0xFF143221), Color(0xFF0F2619)],
+    ),
     epgAnimeBg: Color(0xFF382235),
+    epgAnimeGradient: LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      stops: [0.0, 0.5, 1.0],
+      colors: [Color(0xFF47243F), Color(0xFF3A1D34), Color(0xFF2E1629)],
+    ),
+    epgGutterBase: Color(0xFF151820),
+    epgReservedCreamGradient: LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      stops: [0.0, 0.5, 1.0],
+      colors: [Color(0xFF4B4024), Color(0xFF433620), Color(0xFF3A2C1B)],
+    ),
+    epgNowLineColor: Color(0xFFEF5350),
+    epgOrangeBadgeColor: Color(0xFFF5A23E),
     epgReservedGradient: LinearGradient(
       begin: Alignment.topCenter,
       end: Alignment.bottomCenter,
       stops: [0.0, 0.55, 1.0],
-      colors: [Color(0xFFE58A10), Color(0xFFD47206), Color(0xFFBE5E00)],
+      colors: [Color(0xFFFFA818), Color(0xFFF58A08), Color(0xFFEB7500)],
     ),
     epgRecBarColor: Color(0xFFEF4444),
     epgAttrBorder: Color(0xFF6E7482),

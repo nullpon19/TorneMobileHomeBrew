@@ -5,8 +5,9 @@
 library;
 
 import 'dart:async';
-import 'dart:typed_data';
+import 'dart:math' as math;
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -16,6 +17,7 @@ import '../app/state.dart';
 import '../core/core.dart';
 import 'app_typography.dart';
 import 'channel_badge.dart';
+import 'epg_genre.dart';
 import 'epg_screen.dart';
 import 'epg_search.dart';
 import 'epg_search_classic_view.dart';
@@ -142,11 +144,16 @@ class _EpgSearchScreenState extends ConsumerState<EpgSearchScreen> {
     final genre = genreValues.contains(_genreLevel1) ? _genreLevel1 : null;
     final searched = _appliedQuery.trim().isNotEmpty || genre != null;
     final hits = searched
-        ? index.search(query: _appliedQuery, genreLevel1: genre)
+        ? index.search(
+            now: DateTime.now(),
+            query: _appliedQuery,
+            genreLevel1: genre,
+          )
         : const <EpgSearchHit>[];
 
     final topInset = MediaQuery.paddingOf(context).top;
-    final headerTotalH = topInset + 118.0;
+    final bottomInset = MediaQuery.paddingOf(context).bottom;
+    final headerTotalH = topInset + 109.0;
     final stripText = searched
         ? '${hits.length}件ヒット（地上・BS・CS）'
         : '地上・BS・CS 横断検索';
@@ -154,208 +161,240 @@ class _EpgSearchScreenState extends ConsumerState<EpgSearchScreen> {
     return Scaffold(
       body: DecoratedBox(
         decoration: BoxDecoration(gradient: p.canvasGradient),
-        child: Stack(
-          children: [
-            Positioned.fill(
-              child: _buildResults(
-                p: p,
-                topPadding: headerTotalH + 6,
-                terrestrialAsync: terrestrialAsync,
-                bsAsync: bsAsync,
-                csAsync: csAsync,
-                guides: guides,
-                searched: searched,
-                hits: hits,
+        child: FocusTraversalGroup(
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: _buildResults(
+                  p: p,
+                  topPadding: headerTotalH + 6,
+                  terrestrialAsync: terrestrialAsync,
+                  bsAsync: bsAsync,
+                  csAsync: csAsync,
+                  guides: guides,
+                  searched: searched,
+                  hits: hits,
+                ),
               ),
-            ),
 
-            // Translucent 3-band overlaid header
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              child: TorneHeaderDropEntrance(
-                child: Stack(
-                  clipBehavior: Clip.none,
+              // Translucent 3-band overlaid header (44px top + 22px count strip + 43px search bar)
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                  Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Container(
-                        height: topInset + 50,
-                        padding: EdgeInsets.only(
-                          top: topInset,
-                          left: 72,
-                          right: 8,
-                        ),
-                        decoration: BoxDecoration(
-                          gradient: p.chromeTopGradient,
-                          border: Border(
-                            bottom: BorderSide(
-                              color: p.isDark
-                                  ? Colors.black.withValues(alpha: 0.45)
-                                  : Colors.white.withValues(alpha: 0.6),
-                            ),
-                          ),
-                        ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Center(
-                                child: Text(
-                                  '番組検索',
-                                  style: appDisplayHeadingTextStyle(
-                                    TextStyle(
-                                      fontSize: 14,
-                                      color: p.textPrimary,
+                    TorneHeaderDropEntrance(
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Container(
+                                height: topInset + 44,
+                                padding: EdgeInsets.only(
+                                  top: topInset,
+                                  left: 72,
+                                  right: 8,
+                                ),
+                                decoration: BoxDecoration(
+                                  gradient: p.chromeTopGradient,
+                                  border: Border(
+                                    bottom: BorderSide(
+                                      color: p.isDark
+                                          ? Colors.black.withValues(alpha: 0.45)
+                                          : Colors.white.withValues(alpha: 0.6),
                                     ),
                                   ),
                                 ),
-                              ),
-                            ),
-                            TextButton(
-                              onPressed: _resetAll,
-                              style: TextButton.styleFrom(
-                                visualDensity: VisualDensity.compact,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                ),
-                              ),
-                              child: Text(
-                                'クリア',
-                                style: appGothicTextStyle(
-                                  TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700,
-                                    color: p.textSecondary,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      Container(
-                        height: 22,
-                        decoration: BoxDecoration(gradient: p.countStripGradient),
-                        alignment: Alignment.center,
-                        child: Text(
-                          stripText,
-                          style: appCountTextStyle(
-                            TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w700,
-                              color: p.textCountStrip,
-                            ),
-                          ),
-                        ),
-                      ),
-                      Container(
-                        height: 46,
-                        padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
-                        decoration: BoxDecoration(gradient: p.searchStripGradient),
-                        child: Row(
-                          children: [
-                            Icon(Icons.search_rounded, size: 20, color: p.textMuted),
-                            const SizedBox(width: 6),
-                            Expanded(
-                              child: Torne3DBox(
-                                height: 32,
-                                borderRadius: 6,
-                                innerRadius: 4,
-                                padding: const EdgeInsets.symmetric(horizontal: 10),
                                 child: Row(
                                   children: [
                                     Expanded(
-                                      child: uiMode.isTv
-                                          ? FireTvTextInputField(
-                                              controller: _queryController,
-                                              hintText: '番組名・内容・出演者など',
-                                              dialogTitle: 'キーワードを入力',
-                                              showClearButton: false,
-                                              autofocus: true,
-                                              frameless: true,
-                                              onChanged: (v) => v.isEmpty
-                                                  ? _clearQuery()
-                                                  : _onQueryChanged(v),
-                                            )
-                                          : TextField(
-                                              controller: _queryController,
-                                              autofocus: true,
-                                              style: appGothicTextStyle(
-                                                TextStyle(
-                                                  fontSize: 13,
-                                                  color: p.textPrimary,
-                                                ),
-                                              ),
-                                              decoration: InputDecoration(
-                                                hintText: '番組名・内容・出演者など',
-                                                hintStyle: appGothicTextStyle(
-                                                  TextStyle(
-                                                    fontSize: 12.5,
-                                                    color: p.textMuted,
-                                                  ),
-                                                ),
-                                                border: InputBorder.none,
-                                                enabledBorder: InputBorder.none,
-                                                focusedBorder: InputBorder.none,
-                                                isDense: true,
-                                                contentPadding: EdgeInsets.zero,
-                                              ),
-                                              onChanged: (v) => v.isEmpty
-                                                  ? _clearQuery()
-                                                  : _onQueryChanged(v),
+                                      child: Center(
+                                        child: Text(
+                                          '番組検索',
+                                          style: appDisplayHeadingTextStyle(
+                                            TextStyle(
+                                              fontSize: 13.5,
+                                              fontWeight: FontWeight.w700,
+                                              color: p.textPrimary,
                                             ),
-                                    ),
-                                    if (_queryController.text.isNotEmpty)
-                                      GestureDetector(
-                                        behavior: HitTestBehavior.opaque,
-                                        onTap: _clearQuery,
-                                        child: Icon(
-                                          Icons.close_rounded,
-                                          size: 16,
-                                          color: p.textMuted,
+                                          ),
                                         ),
                                       ),
+                                    ),
+                                    _EpgSearchClearHeaderButton(
+                                      onPressed: _resetAll,
+                                    ),
                                   ],
                                 ),
                               ),
+                              Container(
+                                height: 22,
+                                decoration: BoxDecoration(
+                                  gradient: p.countStripGradient,
+                                ),
+                                child: Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    Positioned(
+                                      top: 0,
+                                      left: 0,
+                                      right: 0,
+                                      height: 6,
+                                      child: IgnorePointer(
+                                        child: DecoratedBox(
+                                          decoration: BoxDecoration(
+                                            gradient: LinearGradient(
+                                              begin: Alignment.topCenter,
+                                              end: Alignment.bottomCenter,
+                                              colors: [
+                                                Colors.black.withValues(
+                                                  alpha: 0.32,
+                                                ),
+                                                Colors.transparent,
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    Center(
+                                      child: Text(
+                                        stripText,
+                                        style: appCountTextStyle(
+                                          TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w700,
+                                            color: p.textCountStrip,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+
+                          // 56px tall glossy black back-to-EPG tab hanging over the count strip
+                          Positioned(
+                            top: topInset,
+                            left: 8,
+                            child: TorneDarkTab(
+                              height: 56,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                              ),
+                              tooltip: '番組表へ戻る',
+                              onPressed: () => Navigator.of(context).pop(),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.center,
+                                children: [
+                                  const Text(
+                                    '‹',
+                                    style: TextStyle(fontSize: 14, height: 1.0),
+                                  ),
+                                  const SizedBox(width: 3),
+                                  Text(
+                                    '番組表',
+                                    style: appGothicTextStyle(
+                                      const TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        height: 1.0,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
-                            const SizedBox(width: 6),
-                            Builder(
+                          ),
+                        ],
+                      ),
+                    ),
+                    // 43px search toolbar (separated from drop animation)
+                    Container(
+                      height: 43,
+                      padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+                      decoration: BoxDecoration(
+                        gradient: p.searchStripGradient,
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.search_rounded,
+                            size: 16,
+                            color: p.textMuted,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: TorneSearchInputBar(
+                              controller: _queryController,
+                              committedQuery: _appliedQuery,
+                              isTv: uiMode.isTv,
+                              hintText: '番組名・内容・出演者',
+                              dialogTitle: 'キーワードを入力',
+                              commitOnEnterOnly: false,
+                              onLiveChanged: (v) => v.isEmpty
+                                  ? _clearQuery()
+                                  : _onQueryChanged(v),
+                              onCommit: (v) {
+                                _debounce?.cancel();
+                                setState(() => _appliedQuery = v);
+                              },
+                              onClear: _clearQuery,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(
+                              minWidth: 78,
+                              maxWidth: 116,
+                            ),
+                            child: Builder(
                               builder: (genreBtnCtx) => Torne3DButton(
-                                height: 32,
+                                height: 30,
                                 borderRadius: 6,
                                 innerRadius: 4,
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 10,
                                 ),
                                 onPressed: () async {
-                                  final picked = await showTorneGoldDropdown<int>(
-                                    context: context,
-                                    anchorContext: genreBtnCtx,
-                                    items: [
-                                      const TorneDropdownItem(
-                                        value: -1,
-                                        label: '(すべて)',
-                                      ),
-                                      for (final v in genreValues)
-                                        TorneDropdownItem(
-                                          value: v,
-                                          label: epgSearchGenreLabel(v),
-                                        ),
-                                    ],
-                                    currentValue: genre ?? -1,
-                                  );
+                                  final picked =
+                                      await showTorneGoldDropdown<int>(
+                                        context: context,
+                                        anchorContext: genreBtnCtx,
+                                        items: [
+                                          const TorneDropdownItem(
+                                            value: -1,
+                                            label: '(すべて)',
+                                          ),
+                                          for (final v in genreValues)
+                                            TorneDropdownItem(
+                                              value: v,
+                                              label:
+                                                  torneEpgGenreLabel(v) ??
+                                                  'ジャンル $v',
+                                            ),
+                                        ],
+                                        currentValue: genre ?? -1,
+                                      );
                                   if (picked == null || !mounted) return;
                                   setState(
-                                    () => _genreLevel1 = picked < 0 ? null : picked,
+                                    () =>
+                                        _genreLevel1 = picked < 0 ? null : picked,
                                   );
                                 },
                                 child: Text(
                                   genre != null
-                                      ? epgSearchGenreLabel(genre)
+                                      ? (torneEpgGenreLabel(genre) ??
+                                            'ジャンル $genre')
                                       : 'ジャンル',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
@@ -373,49 +412,27 @@ class _EpgSearchScreenState extends ConsumerState<EpgSearchScreen> {
                                 ),
                               ),
                             ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-
-                  // 56px tall glossy black back-to-EPG tab with vertically centered text
-                  Positioned(
-                    top: topInset,
-                    left: 8,
-                    child: TorneDarkTab(
-                      height: 56,
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      tooltip: '番組表へ戻る',
-                      onPressed: () => Navigator.of(context).pop(),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          const Text(
-                            '‹',
-                            style: TextStyle(fontSize: 14, height: 1.0),
-                          ),
-                          const SizedBox(width: 3),
-                          Text(
-                            '番組表',
-                            style: appGothicTextStyle(
-                              const TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
-                                height: 1.0,
-                              ),
-                            ),
                           ),
                         ],
                       ),
                     ),
-                  ),
-                ],
+                  ],
                 ),
               ),
-            ),
-          ],
+
+              // Bottom-left frosted circular back FAB matching HTML (`‹`)
+              Positioned(
+                left: 16,
+                bottom: bottomInset + 22,
+                child: TorneCloseFab(
+                  icon: Icons.chevron_left_rounded,
+                  iconSize: 28,
+                  tooltip: '番組表へ戻る',
+                  onPressed: () => Navigator.of(context).pop(),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -459,8 +476,7 @@ class _EpgSearchScreenState extends ConsumerState<EpgSearchScreen> {
         child: Padding(
           padding: EdgeInsets.fromLTRB(24, topPadding, 24, 24),
           child: Text(
-            'キーワードを入力するか、ジャンルを選ぶと、'
-            '番組表から番組を探せます。',
+            'キーワードを入力するか、ジャンルを選ぶと番組を検索できます。',
             textAlign: TextAlign.center,
             style: appGothicTextStyle(
               TextStyle(fontSize: 13.5, color: p.textSecondary),
@@ -475,7 +491,7 @@ class _EpgSearchScreenState extends ConsumerState<EpgSearchScreen> {
         child: Padding(
           padding: EdgeInsets.only(top: topPadding),
           child: Text(
-            '見つかりませんでした。',
+            '条件に一致する番組が見つかりませんでした。',
             style: appGothicTextStyle(
               TextStyle(fontSize: 13.5, color: p.textSecondary),
             ),
@@ -508,21 +524,30 @@ class _EpgSearchScreenState extends ConsumerState<EpgSearchScreen> {
           event,
         );
         final isReserved = matched != null;
-        final jstStart = jstWallClock(event.start);
-        final hrColor = torneEpgHourColor(jstStart.hour);
-        final stripeColor = isReserved ? const Color(0xFFF58A08) : hrColor;
-        final minStr = jstStart.minute.toString().padLeft(2, '0');
+        final timeParts = formatTorneEpgDateTimeRangeParts(
+          event.start,
+          event.end,
+        );
         final chLogo = _logoForChannel(hit.channel);
         final chNum = formatChannelNumber3Digit(hit.channel.channelNumber);
         final bandLabel = _bandShortLabel(hit.channel.broadcastingType);
+        final genreLabel = torneEpgGenreLabel(event.genreLevel1);
         final excerpt = (event.shortText?.trim().isNotEmpty == true)
             ? event.shortText!.trim()
             : event.description?.trim();
+        final durMin = math.max(1, event.duration.inMinutes);
+        final unitIdx = matched != null
+            ? (activeRegs.indexWhere((r) => r.host == matched.reg.host) + 1)
+            : 1;
+        final qMode = matched?.schedule.desiredQualityMode ?? 230;
 
         void openDetail() {
           showEpgEventDetail(
             context,
             reg: widget.reg,
+            ref: ref,
+            activeRegs: activeRegs,
+            matchedOwned: matched,
             channel: hit.channel,
             channelName: hit.channelName,
             event: event,
@@ -533,6 +558,11 @@ class _EpgSearchScreenState extends ConsumerState<EpgSearchScreen> {
                 : null,
             channelLogo: chLogo,
             channelNumber: chNum,
+            qualityMode: qMode,
+            nasneUnitNumber: unitIdx > 0 ? unitIdx : 1,
+            sizeLabel: matched != null
+                ? estimateEpgRecordingSizeGb(Duration(minutes: durMin), qMode)
+                : null,
             onWatch: () => openLiveChannelForEpg(
               context,
               ref,
@@ -569,83 +599,177 @@ class _EpgSearchScreenState extends ConsumerState<EpgSearchScreen> {
           onTap: openDetail,
           onLongPress: openDrawer,
           focusColor: p.focusAmber,
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(6),
-            child: Container(
-              decoration: BoxDecoration(
-                gradient: p.cardSingleGradient,
-                borderRadius: BorderRadius.circular(6),
-                boxShadow: p.cardShadows,
-              ),
-              child: IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Container(width: 4, color: stripeColor),
-                    Expanded(
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(8, 6, 10, 6),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Row(
-                              crossAxisAlignment: CrossAxisAlignment.center,
-                              children: [
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(6),
+              boxShadow: p.cardShadows,
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(6),
+              child: Container(
+                padding: const EdgeInsets.all(2.2),
+                decoration: BoxDecoration(
+                  color: p.isDark
+                      ? Colors.white.withValues(alpha: 0.14)
+                      : Colors.white.withValues(alpha: 0.92),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(4),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      gradient: p.cardSingleGradient,
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              if (chLogo != null) ...[
+                                ChannelLogoPlate(
+                                  bytes: chLogo,
+                                  width: 24,
+                                  height: 14,
+                                  darkSurface: p.isDark,
+                                  borderRadius: 2,
+                                ),
+                                const SizedBox(width: 4),
+                              ],
+                              if (chNum != null) ...[
+                                Text(
+                                  chNum,
+                                  style: appChannelNumberTextStyle(
+                                    TextStyle(
+                                      fontSize: 12,
+                                      color: p.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                              ],
+                              Expanded(
+                                child: BroadcastTitleLine(
+                                  rawTitle: event.title ?? '番組情報なし',
+                                  maxLines: 1,
+                                  darkSurface: p.isDark,
+                                  highlightQuery: _appliedQuery,
+                                  torneRedHighlight: true,
+                                  style: appProgramTitleTextStyle(
+                                    TextStyle(
+                                      fontSize: 13,
+                                      color: p.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 5),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 5,
+                                  vertical: 1,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: p.isDark
+                                      ? Colors.white.withValues(alpha: 0.1)
+                                      : Colors.black.withValues(alpha: 0.08),
+                                  borderRadius: BorderRadius.circular(3),
+                                ),
+                                child: Text(
+                                  bandLabel,
+                                  style: appDateTimeTextStyle(
+                                    TextStyle(
+                                      fontSize: 9.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: p.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              if (isReserved) ...[
+                                const SizedBox(width: 4),
                                 Container(
-                                  width: 15,
-                                  height: 15,
-                                  color: hrColor,
-                                  alignment: Alignment.center,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 1,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(999),
+                                    gradient: const LinearGradient(
+                                      begin: Alignment.topCenter,
+                                      end: Alignment.bottomCenter,
+                                      colors: [
+                                        Color(0xFFFFA818),
+                                        Color(0xFFEB7500),
+                                      ],
+                                    ),
+                                  ),
                                   child: Text(
-                                    minStr,
-                                    style: appDateTimeTextStyle(
+                                    '予約中',
+                                    style: appGothicTextStyle(
                                       const TextStyle(
                                         fontSize: 9.5,
                                         fontWeight: FontWeight.w700,
                                         color: Colors.white,
-                                        height: 1.0,
                                       ),
                                     ),
                                   ),
                                 ),
-                                const SizedBox(width: 5),
-                                if (chLogo != null) ...[
-                                  ChannelLogoPlate(
-                                    bytes: chLogo,
-                                    width: 24,
-                                    height: 14,
-                                    darkSurface: p.isDark,
-                                  ),
-                                  const SizedBox(width: 4),
-                                ],
-                                if (chNum != null) ...[
-                                  Text(
-                                    chNum,
-                                    style: appChannelNumberTextStyle(
-                                      TextStyle(
-                                        fontSize: 12,
-                                        color: p.textPrimary,
+                              ],
+                            ],
+                          ),
+                          const SizedBox(height: 3),
+                          Container(
+                            height: 1,
+                            color: p.isDark
+                                ? Colors.white.withValues(alpha: 0.08)
+                                : Colors.black.withValues(alpha: 0.12),
+                          ),
+                          Container(
+                            height: 1,
+                            color: p.isDark
+                                ? Colors.black.withValues(alpha: 0.28)
+                                : Colors.white.withValues(alpha: 0.85),
+                          ),
+                          const SizedBox(height: 2),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text.rich(
+                                  TextSpan(
+                                    children: [
+                                      TextSpan(
+                                        text: timeParts.dateTime,
+                                        style: appDateTimeTextStyle(
+                                          TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w700,
+                                            color: p.textPrimary,
+                                          ),
+                                        ),
                                       ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 4),
-                                ],
-                                Expanded(
-                                  child: BroadcastTitleLine(
-                                    rawTitle: event.title ?? '番組情報なし',
-                                    maxLines: 1,
-                                    darkSurface: p.isDark,
-                                    highlightQuery: _appliedQuery,
-                                    style: appProgramTitleTextStyle(
-                                      TextStyle(
-                                        fontSize: 13,
-                                        color: p.textPrimary,
+                                      TextSpan(
+                                        text:
+                                            '${timeParts.duration} · ${hit.channelName}',
                                       ),
+                                    ],
+                                  ),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: appDateTimeTextStyle(
+                                    TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w400,
+                                      color: p.textSecondary,
                                     ),
                                   ),
                                 ),
-                                const SizedBox(width: 5),
+                              ),
+                              if (genreLabel != null) ...[
+                                const SizedBox(width: 6),
                                 Container(
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 5,
@@ -653,104 +777,165 @@ class _EpgSearchScreenState extends ConsumerState<EpgSearchScreen> {
                                   ),
                                   decoration: BoxDecoration(
                                     color: p.isDark
-                                        ? Colors.white.withValues(alpha: 0.1)
-                                        : Colors.black.withValues(alpha: 0.08),
+                                        ? Colors.white.withValues(alpha: 0.08)
+                                        : Colors.black.withValues(alpha: 0.06),
                                     borderRadius: BorderRadius.circular(3),
                                   ),
                                   child: Text(
-                                    bandLabel,
-                                    style: appDateTimeTextStyle(
+                                    genreLabel,
+                                    style: appGothicTextStyle(
                                       TextStyle(
                                         fontSize: 9.5,
-                                        fontWeight: FontWeight.w700,
+                                        fontWeight: FontWeight.w600,
                                         color: p.textSecondary,
                                       ),
                                     ),
                                   ),
                                 ),
-                                if (isReserved) ...[
-                                  const SizedBox(width: 4),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 6,
-                                      vertical: 1,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(999),
-                                      gradient: const LinearGradient(
-                                        begin: Alignment.topCenter,
-                                        end: Alignment.bottomCenter,
-                                        colors: [
-                                          Color(0xFFFFA818),
-                                          Color(0xFFEB7500),
-                                        ],
-                                      ),
-                                    ),
-                                    child: Text(
-                                      '予約中',
-                                      style: appGothicTextStyle(
-                                        const TextStyle(
-                                          fontSize: 9.5,
-                                          fontWeight: FontWeight.w700,
-                                          color: Colors.white,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ],
                               ],
-                            ),
-                            const SizedBox(height: 3),
-                            Container(
-                              height: 1,
-                              color: p.isDark
-                                  ? Colors.white.withValues(alpha: 0.08)
-                                  : Colors.black.withValues(alpha: 0.12),
-                            ),
-                            Container(
-                              height: 1,
-                              color: p.isDark
-                                  ? Colors.black.withValues(alpha: 0.28)
-                                  : Colors.white.withValues(alpha: 0.85),
-                            ),
+                            ],
+                          ),
+                          if (excerpt != null && excerpt.isNotEmpty) ...[
                             const SizedBox(height: 2),
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    '${formatDateTimeWithWeekdayJst(event.start)} 〜 '
-                                    '${formatTimeJst(event.end)} · ${hit.channelName}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: appDateTimeTextStyle(
-                                      TextStyle(
-                                        fontSize: 11,
-                                        color: p.textSecondary,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            if (excerpt != null && excerpt.isNotEmpty) ...[
-                              const SizedBox(height: 2),
-                              Text(
-                                excerpt,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: appDetailBodyTextStyle(
-                                  TextStyle(
-                                    fontSize: 11,
-                                    color: p.textMuted,
-                                  ),
+                            Text.rich(
+                              _buildRedHighlightedSpan(
+                                text: excerpt,
+                                query: _appliedQuery,
+                                isDark: p.isDark,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: appDetailBodyTextStyle(
+                                TextStyle(
+                                  fontSize: 11,
+                                  color: p.textMuted,
                                 ),
                               ),
-                            ],
+                            ),
                           ],
-                        ),
+                        ],
                       ),
                     ),
-                  ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+TextSpan _buildRedHighlightedSpan({
+  required String text,
+  required String query,
+  required bool isDark,
+}) {
+  final needle = query.trim();
+  if (needle.isEmpty) return TextSpan(text: text);
+  final lowerText = text.toLowerCase();
+  final lowerNeedle = needle.toLowerCase();
+  final spans = <InlineSpan>[];
+  final highlightStyle = TextStyle(
+    color: isDark ? const Color(0xFFF87171) : const Color(0xFFDC2626),
+    fontWeight: FontWeight.w700,
+  );
+  var start = 0;
+  while (true) {
+    final idx = lowerText.indexOf(lowerNeedle, start);
+    if (idx < 0) {
+      if (start < text.length) {
+        spans.add(TextSpan(text: text.substring(start)));
+      }
+      break;
+    }
+    if (idx > start) {
+      spans.add(TextSpan(text: text.substring(start, idx)));
+    }
+    spans.add(
+      TextSpan(
+        text: text.substring(idx, idx + needle.length),
+        style: highlightStyle,
+      ),
+    );
+    start = idx + needle.length;
+  }
+  return TextSpan(children: spans);
+}
+
+class _EpgSearchClearHeaderButton extends StatefulWidget {
+  const _EpgSearchClearHeaderButton({required this.onPressed});
+
+  final VoidCallback onPressed;
+
+  @override
+  State<_EpgSearchClearHeaderButton> createState() =>
+      _EpgSearchClearHeaderButtonState();
+}
+
+class _EpgSearchClearHeaderButtonState
+    extends State<_EpgSearchClearHeaderButton> {
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = TornePalette.of(context);
+    return Builder(
+      builder: (tapCtx) {
+        void activate() {
+          showTorneTapRing(tapCtx, borderRadius: BorderRadius.circular(5));
+          widget.onPressed();
+        }
+
+        return FocusableActionDetector(
+          onShowFocusHighlight: (v) {
+            if (_focused != v) setState(() => _focused = v);
+          },
+          shortcuts: const <ShortcutActivator, Intent>{
+            SingleActivator(LogicalKeyboardKey.select, includeRepeats: false):
+                ActivateIntent(),
+            SingleActivator(LogicalKeyboardKey.enter, includeRepeats: false):
+                ActivateIntent(),
+            SingleActivator(
+              LogicalKeyboardKey.numpadEnter,
+              includeRepeats: false,
+            ): ActivateIntent(),
+            SingleActivator(
+              LogicalKeyboardKey.gameButtonA,
+              includeRepeats: false,
+            ): ActivateIntent(),
+          },
+          actions: <Type, Action<Intent>>{
+            ActivateIntent: CallbackAction<ActivateIntent>(
+              onInvoke: (_) {
+                activate();
+                return null;
+              },
+            ),
+          },
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: activate,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: _focused
+                    ? BoxDecoration(
+                        borderRadius: BorderRadius.circular(5),
+                        border: Border.all(color: p.focusAmber, width: 2.0),
+                      )
+                    : null,
+                child: Text(
+                  'クリア',
+                  style: appGothicTextStyle(
+                    TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: p.textSecondary,
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -793,6 +978,19 @@ class _TorneEpgSearchHitCardState extends State<_TorneEpgSearchHitCard> {
           builder: (cardCtx) => TorneRemoteCardFocus(
             onFocusChange: (v) {
               if (_focused != v) setState(() => _focused = v);
+              if (v) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (!mounted || !cardCtx.mounted) return;
+                  unawaited(
+                    Scrollable.ensureVisible(
+                      cardCtx,
+                      alignment: 0.28,
+                      duration: const Duration(milliseconds: 140),
+                      curve: Curves.easeOutCubic,
+                    ),
+                  );
+                });
+              }
             },
             onPressChange: (v) {
               if (_pressed != v) setState(() => _pressed = v);

@@ -157,3 +157,39 @@ const double desktopSeekBarTranslateWithButtonBar = 16.0;
     centerY: areaHeight - containerBottom - seekBarContainerHeight / 2,
   );
 }
+
+/// Delay used to coalesce rapid chapter button presses into a single seek so
+/// intermediate positions do not trigger redundant proxy reconnections.
+const Duration chapterSeekCoalesceDelay = Duration(milliseconds: 80);
+
+/// Coalesces rapid chapter presses into one final seek while tracking the
+/// pending target so double/triple presses step forward/backward accurately.
+class ChapterSeekCoalescer {
+  ChapterSeekCoalescer(this._onSeek, {this.delay = chapterSeekCoalesceDelay});
+
+  final void Function(Duration target) _onSeek;
+  final Duration delay;
+
+  Duration? _pendingTarget;
+  Object? _timerToken;
+
+  Duration? get pendingTarget => _pendingTarget;
+
+  void request(Duration target) {
+    _pendingTarget = target;
+    final token = Object();
+    _timerToken = token;
+    Future<void>.delayed(delay, () {
+      if (_timerToken != token) return;
+      _timerToken = null;
+      final pending = _pendingTarget;
+      _pendingTarget = null;
+      if (pending != null) _onSeek(pending);
+    });
+  }
+
+  void cancel() {
+    _timerToken = null;
+    _pendingTarget = null;
+  }
+}

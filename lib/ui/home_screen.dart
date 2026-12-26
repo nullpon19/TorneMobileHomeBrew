@@ -114,7 +114,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                                   Padding(
                                     padding: const EdgeInsets.only(right: 8),
                                     child: ChoiceChip(
-                                      label: Text(nasneDisplayLabel(r)),
+                                      label: Text(
+                                        resolveNasneDisplayName(
+                                          r,
+                                          ref.watch(nasneDisplayNamesProvider),
+                                        ),
+                                      ),
                                       selected: r.host == selected.host,
                                       onSelected: (_) => ref
                                           .read(selectedHostProvider.notifier)
@@ -291,6 +296,8 @@ class _DeviceSection extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final info = ref.watch(deviceInfoProvider(reg));
+    final displayNames = ref.watch(nasneDisplayNamesProvider);
+    final displayName = resolveNasneDisplayName(reg, displayNames);
     final softwareUpdate =
         info.value?.updateExists ??
         ref.watch(softwareUpdateAvailableProvider(reg)).value;
@@ -305,7 +312,8 @@ class _DeviceSection extends ConsumerWidget {
         (d) => Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            FieldRow(label: '名称', value: d.name),
+            FieldRow(label: '名称', value: displayName),
+            if (displayName != d.name) FieldRow(label: '機器名', value: d.name),
             FieldRow(
               label: 'ソフトウェア',
               value: softwareVersionLabel(d.softwareVersion),

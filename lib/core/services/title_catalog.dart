@@ -290,17 +290,27 @@ class SoapTitleCatalogService implements TitleCatalogService {
   }
 
   @override
+  Future<void> setTitleNewFlag(
+    RecordedTitle title, {
+    required bool isNew,
+  }) async {
+    final itemXml = title.sourceItemXml;
+    if (itemXml == null) {
+      throw NasneError.unsupported(
+        'soap:X_UpdateTitle',
+        detail: 'title carries no listed item document',
+      );
+    }
+    await _soap.call(
+      controlUrl: _controlUrl,
+      serviceType: _serviceType,
+      action: 'X_UpdateTitle',
+      args: {'Elements': buildTitleNewFlagElements(itemXml, isNew: isNew)},
+    );
+  }
+
+  @override
   Future<Uint8List?> fetchThumbnail(String id) {
-    // Measured on a real unit (plan 97 / 99): thumbnailMapGet
-    // returns a position map with no image in it; the frames
-    // live behind recordedContentThumbnailGet as AES-128-CBC
-    // payloads whose key is an app-common constant, and
-    // decode to 360x240 UYVY (plan 99). The first entry is
-    // the list's picture. The magic-byte extraction stays as
-    // a defensive path if a unit ever embeds a plain image.
-    // Every failure — transport, status, an unrecognised
-    // payload — is simply "no thumbnail"; a missing picture
-    // must never break the list.
     return _thumbnailSemaphore.run(() async {
       try {
         final mapRaw = await _webApi.getBytes(
@@ -311,19 +321,45 @@ class SoapTitleCatalogService implements TitleCatalogService {
         if (embedded != null) return embedded;
         final count = thumbnailEntryCount(mapRaw);
         if (count == null || count == 0) return null;
-        final raw = await _webApi.getBytes(
-          WebApiEndpoints.recordedContentThumbnailGet,
-          params: {'id': id, 'thumbnailEntryId': '0'},
-        );
-        final plain = extractThumbnailImage(raw);
-        if (plain != null) return plain;
-        final rawBytes = raw is Uint8List ? raw : Uint8List.fromList(raw);
-        if (rawBytes.length != thumbnailPayloadSize) return null;
-        return await _decodeThumbnailInIsolate(rawBytes);
+        return await _fetchThumbnailEntryRaw(id, 0);
       } catch (_) {
         return null;
       }
     });
+  }
+
+  @override
+  Future<List<Duration>> fetchThumbnailMap(String id) async {
+    try {
+      final mapRaw = await _webApi.getBytes(
+        WebApiEndpoints.thumbnailMapGet,
+        params: {'id': id},
+      );
+      return parseThumbnailMap(mapRaw);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  @override
+  Future<Uint8List?> fetchThumbnailEntry(String id, int entry) {
+    return _thumbnailSemaphore.run(() => _fetchThumbnailEntryRaw(id, entry));
+  }
+
+  Future<Uint8List?> _fetchThumbnailEntryRaw(String id, int entry) async {
+    try {
+      final raw = await _webApi.getBytes(
+        WebApiEndpoints.recordedContentThumbnailGet,
+        params: {'id': id, 'thumbnailEntryId': '$entry'},
+      );
+      final plain = extractThumbnailImage(raw);
+      if (plain != null) return plain;
+      final rawBytes = raw is Uint8List ? raw : Uint8List.fromList(raw);
+      if (rawBytes.length != thumbnailPayloadSize) return null;
+      return await _decodeThumbnailInIsolate(rawBytes);
+    } catch (_) {
+      return null;
+    }
   }
 
   @override

@@ -11,9 +11,11 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app/bs_epg_providers.dart';
 import '../app/providers.dart';
+import '../app/recurring_schedule.dart';
 import '../app/state.dart';
 import '../core/core.dart';
 import 'app_typography.dart';
+import 'auto_record_screen.dart';
 import 'channel_badge.dart';
 import 'epg_title_badges.dart';
 import 'error_messages.dart';
@@ -122,7 +124,14 @@ class _SchedulesScreenState extends ConsumerState<SchedulesScreen> {
         title: Text('予約', style: appDisplayHeadingTextStyle()),
         actions: [
           if (reg != null) ...[
-            if (_mode == _SchedulesViewMode.schedules)
+            if (_mode == _SchedulesViewMode.schedules) ...[
+              IconButton(
+                icon: const Icon(Icons.auto_awesome_outlined),
+                tooltip: 'おまかせ録画',
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const AutoRecordScreen()),
+                ),
+              ),
               Padding(
                 padding: const EdgeInsets.only(right: 4),
                 child: FilledButton.tonalIcon(
@@ -138,7 +147,8 @@ class _SchedulesScreenState extends ConsumerState<SchedulesScreen> {
                   icon: const Icon(Icons.add, size: 18),
                   label: const Text('新規予約'),
                 ),
-              )
+              ),
+            ]
             else if (visibleFailures.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(right: 4),
@@ -544,6 +554,13 @@ class _ScheduleListTile extends StatelessWidget {
                       ),
               ),
               const SizedBox(width: 6),
+              if (recurrenceConditionLabel(schedule.conditionId).isNotEmpty) ...[
+                _ScheduleMetaPill(
+                  label: recurrenceConditionLabel(schedule.conditionId),
+                  isDark: isDark,
+                ),
+                const SizedBox(width: 4),
+              ],
               _ScheduleMetaPill(
                 label: qualityModeLabel(schedule.desiredQualityMode),
                 isDark: isDark,
@@ -924,6 +941,33 @@ class ScheduleDetailView extends ConsumerWidget {
         FieldRow(label: '画質モード', value: qualityModeLabel(s.desiredQualityMode)),
         FieldRow(label: '優先フラグ', value: '${s.priorityFlag}'),
         FieldRow(label: '条件 ID', value: s.conditionId),
+        if (isRecurrenceConditionId(s.conditionId)) ...[
+          FieldRow(
+            label: '繰り返し',
+            value: recurrenceConditionLabel(s.conditionId),
+          ),
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 8),
+            child: Text(
+              '繰り返しは nasne 本体が管理し、放送が終わると次の回へ'
+              '自動で繰り越されます。開始時刻は次の回のものを表示しています。'
+              '削除すると繰り返し全体が取り消されます。'
+              '時刻の変更はできないため、変更する場合は削除して作り直してください。',
+            ),
+          ),
+        ] else if (isUnknownConditionId(s.conditionId)) ...[
+          const FieldRow(label: '繰り返し', value: '不明'),
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 8),
+            child: Text(
+              'この予約の条件 ID は本アプリで未確認の値のため、'
+              '繰り返し予約かどうか判定できません。'
+              '時刻の変更は無効化しています。'
+              '削除する場合は、繰り返し全体が取り消される可能性に'
+              '注意してください。',
+            ),
+          ),
+        ],
         // recordDestinationId is deliberately not shown (plan 28):
         // on a reservation it is the creator's desired/template
         // value, not the physical destination — torne's 3倍
@@ -948,11 +992,15 @@ class ScheduleDetailView extends ConsumerWidget {
               label: const Text('編集'),
             ),
             OutlinedButton.icon(
-              onPressed: () => Navigator.of(context).push(
-                MaterialPageRoute(
-                  builder: (_) => ScheduleFormPage.timeChange(reg, s),
-                ),
-              ),
+              onPressed:
+                  isRecurrenceConditionId(s.conditionId) ||
+                      isUnknownConditionId(s.conditionId)
+                  ? null
+                  : () => Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => ScheduleFormPage.timeChange(reg, s),
+                      ),
+                    ),
               icon: const Icon(Icons.schedule),
               label: const Text('時刻を変更'),
             ),

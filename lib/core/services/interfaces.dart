@@ -107,11 +107,23 @@ abstract interface class TitleCatalogService {
   /// deletion on the unit itself (UPnP error 877).
   Future<void> setTitleProtection(RecordedTitle title, {required bool protect});
 
+  /// Sets or clears a title's unwatched (`titleNewFlag`) flag via X_UpdateTitle
+  /// (verified on real nasne).
+  Future<void> setTitleNewFlag(RecordedTitle title, {required bool isNew});
+
   /// The title's thumbnail image bytes (JPEG or PNG), or null
   /// when the unit has none or it cannot be extracted
   /// (plan 86.6). Best-effort decoration: failures come back
   /// as null, never as an error the list has to handle.
   Future<Uint8List?> fetchThumbnail(String id);
+
+  /// The title's thumbnail entry positions in recording time (plan 220),
+  /// roughly every 15 seconds. Returns empty on any failure.
+  Future<List<Duration>> fetchThumbnailMap(String id);
+
+  /// One thumbnail frame by entry index (plan 220), decoded to image bytes.
+  /// Returns null on any failure or out-of-range entry.
+  Future<Uint8List?> fetchThumbnailEntry(String id, int entry);
 
   /// Reports where playback of a title stopped, so the unit's
   /// resume point (the XSRS `lastPlaybackTime` resumePoint the

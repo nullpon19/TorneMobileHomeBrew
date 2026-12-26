@@ -6,6 +6,7 @@ library;
 
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -129,6 +130,14 @@ class _Torne3DButtonState extends State<Torne3DButton> {
                 ActivateIntent(),
             SingleActivator(LogicalKeyboardKey.enter, includeRepeats: false):
                 ActivateIntent(),
+            SingleActivator(
+              LogicalKeyboardKey.numpadEnter,
+              includeRepeats: false,
+            ): ActivateIntent(),
+            SingleActivator(
+              LogicalKeyboardKey.gameButtonA,
+              includeRepeats: false,
+            ): ActivateIntent(),
             SingleActivator(LogicalKeyboardKey.space, includeRepeats: false):
                 ActivateIntent(),
           },
@@ -189,7 +198,7 @@ class _Torne3DButtonState extends State<Torne3DButton> {
   }
 }
 
-/// Glossy black top-hanging tab (Sort tab, EPG channel tabs, Search back tab).
+/// Glossy dark (or bright silver-gray for subchannels) top-hanging tab.
 class TorneDarkTab extends StatefulWidget {
   const TorneDarkTab({
     super.key,
@@ -201,6 +210,7 @@ class TorneDarkTab extends StatefulWidget {
     this.tooltip,
     this.focusNode,
     this.autofocus = false,
+    this.isSubchannel = false,
   });
 
   final Widget child;
@@ -211,6 +221,7 @@ class TorneDarkTab extends StatefulWidget {
   final String? tooltip;
   final FocusNode? focusNode;
   final bool autofocus;
+  final bool isSubchannel;
 
   @override
   State<TorneDarkTab> createState() => _TorneDarkTabState();
@@ -220,20 +231,50 @@ class _TorneDarkTabState extends State<TorneDarkTab> {
   bool _focused = false;
   bool _pressed = false;
 
+  static const LinearGradient _subchannelLightGradient = LinearGradient(
+    begin: Alignment.topCenter,
+    end: Alignment.bottomCenter,
+    stops: [0.0, 0.48, 0.52, 1.0],
+    colors: [
+      Color(0xFFC8CACF),
+      Color(0xFFAFAFB6),
+      Color(0xFF9B9DA5),
+      Color(0xFF83868F),
+    ],
+  );
+
+  static const LinearGradient _subchannelDarkGradient = LinearGradient(
+    begin: Alignment.topCenter,
+    end: Alignment.bottomCenter,
+    stops: [0.0, 0.48, 0.52, 1.0],
+    colors: [
+      Color(0xFF7B7F89),
+      Color(0xFF636772),
+      Color(0xFF535762),
+      Color(0xFF424650),
+    ],
+  );
+
   @override
   Widget build(BuildContext context) {
     final p = TornePalette.of(context);
+    final Gradient tabGradient = widget.isSubchannel
+        ? (p.isDark ? _subchannelDarkGradient : _subchannelLightGradient)
+        : p.sortTabGradient;
+    final Color tabBorder = widget.isSubchannel
+        ? (p.isDark ? const Color(0xFFB5BAC6) : const Color(0xFFDCDDE2))
+        : p.sortTabBorder;
     Widget box = Container(
       width: widget.width,
       height: widget.height,
       padding: widget.padding,
       decoration: BoxDecoration(
-        gradient: p.sortTabGradient,
+        gradient: tabGradient,
         borderRadius: const BorderRadius.vertical(bottom: Radius.circular(7)),
         border: Border(
-          left: BorderSide(color: p.sortTabBorder, width: 1.5),
-          right: BorderSide(color: p.sortTabBorder, width: 1.5),
-          bottom: BorderSide(color: p.sortTabBorder, width: 1.5),
+          left: BorderSide(color: tabBorder, width: 1.5),
+          right: BorderSide(color: tabBorder, width: 1.5),
+          bottom: BorderSide(color: tabBorder, width: 1.5),
         ),
         boxShadow: [
           const BoxShadow(
@@ -249,6 +290,12 @@ class _TorneDarkTabState extends State<TorneDarkTab> {
             ),
         ],
       ),
+      foregroundDecoration: const BoxDecoration(
+        borderRadius: BorderRadius.vertical(bottom: Radius.circular(7)),
+        border: Border(
+          top: BorderSide(color: Color(0x4DFFFFFF), width: 1.0),
+        ),
+      ),
       child: DefaultTextStyle.merge(
         style: TextStyle(
           color: p.sortTabText,
@@ -261,54 +308,53 @@ class _TorneDarkTabState extends State<TorneDarkTab> {
     );
 
     if (widget.onPressed != null) {
-      const tabRadius = BorderRadius.vertical(bottom: Radius.circular(7));
       final innerBox = box;
-      box = Builder(
-        builder: (tapCtx) {
-          void activate() {
-            showTorneTapRing(tapCtx, borderRadius: tabRadius);
-            widget.onPressed?.call();
-          }
+      void activate() {
+        // Explicit spec: dark hanging tabs (Sort / Back) NEVER spawn a tap ring.
+        widget.onPressed?.call();
+      }
 
-          return FocusableActionDetector(
-            focusNode: widget.focusNode,
-            autofocus: widget.autofocus,
-            onShowFocusHighlight: (v) {
-              if (_focused != v) setState(() => _focused = v);
-            },
-            shortcuts: const <ShortcutActivator, Intent>{
-              SingleActivator(LogicalKeyboardKey.select, includeRepeats: false):
-                  ActivateIntent(),
-              SingleActivator(LogicalKeyboardKey.enter, includeRepeats: false):
-                  ActivateIntent(),
-              SingleActivator(LogicalKeyboardKey.space, includeRepeats: false):
-                  ActivateIntent(),
-            },
-            actions: <Type, Action<Intent>>{
-              ActivateIntent: CallbackAction<ActivateIntent>(
-                onInvoke: (_) {
-                  activate();
-                  return null;
-                },
-              ),
-            },
-            child: MouseRegion(
-              cursor: SystemMouseCursors.click,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTapDown: (_) => setState(() => _pressed = true),
-                onTapUp: (_) => setState(() => _pressed = false),
-                onTapCancel: () => setState(() => _pressed = false),
-                onTap: activate,
-                child: AnimatedScale(
-                  scale: _pressed ? 0.97 : 1.0,
-                  duration: const Duration(milliseconds: 90),
-                  child: innerBox,
-                ),
-              ),
-            ),
-          );
+      box = FocusableActionDetector(
+        focusNode: widget.focusNode,
+        autofocus: widget.autofocus,
+        onShowFocusHighlight: (v) {
+          if (_focused != v) setState(() => _focused = v);
         },
+        shortcuts: const <ShortcutActivator, Intent>{
+          SingleActivator(LogicalKeyboardKey.select, includeRepeats: false):
+              ActivateIntent(),
+          SingleActivator(LogicalKeyboardKey.enter, includeRepeats: false):
+              ActivateIntent(),
+          SingleActivator(LogicalKeyboardKey.numpadEnter, includeRepeats: false):
+              ActivateIntent(),
+          SingleActivator(LogicalKeyboardKey.gameButtonA, includeRepeats: false):
+              ActivateIntent(),
+          SingleActivator(LogicalKeyboardKey.space, includeRepeats: false):
+              ActivateIntent(),
+        },
+        actions: <Type, Action<Intent>>{
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              activate();
+              return null;
+            },
+          ),
+        },
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapDown: (_) => setState(() => _pressed = true),
+            onTapUp: (_) => setState(() => _pressed = false),
+            onTapCancel: () => setState(() => _pressed = false),
+            onTap: activate,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 90),
+              transform: Matrix4.translationValues(0, _pressed ? 1.0 : 0.0, 0),
+              child: innerBox,
+            ),
+          ),
+        ),
       );
     }
 
@@ -375,6 +421,14 @@ class _TorneGoldFilterTabState extends State<TorneGoldFilterTab> {
                     LogicalKeyboardKey.enter,
                     includeRepeats: false,
                   ): ActivateIntent(),
+                  SingleActivator(
+                    LogicalKeyboardKey.numpadEnter,
+                    includeRepeats: false,
+                  ): ActivateIntent(),
+                  SingleActivator(
+                    LogicalKeyboardKey.gameButtonA,
+                    includeRepeats: false,
+                  ): ActivateIntent(),
                 },
                 actions: <Type, Action<Intent>>{
                   ActivateIntent: CallbackAction<ActivateIntent>(
@@ -390,7 +444,7 @@ class _TorneGoldFilterTabState extends State<TorneGoldFilterTab> {
                     behavior: HitTestBehavior.opaque,
                     onTap: activate,
                     child: Tooltip(
-                      message: '絞り込み条件を解除',
+                      message: '検索条件設定を開く',
                       child: Container(
                         width: 54,
                         height: 56,
@@ -423,7 +477,7 @@ class _TorneGoldFilterTabState extends State<TorneGoldFilterTab> {
                           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                           children: [
                             const Icon(
-                              Icons.filter_alt_rounded,
+                              Icons.search_rounded,
                               size: 18,
                               color: Colors.white,
                               shadows: [
@@ -601,7 +655,7 @@ class TorneCircleCheck extends StatelessWidget {
               );
               onTap!();
             },
-            child: Padding(padding: const EdgeInsets.all(4), child: innerDisc),
+            child: innerDisc,
           ),
         ),
       );
@@ -777,11 +831,20 @@ enum TorneNewBadgeKind {
 }
 
 /// Resolves [TorneNewBadgeKind] for a single [RecordedTitle] using real XSRS data.
+/// When [previouslySeen] is supplied, first-seen unwatched titles return
+/// [TorneNewBadgeKind.recent] (red) and 2nd+ visits return
+/// [TorneNewBadgeKind.unwatched] (cyan-purple), matching the HTML specification.
 TorneNewBadgeKind resolveTitleNewBadgeKind(
   RecordedTitle title, {
   DateTime? now,
+  bool? previouslySeen,
 }) {
   if (!title.newFlag) return TorneNewBadgeKind.none;
+  if (previouslySeen != null) {
+    return previouslySeen
+        ? TorneNewBadgeKind.unwatched
+        : TorneNewBadgeKind.recent;
+  }
   final start = title.scheduledStart;
   if (start == null) return TorneNewBadgeKind.recent;
   final age = (now ?? DateTime.now()).difference(start);
@@ -794,18 +857,23 @@ TorneNewBadgeKind resolveTitleNewBadgeKind(
 TorneNewBadgeKind resolveFolderNewBadgeKind(
   Iterable<RecordedTitle> children, {
   DateTime? now,
+  bool Function(RecordedTitle child)? isPreviouslySeen,
 }) {
   var hasUnwatched = false;
   final refNow = now ?? DateTime.now();
   for (final child in children) {
-    final kind = resolveTitleNewBadgeKind(child, now: refNow);
+    final kind = resolveTitleNewBadgeKind(
+      child,
+      now: refNow,
+      previouslySeen: isPreviouslySeen?.call(child),
+    );
     if (kind == TorneNewBadgeKind.recent) return TorneNewBadgeKind.recent;
     if (kind == TorneNewBadgeKind.unwatched) hasUnwatched = true;
   }
   return hasUnwatched ? TorneNewBadgeKind.unwatched : TorneNewBadgeKind.none;
 }
 
-/// 18-point jagged starburst NEW badge (`26×26`).
+/// 26-point jagged starburst NEW badge (`26×26`).
 class TorneNewBadge extends StatelessWidget {
   const TorneNewBadge({
     super.key,
@@ -839,8 +907,8 @@ class _TorneNewBadgePainter extends CustomPainter {
     final cx = size.width / 2;
     final cy = size.height / 2;
     final outerR = size.width * (18.5 / 40.0);
-    final innerR = size.width * (15.2 / 40.0);
-    const spikes = 18;
+    final innerR = size.width * (15.5 / 40.0);
+    const spikes = 26;
     final path = Path();
     for (var i = 0; i < spikes * 2; i++) {
       final r = i.isEven ? outerR : innerR;
@@ -920,32 +988,50 @@ class _TorneNewBadgePainter extends CustomPainter {
   bool shouldRepaint(_TorneNewBadgePainter old) => old.isRecent != isRecent;
 }
 
-/// Keyhole padlock icon matching prototype `#9a9c9f`.
+/// Keyhole padlock icon matching prototype `#9a9c9f`, with optional debossed
+/// recessed shading (unlocked history icon) or crisp dark halo drop-shadow
+/// (protected white history icon readable on light dropdown backgrounds).
 class TorneLockIcon extends StatelessWidget {
   const TorneLockIcon({
     super.key,
     this.color = const Color(0xFF9A9C9F),
     this.width = 14,
     this.height = 15,
+    this.debossed = false,
+    this.whiteDropShadow = false,
   });
 
   final Color color;
   final double width;
   final double height;
+  final bool debossed;
+  final bool whiteDropShadow;
 
   @override
   Widget build(BuildContext context) {
     return SizedBox(
       width: width,
       height: height,
-      child: CustomPaint(painter: _TorneLockPainter(color: color)),
+      child: CustomPaint(
+        painter: _TorneLockPainter(
+          color: color,
+          debossed: debossed,
+          whiteDropShadow: whiteDropShadow,
+        ),
+      ),
     );
   }
 }
 
 class _TorneLockPainter extends CustomPainter {
-  const _TorneLockPainter({required this.color});
+  const _TorneLockPainter({
+    required this.color,
+    this.debossed = false,
+    this.whiteDropShadow = false,
+  });
   final Color color;
+  final bool debossed;
+  final bool whiteDropShadow;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -968,12 +1054,6 @@ class _TorneLockPainter extends CustomPainter {
       ..moveTo(16.5, 7.2)
       ..lineTo(16.5, 10.5);
 
-    final strokePaint = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.4
-      ..strokeCap = StrokeCap.round;
-
     final keyhole = Path()
       ..addOval(const Rect.fromLTWH(10.4, 13.3, 3.2, 3.2))
       ..moveTo(12, 15.8)
@@ -982,13 +1062,65 @@ class _TorneLockPainter extends CustomPainter {
       ..close();
 
     final composite = Path.combine(PathOperation.difference, body, keyhole);
+
+    if (whiteDropShadow) {
+      // Crisp dark halo matching CSS `drop-shadow(0 0 0.7px rgba(0,0,0,0.42))
+      // drop-shadow(0 0.6px 1px rgba(0,0,0,0.24))` so white lock stays clear on light bg.
+      final haloFill = Paint()
+        ..color = const Color(0x75000000)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 1.15);
+      final haloStroke = Paint()
+        ..color = const Color(0x75000000)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3.0
+        ..strokeCap = StrokeCap.round
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 1.15);
+      canvas.save();
+      canvas.translate(0, 0.55);
+      canvas.drawPath(shackle, haloStroke);
+      canvas.drawPath(composite, haloFill);
+      canvas.restore();
+    } else if (debossed) {
+      // Lower white highlight rim + top inner shadow edge for recessed gray lock.
+      final rimStroke = Paint()
+        ..color = const Color(0xCCFFFFFF)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.4
+        ..strokeCap = StrokeCap.round;
+      canvas.save();
+      canvas.translate(0, 0.9);
+      canvas.drawPath(shackle, rimStroke);
+      canvas.drawPath(composite, Paint()..color = const Color(0xCCFFFFFF));
+      canvas.restore();
+
+      final topShadeStroke = Paint()
+        ..color = const Color(0x45000000)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.4
+        ..strokeCap = StrokeCap.round;
+      canvas.save();
+      canvas.translate(0, -0.55);
+      canvas.drawPath(shackle, topShadeStroke);
+      canvas.drawPath(composite, Paint()..color = const Color(0x45000000));
+      canvas.restore();
+    }
+
+    final strokePaint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.4
+      ..strokeCap = StrokeCap.round;
+
     canvas.drawPath(shackle, strokePaint);
     canvas.drawPath(composite, Paint()..color = color);
     canvas.restore();
   }
 
   @override
-  bool shouldRepaint(_TorneLockPainter old) => old.color != color;
+  bool shouldRepaint(_TorneLockPainter old) =>
+      old.color != color ||
+      old.debossed != debossed ||
+      old.whiteDropShadow != whiteDropShadow;
 }
 
 /// Upright curved nasne chassis silhouette with centered white unit digit (`1`, `2`, ...).
@@ -1262,77 +1394,134 @@ class TorneDebossedPageDots extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final p = TornePalette.of(context);
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: List.generate(count, (i) {
-        final active = i == currentIndex;
-        final dot = AnimatedContainer(
-          duration: const Duration(milliseconds: 140),
-          width: 8,
-          height: 8,
-          margin: const EdgeInsets.symmetric(horizontal: 3),
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            gradient: active
-                ? const RadialGradient(
-                    center: Alignment(0.36, 0.44),
-                    radius: 0.9,
-                    stops: [0.0, 0.52, 1.0],
-                    colors: [
-                      Color(0xFF86C2FF),
-                      Color(0xFF4880E8),
-                      Color(0xFF214394),
-                    ],
-                  )
-                : RadialGradient(
-                    center: const Alignment(0.36, 0.44),
-                    radius: 0.9,
-                    stops: const [0.0, 0.56, 1.0],
-                    colors: p.isDark
-                        ? const [
-                            Color(0xFF595F6E),
-                            Color(0xFF3D424E),
-                            Color(0xFF242831),
-                          ]
-                        : const [
-                            Color(0xFFDCDFE5),
-                            Color(0xFFAEB2BA),
-                            Color(0xFF82868F),
-                          ],
-                  ),
-            boxShadow: [
-              BoxShadow(
-                color: p.isDark
-                    ? Colors.white.withValues(alpha: 0.16)
-                    : Colors.white.withValues(alpha: 0.85),
-                offset: const Offset(0, 1),
-              ),
-            ],
-          ),
-        );
-        if (onSelect == null) return dot;
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: () => onSelect!(i),
-          child: dot,
+        return _TornePageDot(
+          active: i == currentIndex,
+          onSelect: onSelect != null ? () => onSelect!(i) : null,
         );
       }),
     );
   }
 }
 
-/// Circular frosted close button (`✕`) rendered at the bottom-left of torne modals & drawers.
+class _TornePageDot extends StatefulWidget {
+  const _TornePageDot({required this.active, this.onSelect});
+
+  final bool active;
+  final VoidCallback? onSelect;
+
+  @override
+  State<_TornePageDot> createState() => _TornePageDotState();
+}
+
+class _TornePageDotState extends State<_TornePageDot> {
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = TornePalette.of(context);
+    final dot = AnimatedContainer(
+      duration: const Duration(milliseconds: 140),
+      width: 8,
+      height: 8,
+      margin: const EdgeInsets.symmetric(horizontal: 3),
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        gradient: widget.active
+            ? const RadialGradient(
+                center: Alignment(0.36, 0.44),
+                radius: 0.9,
+                stops: [0.0, 0.52, 1.0],
+                colors: [
+                  Color(0xFF86C2FF),
+                  Color(0xFF4880E8),
+                  Color(0xFF214394),
+                ],
+              )
+            : RadialGradient(
+                center: const Alignment(0.36, 0.44),
+                radius: 0.9,
+                stops: const [0.0, 0.56, 1.0],
+                colors: p.isDark
+                    ? const [
+                        Color(0xFF595F6E),
+                        Color(0xFF3D424E),
+                        Color(0xFF242831),
+                      ]
+                    : const [
+                        Color(0xFFDCDFE5),
+                        Color(0xFFAEB2BA),
+                        Color(0xFF82868F),
+                      ],
+              ),
+        boxShadow: [
+          BoxShadow(
+            color: p.isDark
+                ? Colors.white.withValues(alpha: 0.16)
+                : Colors.white.withValues(alpha: 0.85),
+            offset: const Offset(0, 1),
+          ),
+          if (_focused)
+            BoxShadow(color: p.focusAmber, blurRadius: 0, spreadRadius: 2.0),
+        ],
+      ),
+    );
+    if (widget.onSelect == null) return dot;
+    return FocusableActionDetector(
+      onShowFocusHighlight: (v) {
+        if (_focused != v) setState(() => _focused = v);
+      },
+      shortcuts: const <ShortcutActivator, Intent>{
+        SingleActivator(LogicalKeyboardKey.select, includeRepeats: false):
+            ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.enter, includeRepeats: false):
+            ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.numpadEnter, includeRepeats: false):
+            ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.gameButtonA, includeRepeats: false):
+            ActivateIntent(),
+      },
+      actions: <Type, Action<Intent>>{
+        ActivateIntent: CallbackAction<ActivateIntent>(
+          onInvoke: (_) {
+            widget.onSelect!();
+            return null;
+          },
+        ),
+      },
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onSelect,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: dot,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Circular frosted close/back button rendered at the bottom-left of torne modals,
+/// drawers, and search screens (`backdrop-filter: blur(4px)`).
 class TorneCloseFab extends StatefulWidget {
   const TorneCloseFab({
     super.key,
     required this.onPressed,
     this.tooltip = '閉じる',
+    this.icon = Icons.close_rounded,
+    this.iconSize = 22,
     this.focusNode,
   });
 
   final VoidCallback onPressed;
   final String tooltip;
+  final IconData icon;
+  final double iconSize;
   final FocusNode? focusNode;
 
   @override
@@ -1341,6 +1530,7 @@ class TorneCloseFab extends StatefulWidget {
 
 class _TorneCloseFabState extends State<TorneCloseFab> {
   bool _focused = false;
+  bool _pressed = false;
 
   @override
   Widget build(BuildContext context) {
@@ -1354,6 +1544,10 @@ class _TorneCloseFabState extends State<TorneCloseFab> {
         SingleActivator(LogicalKeyboardKey.select, includeRepeats: false):
             ActivateIntent(),
         SingleActivator(LogicalKeyboardKey.enter, includeRepeats: false):
+            ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.numpadEnter, includeRepeats: false):
+            ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.gameButtonA, includeRepeats: false):
             ActivateIntent(),
       },
       actions: <Type, Action<Intent>>{
@@ -1370,27 +1564,46 @@ class _TorneCloseFabState extends State<TorneCloseFab> {
           cursor: SystemMouseCursors.click,
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
+            onTapDown: (_) => setState(() => _pressed = true),
+            onTapUp: (_) => setState(() => _pressed = false),
+            onTapCancel: () => setState(() => _pressed = false),
             onTap: widget.onPressed,
-            child: Container(
-              width: 44,
-              height: 44,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: const Color(0xB8AFB2B8),
-                border: Border.all(
-                  color: _focused ? p.focusAmber : const Color(0xD9FFFFFF),
-                  width: _focused ? 2.5 : 1.5,
-                ),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Color(0x59000000),
-                    blurRadius: 10,
-                    offset: Offset(0, 3),
+            child: AnimatedScale(
+              scale: _pressed ? 0.94 : 1.0,
+              duration: const Duration(milliseconds: 90),
+              child: Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: _focused ? p.focusAmber : const Color(0xD9FFFFFF),
+                    width: _focused ? 2.5 : 1.5,
                   ),
-                ],
-              ),
-              child: const Center(
-                child: Icon(Icons.close_rounded, color: Colors.white, size: 22),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Color(0x59000000),
+                      blurRadius: 10,
+                      offset: Offset(0, 3),
+                    ),
+                  ],
+                ),
+                child: ClipOval(
+                  child: BackdropFilter(
+                    filter: ui.ImageFilter.blur(sigmaX: 4, sigmaY: 4),
+                    child: Container(
+                      color: p.isDark
+                          ? const Color(0xB8525866)
+                          : const Color(0xB8AFB2B8),
+                      alignment: Alignment.center,
+                      child: Icon(
+                        widget.icon,
+                        color: Colors.white,
+                        size: widget.iconSize,
+                      ),
+                    ),
+                  ),
+                ),
               ),
             ),
           ),
@@ -1400,14 +1613,65 @@ class _TorneCloseFabState extends State<TorneCloseFab> {
   }
 }
 
-/// Overhanging glossy red circular clock badge used on reserved EPG cards/modals.
+/// Overhanging glossy circular badge used on reserved/recording EPG modals.
+/// - Scheduled (`isRecording == false`): red glossy circle with white 12-to-3 clock hands.
+/// - Actively recording (`isRecording == true`): white glossy circle with red center REC dot.
 class TorneReservedCornerBadge extends StatelessWidget {
-  const TorneReservedCornerBadge({super.key, this.size = 24});
+  const TorneReservedCornerBadge({
+    super.key,
+    this.size = 24,
+    this.isRecording = false,
+  });
 
   final double size;
+  final bool isRecording;
 
   @override
   Widget build(BuildContext context) {
+    if (isRecording) {
+      final dotSize = size * 0.44;
+      return IgnorePointer(
+        child: Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            border: Border.all(color: const Color(0xFFD8D4CC), width: 1.1),
+            gradient: const RadialGradient(
+              center: Alignment(-0.25, -0.45),
+              radius: 0.95,
+              stops: [0.0, 0.58, 1.0],
+              colors: [Color(0xFFFFFFFF), Color(0xFFF3F1EC), Color(0xFFDFDDD6)],
+            ),
+            boxShadow: const [
+              BoxShadow(
+                color: Color(0x52000000),
+                blurRadius: 5,
+                offset: Offset(0, 2),
+              ),
+            ],
+          ),
+          alignment: Alignment.center,
+          child: Container(
+            width: dotSize,
+            height: dotSize,
+            decoration: const BoxDecoration(
+              shape: BoxShape.circle,
+              gradient: RadialGradient(
+                center: Alignment(-0.25, -0.35),
+                radius: 0.85,
+                stops: [0.0, 0.48, 1.0],
+                colors: [
+                  Color(0xFFFFA06A),
+                  Color(0xFFF04632),
+                  Color(0xFFC52118),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
     return IgnorePointer(
       child: Container(
         width: size,
@@ -1429,16 +1693,36 @@ class TorneReservedCornerBadge extends StatelessWidget {
             ),
           ],
         ),
-        child: Center(
-          child: Icon(
-            Icons.schedule_rounded,
-            size: size * 0.62,
-            color: Colors.white,
-          ),
-        ),
+        child: CustomPaint(painter: _TorneClockHandsPainter()),
       ),
     );
   }
+}
+
+class _TorneClockHandsPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final c = Offset(size.width / 2, size.height / 2);
+    final handPaint = Paint()
+      ..color = Colors.white
+      ..strokeWidth = (size.width * 0.11).clamp(1.6, 2.8)
+      ..strokeCap = StrokeCap.round
+      ..style = PaintingStyle.stroke;
+    canvas.drawLine(c, Offset(c.dx, c.dy - size.height * 0.28), handPaint);
+    canvas.drawLine(
+      c,
+      Offset(c.dx + size.width * 0.24, c.dy + size.height * 0.06),
+      handPaint,
+    );
+    canvas.drawCircle(
+      c,
+      (size.width * 0.075).clamp(1.2, 2.0),
+      Paint()..color = Colors.white,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
 /// Compact outline quality badge (`3倍` or `DR`) shown in reserved EPG card headers.
@@ -1486,6 +1770,7 @@ class TorneDoubleRimDialog extends StatelessWidget {
     this.maxHeight,
     this.padding = const EdgeInsets.fromLTRB(11, 10, 11, 11),
     this.showReservedClockBadge = false,
+    this.isRecordingBadge = false,
   });
 
   final Widget child;
@@ -1493,6 +1778,7 @@ class TorneDoubleRimDialog extends StatelessWidget {
   final double? maxHeight;
   final EdgeInsetsGeometry padding;
   final bool showReservedClockBadge;
+  final bool isRecordingBadge;
 
   @override
   Widget build(BuildContext context) {
@@ -1508,21 +1794,38 @@ class TorneDoubleRimDialog extends StatelessWidget {
         boxShadow: p.modalShadows,
       ),
       padding: const EdgeInsets.all(2.5),
-      child: Container(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(5.8),
-          gradient: p.modalBgGradient,
-          border: Border.all(
-            color: p.isDark
-                ? const Color(0x52000000)
-                : const Color(0x22000000),
-            width: 0.75,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(5.8),
+        child: Container(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(5.8),
+            gradient: p.modalBgGradient,
+            border: Border.all(
+              color: p.isDark
+                  ? const Color(0x7A000000)
+                  : const Color(0x2B000000),
+              width: 0.9,
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: p.isDark ? 0.34 : 0.12),
+                blurRadius: 5,
+                spreadRadius: -1,
+              ),
+            ],
           ),
-        ),
-        padding: padding,
-        child: DefaultTextStyle.merge(
-          style: TextStyle(color: p.textPrimary),
-          child: child,
+          foregroundDecoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(5.8),
+            border: Border.all(
+              color: Colors.black.withValues(alpha: p.isDark ? 0.42 : 0.11),
+              width: 1.4,
+            ),
+          ),
+          padding: padding,
+          child: DefaultTextStyle.merge(
+            style: TextStyle(color: p.textPrimary),
+            child: child,
+          ),
         ),
       ),
     );
@@ -1532,10 +1835,10 @@ class TorneDoubleRimDialog extends StatelessWidget {
         clipBehavior: Clip.none,
         children: [
           box,
-          const Positioned(
+          Positioned(
             top: -10,
             right: -10,
-            child: TorneReservedCornerBadge(),
+            child: TorneReservedCornerBadge(isRecording: isRecordingBadge),
           ),
         ],
       );
@@ -1545,8 +1848,8 @@ class TorneDoubleRimDialog extends StatelessWidget {
   }
 }
 
-/// Rainbow glowing cell overlay container for EPG modals & right drawer.
-class TorneEpgRainbowFocusBox extends StatelessWidget {
+/// Continuously rotating rainbow glowing cell overlay container for EPG modals & right drawer.
+class TorneEpgRainbowFocusBox extends StatefulWidget {
   const TorneEpgRainbowFocusBox({
     super.key,
     required this.child,
@@ -1557,49 +1860,434 @@ class TorneEpgRainbowFocusBox extends StatelessWidget {
   final double borderRadius;
 
   @override
+  State<TorneEpgRainbowFocusBox> createState() =>
+      _TorneEpgRainbowFocusBoxState();
+}
+
+class _TorneEpgRainbowFocusBoxState extends State<TorneEpgRainbowFocusBox>
+    with TickerProviderStateMixin {
+  static const List<Color> _rainbowColors = <Color>[
+    Color(0xFFFF5F87),
+    Color(0xFFFFB347),
+    Color(0xFF6BE85A),
+    Color(0xFF45D6FF),
+    Color(0xFF9B72FF),
+    Color(0xFFFF5ED4),
+    Color(0xFFFF5F87),
+  ];
+
+  static const List<double> _rainbowStops = <double>[
+    0.0,
+    0.17,
+    0.34,
+    0.52,
+    0.70,
+    0.86,
+    1.0,
+  ];
+
+  late final AnimationController _spinController;
+  late final AnimationController _enterController;
+  late final Animation<double> _enterCurve;
+
+  @override
+  void initState() {
+    super.initState();
+    _spinController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 2400),
+    );
+    _enterController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 160),
+    )..forward();
+    _enterCurve = CurvedAnimation(
+      parent: _enterController,
+      curve: const Cubic(0.22, 1.0, 0.36, 1.0),
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final disableAnim = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    if (disableAnim) {
+      if (_spinController.isAnimating) _spinController.stop();
+    } else if (!_spinController.isAnimating) {
+      _spinController.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _spinController.dispose();
+    _enterController.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final box = Container(
-      padding: const EdgeInsets.all(2.5),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(borderRadius),
-        gradient: const LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          stops: [0.0, 0.22, 0.46, 0.68, 0.86, 1.0],
-          colors: [
-            Color(0xFFFF5F87),
-            Color(0xFFFFB347),
-            Color(0xFF6BE85A),
-            Color(0xFF45D6FF),
-            Color(0xFF9B72FF),
-            Color(0xFFFF5ED4),
-          ],
-        ),
-        boxShadow: const [
-          BoxShadow(color: Color(0x8CFF6EC3), blurRadius: 8),
-          BoxShadow(
-            color: Color(0x4D000000),
-            blurRadius: 16,
-            offset: Offset(0, 4),
-          ),
-        ],
+    final innerChild = ClipRRect(
+      borderRadius: BorderRadius.circular(
+        math.max(1.0, widget.borderRadius - 1.5),
       ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(math.max(1.0, borderRadius - 1.5)),
+      child: widget.child,
+    );
+    final rotatingBox = RepaintBoundary(
+      child: AnimatedBuilder(
+        animation: _spinController,
+        child: innerChild,
+        builder: (_, child) => Container(
+          padding: const EdgeInsets.all(2.5),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(widget.borderRadius),
+            gradient: SweepGradient(
+              colors: _rainbowColors,
+              stops: _rainbowStops,
+              transform: GradientRotation(
+                _spinController.value * math.pi * 2.0,
+              ),
+            ),
+            boxShadow: const [
+              BoxShadow(color: Color(0x8CFF6EC3), blurRadius: 8),
+              BoxShadow(
+                color: Color(0x4D000000),
+                blurRadius: 16,
+                offset: Offset(0, 4),
+              ),
+            ],
+          ),
+          child: child,
+        ),
+      ),
+    );
+    return AnimatedBuilder(
+      animation: _enterCurve,
+      child: rotatingBox,
+      builder: (_, child) {
+        final t = _enterCurve.value;
+        return Opacity(
+          opacity: (0.4 + 0.6 * t).clamp(0.0, 1.0),
+          child: Transform.scale(scale: 0.97 + 0.03 * t, child: child),
+        );
+      },
+    );
+  }
+}
+
+/// Lightweight rotating rainbow outline painted solely as a foreground stroke
+/// over a focused EPG cell (no blur shadow or ClipRRect re-compositing so Fire
+/// TV Stick 3rd Gen stays smoothly at 60fps while mirroring the selection box).
+class TorneEpgRainbowFocusOutline extends StatefulWidget {
+  const TorneEpgRainbowFocusOutline({
+    super.key,
+    required this.child,
+    this.borderRadius = 1.5,
+    this.strokeWidth = 2.6,
+  });
+
+  final Widget child;
+  final double borderRadius;
+  final double strokeWidth;
+
+  @override
+  State<TorneEpgRainbowFocusOutline> createState() =>
+      _TorneEpgRainbowFocusOutlineState();
+}
+
+class _TorneEpgRainbowFocusOutlineState
+    extends State<TorneEpgRainbowFocusOutline>
+    with SingleTickerProviderStateMixin {
+  static const List<Color> _rainbowColors = <Color>[
+    Color(0xFFFF5F87),
+    Color(0xFFFFB347),
+    Color(0xFF6BE85A),
+    Color(0xFF45D6FF),
+    Color(0xFF9B72FF),
+    Color(0xFFFF5ED4),
+    Color(0xFFFF5F87),
+  ];
+
+  static const List<double> _rainbowStops = <double>[
+    0.0,
+    0.17,
+    0.34,
+    0.52,
+    0.70,
+    0.86,
+    1.0,
+  ];
+
+  late final AnimationController _spinController;
+
+  @override
+  void initState() {
+    super.initState();
+    _spinController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 2400),
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final disableAnim = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    if (disableAnim) {
+      if (_spinController.isAnimating) _spinController.stop();
+    } else if (!_spinController.isAnimating) {
+      _spinController.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _spinController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RepaintBoundary(
+      child: CustomPaint(
+        foregroundPainter: _TorneRainbowOutlinePainter(
+          animation: _spinController,
+          colors: _rainbowColors,
+          stops: _rainbowStops,
+          borderRadius: widget.borderRadius,
+          strokeWidth: widget.strokeWidth,
+        ),
+        child: widget.child,
+      ),
+    );
+  }
+}
+
+class _TorneRainbowOutlinePainter extends CustomPainter {
+  _TorneRainbowOutlinePainter({
+    required this.animation,
+    required this.colors,
+    required this.stops,
+    required this.borderRadius,
+    required this.strokeWidth,
+  }) : super(repaint: animation);
+
+  final Animation<double> animation;
+  final List<Color> colors;
+  final List<double> stops;
+  final double borderRadius;
+  final double strokeWidth;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final sw = math.min(
+      strokeWidth,
+      math.max(1.4, math.min(size.width, size.height) * 0.45),
+    );
+    final rect = (Offset.zero & size).deflate(sw * 0.5);
+    if (rect.width <= 0 || rect.height <= 0) return;
+    final rrect = RRect.fromRectAndRadius(rect, Radius.circular(borderRadius));
+    final paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = sw
+      ..shader = SweepGradient(
+        colors: colors,
+        stops: stops,
+        transform: GradientRotation(animation.value * math.pi * 2.0),
+      ).createShader(Offset.zero & size);
+    canvas.drawRRect(rrect, paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _TorneRainbowOutlinePainter oldDelegate) =>
+      oldDelegate.borderRadius != borderRadius ||
+      oldDelegate.strokeWidth != strokeWidth;
+}
+
+/// Pill-shaped gray-gradient callout bubble with a centered bottom (or flipped
+/// top) triangular pointer, displayed above ultra-short hidden EPG cells when
+/// navigated by remote or keyboard.
+class TorneEpgShortTileTooltip extends StatelessWidget {
+  const TorneEpgShortTileTooltip({
+    super.key,
+    required this.child,
+    required this.isDark,
+    this.tailCenterXFraction = 0.5,
+    this.pointUp = false,
+  });
+
+  final Widget child;
+  final bool isDark;
+  final double tailCenterXFraction;
+  final bool pointUp;
+
+  static const double tailHeight = 7.0;
+  static const double tailHalfWidth = 6.5;
+
+  @override
+  Widget build(BuildContext context) {
+    return CustomPaint(
+      painter: _TornePillTooltipPainter(
+        isDark: isDark,
+        tailCenterXFraction: tailCenterXFraction,
+        pointUp: pointUp,
+      ),
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          11.0,
+          (pointUp ? tailHeight : 0.0) + 6.0,
+          12.0,
+          (pointUp ? 0.0 : tailHeight) + 6.0,
+        ),
         child: child,
       ),
     );
-    return TweenAnimationBuilder<double>(
-      tween: Tween<double>(begin: 0.0, end: 1.0),
-      duration: const Duration(milliseconds: 160),
-      curve: const Cubic(0.22, 1.0, 0.36, 1.0),
-      builder: (_, t, child) => Opacity(
-        opacity: (0.4 + 0.6 * t).clamp(0.0, 1.0),
-        child: Transform.scale(scale: 0.97 + 0.03 * t, child: child),
-      ),
-      child: box,
+  }
+}
+
+class _TornePillTooltipPainter extends CustomPainter {
+  const _TornePillTooltipPainter({
+    required this.isDark,
+    required this.tailCenterXFraction,
+    required this.pointUp,
+  });
+
+  final bool isDark;
+  final double tailCenterXFraction;
+  final bool pointUp;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const tailH = TorneEpgShortTileTooltip.tailHeight;
+    const tailHalfW = TorneEpgShortTileTooltip.tailHalfWidth;
+    final bodyTop = pointUp ? tailH : 0.0;
+    final bodyBottom = pointUp ? size.height : size.height - tailH;
+    final bodyH = math.max(8.0, bodyBottom - bodyTop);
+    if (size.width <= 8.0 || bodyH <= 8.0) return;
+
+    final r = math.min(bodyH * 0.5, size.width * 0.35);
+    final minTipX = r + tailHalfW + 2.0;
+    final maxTipX = math.max(minTipX, size.width - r - tailHalfW - 2.0);
+    final tipX = (size.width * tailCenterXFraction).clamp(minTipX, maxTipX);
+
+    final path = Path();
+    if (!pointUp) {
+      path
+        ..moveTo(r, bodyTop)
+        ..lineTo(size.width - r, bodyTop)
+        ..arcToPoint(
+          Offset(size.width, bodyTop + r),
+          radius: Radius.circular(r),
+          clockwise: true,
+        )
+        ..lineTo(size.width, bodyBottom - r)
+        ..arcToPoint(
+          Offset(size.width - r, bodyBottom),
+          radius: Radius.circular(r),
+          clockwise: true,
+        )
+        ..lineTo(tipX + tailHalfW, bodyBottom)
+        ..lineTo(tipX, size.height)
+        ..lineTo(tipX - tailHalfW, bodyBottom)
+        ..lineTo(r, bodyBottom)
+        ..arcToPoint(
+          Offset(0, bodyBottom - r),
+          radius: Radius.circular(r),
+          clockwise: true,
+        )
+        ..lineTo(0, bodyTop + r)
+        ..arcToPoint(
+          Offset(r, bodyTop),
+          radius: Radius.circular(r),
+          clockwise: true,
+        )
+        ..close();
+    } else {
+      path
+        ..moveTo(r, bodyTop)
+        ..lineTo(tipX - tailHalfW, bodyTop)
+        ..lineTo(tipX, 0)
+        ..lineTo(tipX + tailHalfW, bodyTop)
+        ..lineTo(size.width - r, bodyTop)
+        ..arcToPoint(
+          Offset(size.width, bodyTop + r),
+          radius: Radius.circular(r),
+          clockwise: true,
+        )
+        ..lineTo(size.width, bodyBottom - r)
+        ..arcToPoint(
+          Offset(size.width - r, bodyBottom),
+          radius: Radius.circular(r),
+          clockwise: true,
+        )
+        ..lineTo(r, bodyBottom)
+        ..arcToPoint(
+          Offset(0, bodyBottom - r),
+          radius: Radius.circular(r),
+          clockwise: true,
+        )
+        ..lineTo(0, bodyTop + r)
+        ..arcToPoint(
+          Offset(r, bodyTop),
+          radius: Radius.circular(r),
+          clockwise: true,
+        )
+        ..close();
+    }
+
+    // Soft drop shadow
+    canvas.drawPath(
+      path.shift(const Offset(0, 3.0)),
+      Paint()
+        ..color = isDark ? const Color(0x88000000) : const Color(0x48000000)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 7.0),
+    );
+
+    // Classic glossy gray gradient fill
+    final bodyRect = Rect.fromLTWH(0, bodyTop, size.width, bodyH);
+    canvas.drawPath(
+      path,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          stops: const [0.0, 0.48, 1.0],
+          colors: isDark
+              ? const [Color(0xFF4C5262), Color(0xFF353A47), Color(0xFF252934)]
+              : const [Color(0xFFFCFDFE), Color(0xFFEAECF0), Color(0xFFD2D5DC)],
+        ).createShader(bodyRect)
+        ..style = PaintingStyle.fill
+        ..isAntiAlias = true,
+    );
+
+    // Subtle top bevel sheen inside the pill body
+    canvas.save();
+    canvas.clipPath(path);
+    canvas.drawRect(
+      Rect.fromLTWH(0, bodyTop, size.width, 1.4),
+      Paint()
+        ..color = isDark ? const Color(0x38FFFFFF) : const Color(0xD8FFFFFF),
+    );
+    canvas.restore();
+
+    // Crisp outer border
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = isDark ? const Color(0xFF666E82) : const Color(0xFF9EA3AE)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.0
+        ..strokeJoin = StrokeJoin.round
+        ..isAntiAlias = true,
     );
   }
+
+  @override
+  bool shouldRepaint(covariant _TornePillTooltipPainter oldDelegate) =>
+      oldDelegate.isDark != isDark ||
+      oldDelegate.tailCenterXFraction != tailCenterXFraction ||
+      oldDelegate.pointUp != pointUp;
 }
 
 /// Option item displayed inside [showTorneGoldDropdown].
@@ -1613,13 +2301,18 @@ class TorneDropdownItem<T> {
 
 /// Opens an official gold-bordered dropdown anchored near [anchorContext]
 /// (or centered if no anchor is supplied) with full touch & TV D-pad support.
+/// When [anchorOverButton] is true (used inside modals), the dropdown overlays
+/// the triggering button starting at `anchorRect.top` matching its width.
+/// Selecting an item spawns a rainbow tap ring, moves the pink check circle
+/// immediately, and closes after `130ms`.
 Future<T?> showTorneGoldDropdown<T>({
   required BuildContext context,
   BuildContext? anchorContext,
   required List<TorneDropdownItem<T>> items,
   required T currentValue,
   double? minWidth,
-  double maxWidth = 290,
+  double? maxWidth,
+  bool anchorOverButton = false,
 }) {
   Rect? anchorRect;
   if (anchorContext != null) {
@@ -1643,6 +2336,7 @@ Future<T?> showTorneGoldDropdown<T>({
         currentValue: currentValue,
         minWidth: minWidth,
         maxWidth: maxWidth,
+        anchorOverButton: anchorOverButton,
       );
     },
     transitionBuilder: (_, anim, _, child) {
@@ -1659,20 +2353,50 @@ Future<T?> showTorneGoldDropdown<T>({
   );
 }
 
-class _TorneGoldDropdownOverlay<T> extends StatelessWidget {
+class _TorneGoldDropdownOverlay<T> extends StatefulWidget {
   const _TorneGoldDropdownOverlay({
     required this.anchorRect,
     required this.items,
     required this.currentValue,
     required this.minWidth,
     required this.maxWidth,
+    required this.anchorOverButton,
   });
 
   final Rect? anchorRect;
   final List<TorneDropdownItem<T>> items;
   final T currentValue;
   final double? minWidth;
-  final double maxWidth;
+  final double? maxWidth;
+  final bool anchorOverButton;
+
+  @override
+  State<_TorneGoldDropdownOverlay<T>> createState() =>
+      _TorneGoldDropdownOverlayState<T>();
+}
+
+class _TorneGoldDropdownOverlayState<T>
+    extends State<_TorneGoldDropdownOverlay<T>> {
+  late T _selectedValue = widget.currentValue;
+  bool _closing = false;
+  Timer? _closeTimer;
+
+  @override
+  void dispose() {
+    _closeTimer?.cancel();
+    super.dispose();
+  }
+
+  void _handleSelect(BuildContext rowCtx, T val) {
+    if (_closing) return;
+    _closing = true;
+    showTorneTapRing(rowCtx, borderRadius: BorderRadius.circular(4));
+    setState(() => _selectedValue = val);
+    _closeTimer?.cancel();
+    _closeTimer = Timer(const Duration(milliseconds: 130), () {
+      if (mounted) Navigator.of(context).pop(val);
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1682,23 +2406,36 @@ class _TorneGoldDropdownOverlay<T> extends StatelessWidget {
     final safeTop = mq.padding.top + 8;
     final safeBottom = screen.height - mq.padding.bottom - 12;
 
-    final menuWidth = math.min(
-      screen.width - 16,
-      math.max(minWidth ?? 186, math.min(maxWidth, screen.width * 0.84)),
+    final anchorRect = widget.anchorRect;
+    final double targetWidth;
+    if (widget.anchorOverButton && anchorRect != null) {
+      targetWidth = math.max(widget.minWidth ?? 192, anchorRect.width);
+    } else if (widget.maxWidth != null) {
+      targetWidth = math.max(
+        widget.minWidth ?? 192,
+        math.min(widget.maxWidth!, screen.width * 0.84),
+      );
+    } else {
+      targetWidth = widget.minWidth ?? 192.0;
+    }
+    final menuWidth = math.min(screen.width - 16, targetWidth);
+    final estHeight = math.min(
+      widget.items.length * 38.0 + 6,
+      screen.height * 0.74,
     );
-    final estHeight = math.min(items.length * 38.0 + 6, screen.height * 0.74);
 
     double left = (screen.width - menuWidth) / 2;
     double top = (screen.height - estHeight) / 2;
     if (anchorRect != null) {
-      left = (anchorRect!.center.dx - menuWidth / 2).clamp(
+      left = (anchorRect.center.dx - menuWidth / 2).clamp(
         8.0,
         math.max(8.0, screen.width - menuWidth - 8.0),
       );
-      top = anchorRect!.bottom + 3;
+      top = widget.anchorOverButton ? anchorRect.top : anchorRect.bottom + 3;
       if (top + estHeight > safeBottom) {
         top = math.max(safeTop, safeBottom - estHeight);
       }
+      if (top < safeTop) top = safeTop;
     }
 
     return Material(
@@ -1743,25 +2480,38 @@ class _TorneGoldDropdownOverlay<T> extends StatelessWidget {
                     child: ClipRRect(
                       borderRadius: BorderRadius.circular(5),
                       child: DecoratedBox(
-                        decoration: BoxDecoration(gradient: p.dropdownBgGradient),
+                        decoration: BoxDecoration(
+                          gradient: p.dropdownBgGradient,
+                          border: Border.all(
+                            color: Colors.black.withValues(
+                              alpha: p.isDark ? 0.40 : 0.14,
+                            ),
+                            width: 1.0,
+                          ),
+                        ),
                         child: SingleChildScrollView(
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              for (var i = 0; i < items.length; i++)
+                              for (var i = 0; i < widget.items.length; i++)
                                 _TorneDropdownRow<T>(
-                                  item: items[i],
-                                  selected: items[i].value == currentValue,
-                                  showDivider: i < items.length - 1,
+                                  item: widget.items[i],
+                                  selected:
+                                      widget.items[i].value == _selectedValue,
+                                  showDivider: i < widget.items.length - 1,
                                   autofocus:
-                                      items[i].value == currentValue ||
+                                      widget.items[i].value ==
+                                          widget.currentValue ||
                                       (i == 0 &&
-                                          !items.any(
-                                            (x) => x.value == currentValue,
+                                          !widget.items.any(
+                                            (x) =>
+                                                x.value == widget.currentValue,
                                           )),
-                                  onSelect: () =>
-                                      Navigator.of(context).pop(items[i].value),
+                                  onSelect: (rowCtx) => _handleSelect(
+                                    rowCtx,
+                                    widget.items[i].value,
+                                  ),
                                 ),
                             ],
                           ),
@@ -1792,7 +2542,7 @@ class _TorneDropdownRow<T> extends StatefulWidget {
   final bool selected;
   final bool showDivider;
   final bool autofocus;
-  final VoidCallback onSelect;
+  final void Function(BuildContext rowCtx) onSelect;
 
   @override
   State<_TorneDropdownRow<T>> createState() => _TorneDropdownRowState<T>();
@@ -1806,93 +2556,103 @@ class _TorneDropdownRowState<T> extends State<_TorneDropdownRow<T>> {
   Widget build(BuildContext context) {
     final p = TornePalette.of(context);
     final active = _focused || _hovered;
-    return FocusableActionDetector(
-      autofocus: widget.autofocus,
-      onShowFocusHighlight: (v) {
-        if (_focused != v) setState(() => _focused = v);
-      },
-      onShowHoverHighlight: (v) {
-        if (_hovered != v) setState(() => _hovered = v);
-      },
-      shortcuts: const <ShortcutActivator, Intent>{
-        SingleActivator(LogicalKeyboardKey.select, includeRepeats: false):
-            ActivateIntent(),
-        SingleActivator(LogicalKeyboardKey.enter, includeRepeats: false):
-            ActivateIntent(),
-      },
-      actions: <Type, Action<Intent>>{
-        ActivateIntent: CallbackAction<ActivateIntent>(
-          onInvoke: (_) {
-            widget.onSelect();
-            return null;
-          },
-        ),
-      },
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onSelect,
-        child: Container(
-          width: double.infinity,
-          constraints: const BoxConstraints(minHeight: 37),
-          decoration: BoxDecoration(
-            color: active ? p.dropdownRowHover : Colors.transparent,
-            border: Border(
-              bottom: widget.showDivider
-                  ? BorderSide(color: p.modalDivider)
-                  : BorderSide.none,
-              left: _focused
-                  ? BorderSide(color: p.focusAmber, width: 3)
-                  : BorderSide.none,
-            ),
+    return Builder(
+      builder: (rowCtx) => FocusableActionDetector(
+        autofocus: widget.autofocus,
+        onShowFocusHighlight: (v) {
+          if (_focused != v) setState(() => _focused = v);
+        },
+        onShowHoverHighlight: (v) {
+          if (_hovered != v) setState(() => _hovered = v);
+        },
+        shortcuts: const <ShortcutActivator, Intent>{
+          SingleActivator(LogicalKeyboardKey.select, includeRepeats: false):
+              ActivateIntent(),
+          SingleActivator(LogicalKeyboardKey.enter, includeRepeats: false):
+              ActivateIntent(),
+          SingleActivator(
+            LogicalKeyboardKey.numpadEnter,
+            includeRepeats: false,
+          ): ActivateIntent(),
+          SingleActivator(
+            LogicalKeyboardKey.gameButtonA,
+            includeRepeats: false,
+          ): ActivateIntent(),
+        },
+        actions: <Type, Action<Intent>>{
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              widget.onSelect(rowCtx);
+              return null;
+            },
           ),
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          child: Stack(
-            alignment: Alignment.center,
-            children: [
-              if (widget.selected)
-                Positioned(
-                  left: 0,
-                  child: Container(
-                    width: 18,
-                    height: 18,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      gradient: p.checkOnGradient,
-                      border: Border.all(color: Colors.white),
-                      boxShadow: const [
-                        BoxShadow(
-                          color: Color(0x8CE11D74),
-                          blurRadius: 3,
-                          offset: Offset(0, 1),
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => widget.onSelect(rowCtx),
+          child: Container(
+            width: double.infinity,
+            constraints: const BoxConstraints(minHeight: 37),
+            decoration: BoxDecoration(
+              color: active ? p.dropdownRowHover : Colors.transparent,
+              border: Border(
+                bottom: widget.showDivider
+                    ? BorderSide(color: p.modalDivider)
+                    : BorderSide.none,
+                left: _focused
+                    ? BorderSide(color: p.focusAmber, width: 3)
+                    : BorderSide.none,
+              ),
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                if (widget.selected)
+                  Positioned(
+                    left: 0,
+                    child: Container(
+                      width: 18,
+                      height: 18,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: p.checkOnGradient,
+                        border: Border.all(color: Colors.white),
+                        boxShadow: const [
+                          BoxShadow(
+                            color: Color(0x8CE11D74),
+                            blurRadius: 3,
+                            offset: Offset(0, 1),
+                          ),
+                        ],
+                      ),
+                      child: const Center(
+                        child: Icon(
+                          Icons.check_rounded,
+                          size: 11,
+                          color: Colors.white,
                         ),
-                      ],
+                      ),
                     ),
-                    child: const Center(
-                      child: Icon(
-                        Icons.check_rounded,
-                        size: 11,
-                        color: Colors.white,
+                  ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 24),
+                  child: Text(
+                    widget.item.label,
+                    textAlign: TextAlign.center,
+                    style: appGothicTextStyle(
+                      TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: widget.selected
+                            ? FontWeight.w700
+                            : FontWeight.w500,
+                        color: p.textPrimary,
                       ),
                     ),
                   ),
                 ),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 24),
-                child: Text(
-                  widget.item.label,
-                  textAlign: TextAlign.center,
-                  style: appGothicTextStyle(
-                    TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: widget.selected
-                          ? FontWeight.w700
-                          : FontWeight.w500,
-                      color: p.textPrimary,
-                    ),
-                  ),
-                ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -1900,21 +2660,444 @@ class _TorneDropdownRowState<T> extends State<_TorneDropdownRow<T>> {
   }
 }
 
-/// Result from [showTorneHistoryDropdown] (selecting a keyword or toggling its lock).
-enum TorneHistoryActionKind { select, toggleLock }
+/// Shared HTML-faithful search bar (`30px` height):
+/// - Unfocused: 3D convex bevel, centered text/placeholder, debossed vertical
+///   divider before `[▼]` (when [onOpenHistory] is provided), hidden `[×]`.
+/// - Focused: dark `#07080A` fill, white left-aligned text, `[▼]` hidden,
+///   round `#4A4D55` `18×18` `[×]` shown only when text is non-empty, and a
+///   rainbow tap ring fires on focus gain.
+/// - When [commitOnEnterOnly] is true (Recorded Titles), typing only updates
+///   the buffer; Enter commits via [onCommit] and blurs; Esc or blur restores
+///   [committedQuery]. Clicking `[×]` clears both buffer & committed query
+///   without losing focus.
+class TorneSearchInputBar extends StatefulWidget {
+  const TorneSearchInputBar({
+    super.key,
+    required this.controller,
+    required this.committedQuery,
+    required this.isTv,
+    this.hintText = 'キーワード',
+    this.dialogTitle = 'タイトル・番組詳細で検索',
+    this.commitOnEnterOnly = true,
+    this.onCommit,
+    this.onLiveChanged,
+    this.onClear,
+    this.onOpenHistory,
+  });
 
-class TorneHistoryActionResult {
-  const TorneHistoryActionResult(this.kind, this.keyword);
-  final TorneHistoryActionKind kind;
-  final String keyword;
+  final TextEditingController controller;
+  final String committedQuery;
+  final bool isTv;
+  final String hintText;
+  final String dialogTitle;
+  final bool commitOnEnterOnly;
+  final ValueChanged<String>? onCommit;
+  final ValueChanged<String>? onLiveChanged;
+  final VoidCallback? onClear;
+  final void Function(BuildContext anchorCtx)? onOpenHistory;
+
+  @override
+  State<TorneSearchInputBar> createState() => _TorneSearchInputBarState();
 }
 
-/// Gold-bordered keyword search history dropdown with right-side lock toggles.
-Future<TorneHistoryActionResult?> showTorneHistoryDropdown({
+class _TorneSearchInputBarState extends State<TorneSearchInputBar> {
+  final FocusNode _textFocusNode = FocusNode(debugLabel: 'torneSearchInput');
+  final GlobalKey _groupKey = GlobalKey();
+  bool _inputFocused = false;
+  bool _clearFocused = false;
+  bool _historyFocused = false;
+  bool _suppressBlurRestore = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _textFocusNode.addListener(_onFocusChanged);
+    widget.controller.addListener(_onTextChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant TorneSearchInputBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onTextChanged);
+      widget.controller.addListener(_onTextChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    _textFocusNode.removeListener(_onFocusChanged);
+    widget.controller.removeListener(_onTextChanged);
+    _textFocusNode.dispose();
+    super.dispose();
+  }
+
+  void _onTextChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _onFocusChanged() {
+    final hasFocus = _textFocusNode.hasFocus;
+    if (hasFocus == _inputFocused) return;
+    setState(() => _inputFocused = hasFocus);
+    if (hasFocus) {
+      final ctx = _groupKey.currentContext;
+      if (ctx != null) {
+        showTorneTapRing(ctx, borderRadius: BorderRadius.circular(6));
+      }
+    } else if (widget.commitOnEnterOnly && !_suppressBlurRestore) {
+      if (widget.controller.text != widget.committedQuery) {
+        widget.controller.text = widget.committedQuery;
+      }
+    }
+    _suppressBlurRestore = false;
+  }
+
+  void _handleSubmit(String raw) {
+    final trimmed = raw.trim();
+    _suppressBlurRestore = true;
+    widget.controller.text = trimmed;
+    widget.controller.selection = TextSelection.collapsed(
+      offset: trimmed.length,
+    );
+    widget.onCommit?.call(trimmed);
+    _textFocusNode.unfocus();
+  }
+
+  void _handleClear() {
+    _suppressBlurRestore = true;
+    widget.controller.clear();
+    widget.onClear?.call();
+    if (!widget.isTv) {
+      _textFocusNode.requestFocus();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = TornePalette.of(context);
+    final hasText = widget.controller.text.isNotEmpty;
+    final showBlackFocused = !widget.isTv && _inputFocused;
+    final showClearBtn = hasText && (showBlackFocused || widget.isTv);
+    final showHistoryBtn = widget.onOpenHistory != null && !showBlackFocused;
+
+    final Widget innerRow = Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Expanded(
+          child: widget.isTv
+              ? Padding(
+                  padding: const EdgeInsets.only(left: 10, right: 4),
+                  child: Center(
+                    child: FireTvTextInputField(
+                      controller: widget.controller,
+                      hintText: widget.hintText,
+                      dialogTitle: widget.dialogTitle,
+                      showClearButton: false,
+                      frameless: true,
+                      onChanged: (value) {
+                        if (!widget.commitOnEnterOnly) {
+                          widget.onLiveChanged?.call(value);
+                        }
+                      },
+                      onSubmitted: (value) {
+                        final trimmed = value.trim();
+                        widget.controller.text = trimmed;
+                        widget.onCommit?.call(trimmed);
+                      },
+                    ),
+                  ),
+                )
+              : Focus(
+                  canRequestFocus: false,
+                  onKeyEvent: (node, event) {
+                    if (event is KeyDownEvent &&
+                        event.logicalKey == LogicalKeyboardKey.escape) {
+                      _suppressBlurRestore = true;
+                      widget.controller.text = widget.committedQuery;
+                      _textFocusNode.unfocus();
+                      return KeyEventResult.handled;
+                    }
+                    return KeyEventResult.ignored;
+                  },
+                  child: Center(
+                    child: TextField(
+                      controller: widget.controller,
+                      focusNode: _textFocusNode,
+                      textAlign:
+                          showBlackFocused ? TextAlign.left : TextAlign.center,
+                      textInputAction: TextInputAction.search,
+                      cursorColor: Colors.white,
+                      style: appGothicTextStyle(
+                        TextStyle(
+                          fontSize: 13,
+                          height: 1.2,
+                          color: showBlackFocused
+                              ? Colors.white
+                              : p.textPrimary,
+                        ),
+                      ),
+                      decoration: InputDecoration(
+                        hintText: widget.hintText,
+                        hintStyle: appGothicTextStyle(
+                          TextStyle(
+                            fontSize: 12.5,
+                            height: 1.2,
+                            color: showBlackFocused
+                                ? Colors.white.withValues(alpha: 0.45)
+                                : p.textMuted,
+                          ),
+                        ),
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        isDense: true,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 0,
+                        ),
+                      ),
+                      onChanged: (value) {
+                        if (!widget.commitOnEnterOnly) {
+                          widget.onLiveChanged?.call(value);
+                        }
+                      },
+                      onSubmitted: _handleSubmit,
+                    ),
+                  ),
+                ),
+        ),
+        if (showClearBtn)
+          Listener(
+            onPointerDown: (_) {
+              // Prevent blur from restoring the previous query before tap fires.
+              _suppressBlurRestore = true;
+            },
+            child: FocusableActionDetector(
+              onShowFocusHighlight: (v) {
+                if (_clearFocused != v) setState(() => _clearFocused = v);
+              },
+              shortcuts: const <ShortcutActivator, Intent>{
+                SingleActivator(
+                  LogicalKeyboardKey.select,
+                  includeRepeats: false,
+                ): ActivateIntent(),
+                SingleActivator(
+                  LogicalKeyboardKey.enter,
+                  includeRepeats: false,
+                ): ActivateIntent(),
+                SingleActivator(
+                  LogicalKeyboardKey.numpadEnter,
+                  includeRepeats: false,
+                ): ActivateIntent(),
+                SingleActivator(
+                  LogicalKeyboardKey.gameButtonA,
+                  includeRepeats: false,
+                ): ActivateIntent(),
+              },
+              actions: <Type, Action<Intent>>{
+                ActivateIntent: CallbackAction<ActivateIntent>(
+                  onInvoke: (_) {
+                    _handleClear();
+                    return null;
+                  },
+                ),
+              },
+              child: GestureDetector(
+                key: const ValueKey('torne_search_clear_button'),
+                behavior: HitTestBehavior.opaque,
+                onTap: _handleClear,
+                child: Tooltip(
+                  message: '検索キーワードをクリア',
+                  child: Container(
+                    width: 28,
+                    alignment: Alignment.center,
+                    decoration: _clearFocused
+                        ? BoxDecoration(
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(color: p.focusAmber, width: 1.8),
+                          )
+                        : null,
+                    child: Container(
+                      width: 18,
+                      height: 18,
+                      decoration: const BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: Color(0xFF4A4D55),
+                      ),
+                      alignment: Alignment.center,
+                      child: const Icon(
+                        Icons.close_rounded,
+                        size: 12,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        if (showHistoryBtn) ...[
+          // Vertical debossed divider between input and [▼] button
+          SizedBox(
+            width: 2,
+            child: Row(
+              children: [
+                Container(
+                  width: 1,
+                  color: p.isDark
+                      ? Colors.black.withValues(alpha: 0.45)
+                      : Colors.black.withValues(alpha: 0.14),
+                ),
+                Container(
+                  width: 1,
+                  color: p.isDark
+                      ? Colors.white.withValues(alpha: 0.08)
+                      : Colors.white.withValues(alpha: 0.72),
+                ),
+              ],
+            ),
+          ),
+          Builder(
+            builder: (histBtnCtx) {
+              void openHist() {
+                showTorneTapRing(
+                  histBtnCtx,
+                  borderRadius: const BorderRadius.horizontal(
+                    right: Radius.circular(6),
+                  ),
+                );
+                final anchorCtx = _groupKey.currentContext ?? histBtnCtx;
+                widget.onOpenHistory?.call(anchorCtx);
+              }
+
+              return FocusableActionDetector(
+                onShowFocusHighlight: (v) {
+                  if (_historyFocused != v) setState(() => _historyFocused = v);
+                },
+                shortcuts: const <ShortcutActivator, Intent>{
+                  SingleActivator(
+                    LogicalKeyboardKey.select,
+                    includeRepeats: false,
+                  ): ActivateIntent(),
+                  SingleActivator(
+                    LogicalKeyboardKey.enter,
+                    includeRepeats: false,
+                  ): ActivateIntent(),
+                  SingleActivator(
+                    LogicalKeyboardKey.numpadEnter,
+                    includeRepeats: false,
+                  ): ActivateIntent(),
+                  SingleActivator(
+                    LogicalKeyboardKey.gameButtonA,
+                    includeRepeats: false,
+                  ): ActivateIntent(),
+                },
+                actions: <Type, Action<Intent>>{
+                  ActivateIntent: CallbackAction<ActivateIntent>(
+                    onInvoke: (_) {
+                      openHist();
+                      return null;
+                    },
+                  ),
+                },
+                child: GestureDetector(
+                  key: const ValueKey('torne_search_history_button'),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: openHist,
+                  child: Tooltip(
+                    message: '検索履歴を表示',
+                    child: Container(
+                      width: 30,
+                      alignment: Alignment.center,
+                      decoration: _historyFocused
+                          ? BoxDecoration(
+                              borderRadius: const BorderRadius.horizontal(
+                                right: Radius.circular(5),
+                              ),
+                              border: Border.all(
+                                color: p.focusAmber,
+                                width: 1.8,
+                              ),
+                            )
+                          : null,
+                      child: Text(
+                        '▼',
+                        style: TextStyle(fontSize: 10, color: p.textMuted),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ],
+      ],
+    );
+
+    return KeyedSubtree(
+      key: _groupKey,
+      child: SizedBox(
+        height: 30,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            // Background layer switches smoothly without changing innerRow's
+            // widget tree depth so TextField never unmounts on focus change.
+            Positioned.fill(
+              child: IgnorePointer(
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 140),
+                  child: showBlackFocused
+                      ? Container(
+                          key: const ValueKey('focused_black'),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF07080A),
+                            borderRadius: BorderRadius.circular(6),
+                            boxShadow: const [
+                              BoxShadow(
+                                color: Color(0x73000000),
+                                blurRadius: 3,
+                                offset: Offset(0, 1),
+                              ),
+                            ],
+                          ),
+                        )
+                      : const Torne3DBox(
+                          key: ValueKey('unfocused_3d'),
+                          height: 30,
+                          borderRadius: 6,
+                          innerRadius: 4,
+                          padding: EdgeInsets.zero,
+                          child: SizedBox.expand(),
+                        ),
+                ),
+              ),
+            ),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(6),
+              child: innerRow,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Gold-bordered 4-section keyword search history dropdown matching HTML:
+/// `[Protected pinned] -> (指定なし) -> [Normal history] -> 履歴を削除`.
+///
+/// Lock toggles and `履歴を削除` update in-place while keeping the dropdown open;
+/// selecting a keyword (or `(指定なし)`) animates the pink check circle first
+/// and closes after `130ms`.
+Future<String?> showTorneHistoryDropdown({
   required BuildContext context,
   BuildContext? anchorContext,
   required List<({String keyword, bool locked})> entries,
   required String currentQuery,
+  required Future<void> Function(String keyword) onToggleLock,
+  required Future<int> Function() onClearUnlocked,
 }) {
   Rect? anchorRect;
   if (anchorContext != null) {
@@ -1923,30 +3106,163 @@ Future<TorneHistoryActionResult?> showTorneHistoryDropdown({
       anchorRect = box.localToGlobal(Offset.zero) & box.size;
     }
   }
-  return showGeneralDialog<TorneHistoryActionResult>(
+  return showGeneralDialog<String>(
     context: context,
     barrierDismissible: true,
     barrierLabel: '検索履歴を閉じる',
     barrierColor: const Color(0x29000000),
-    transitionDuration: const Duration(milliseconds: 150),
+    transitionDuration: const Duration(milliseconds: 160),
     pageBuilder: (dialogCtx, _, _) {
-      final p = TornePalette.of(dialogCtx);
-      final mq = MediaQuery.of(dialogCtx);
-      final screen = mq.size;
-      final top = anchorRect != null
-          ? (anchorRect.bottom + 4).clamp(mq.padding.top + 8, screen.height * 0.5)
-          : mq.padding.top + 109.0;
-      final width = math.min(screen.width - 24, 348.0);
-      final left = (screen.width - width) / 2;
+      return _TorneHistoryDropdownDialog(
+        anchorRect: anchorRect,
+        initialEntries: entries,
+        initialQuery: currentQuery,
+        onToggleLock: onToggleLock,
+        onClearUnlocked: onClearUnlocked,
+      );
+    },
+    transitionBuilder: (_, anim, _, child) {
+      final curved = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
+      return FadeTransition(
+        opacity: curved,
+        child: SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(0, -0.025),
+            end: Offset.zero,
+          ).animate(curved),
+          child: ScaleTransition(
+            alignment: Alignment.topCenter,
+            scale: Tween<double>(begin: 0.96, end: 1.0).animate(curved),
+            child: child,
+          ),
+        ),
+      );
+    },
+  );
+}
 
-      return Material(
-        type: MaterialType.transparency,
+class _HistorySnapItem {
+  _HistorySnapItem({required this.keyword, required this.locked});
+  final String keyword;
+  bool locked;
+}
+
+class _TorneHistoryDropdownDialog extends StatefulWidget {
+  const _TorneHistoryDropdownDialog({
+    required this.anchorRect,
+    required this.initialEntries,
+    required this.initialQuery,
+    required this.onToggleLock,
+    required this.onClearUnlocked,
+  });
+
+  final Rect? anchorRect;
+  final List<({String keyword, bool locked})> initialEntries;
+  final String initialQuery;
+  final Future<void> Function(String keyword) onToggleLock;
+  final Future<int> Function() onClearUnlocked;
+
+  @override
+  State<_TorneHistoryDropdownDialog> createState() =>
+      _TorneHistoryDropdownDialogState();
+}
+
+class _TorneHistoryDropdownDialogState
+    extends State<_TorneHistoryDropdownDialog> {
+  late List<_HistorySnapItem> _pinned;
+  late List<_HistorySnapItem> _normal;
+  late String _activeQuery;
+  bool _closing = false;
+  Timer? _closeTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _pinned = [
+      for (final e in widget.initialEntries)
+        if (e.locked) _HistorySnapItem(keyword: e.keyword, locked: true),
+    ];
+    _normal = [
+      for (final e in widget.initialEntries)
+        if (!e.locked) _HistorySnapItem(keyword: e.keyword, locked: false),
+    ];
+    _activeQuery = widget.initialQuery.trim();
+  }
+
+  @override
+  void dispose() {
+    _closeTimer?.cancel();
+    super.dispose();
+  }
+
+  void _selectAndClose(BuildContext rowCtx, String keyword) {
+    if (_closing) return;
+    _closing = true;
+    showTorneTapRing(rowCtx, borderRadius: BorderRadius.circular(4));
+    setState(() => _activeQuery = keyword.trim());
+    _closeTimer?.cancel();
+    _closeTimer = Timer(const Duration(milliseconds: 130), () {
+      if (mounted) Navigator.of(context).pop(keyword);
+    });
+  }
+
+  Future<void> _handleToggleLock(
+    BuildContext btnCtx,
+    _HistorySnapItem item,
+  ) async {
+    if (_closing) return;
+    showTorneTapRing(btnCtx, borderRadius: BorderRadius.circular(999));
+    setState(() => item.locked = !item.locked);
+    await widget.onToggleLock(item.keyword);
+  }
+
+  Future<void> _handleClearUnlocked(BuildContext rowCtx) async {
+    if (_closing) return;
+    showTorneTapRing(rowCtx, borderRadius: BorderRadius.circular(4));
+    final removed = await widget.onClearUnlocked();
+    if (!mounted) return;
+    setState(() {
+      final surviving = <_HistorySnapItem>[
+        for (final item in _pinned)
+          if (item.locked) item,
+        for (final item in _normal)
+          if (item.locked) item,
+      ];
+      _pinned = surviving;
+      _normal = <_HistorySnapItem>[];
+    });
+    showSnack(
+      context,
+      removed > 0
+          ? '未保護の履歴を$removed件削除しました（保護済みは維持）'
+          : '保護された履歴のみ残っています',
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = TornePalette.of(context);
+    final mq = MediaQuery.of(context);
+    final screen = mq.size;
+    final anchorRect = widget.anchorRect;
+    final top = anchorRect != null
+        ? (anchorRect.bottom + 4).clamp(mq.padding.top + 8, screen.height * 0.5)
+        : mq.padding.top + 109.0;
+    final width = math.min(screen.width - 24, 348.0);
+    final left = (screen.width - width) / 2;
+    final activeLower = _activeQuery.toLowerCase();
+
+    return Material(
+      type: MaterialType.transparency,
+      child: FocusScope(
+        autofocus: true,
+        onKeyEvent: swallowActivateRepeatKeyEvent,
         child: Stack(
           children: [
             Positioned.fill(
               child: GestureDetector(
                 behavior: HitTestBehavior.translucent,
-                onTap: () => Navigator.of(dialogCtx).pop(),
+                onTap: () => Navigator.of(context).pop(),
               ),
             ),
             Positioned(
@@ -1954,7 +3270,7 @@ Future<TorneHistoryActionResult?> showTorneHistoryDropdown({
               bottom: mq.padding.bottom + 22,
               child: TorneCloseFab(
                 tooltip: '検索履歴を閉じる',
-                onPressed: () => Navigator.of(dialogCtx).pop(),
+                onPressed: () => Navigator.of(context).pop(),
               ),
             ),
             Positioned(
@@ -1965,79 +3281,84 @@ Future<TorneHistoryActionResult?> showTorneHistoryDropdown({
                 constraints: BoxConstraints(
                   maxHeight: math.max(120, screen.height - top - 88),
                 ),
-                child: FocusScope(
-                  autofocus: true,
-                  onKeyEvent: swallowActivateRepeatKeyEvent,
-                  child: Container(
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(7),
-                      border: Border.all(color: p.dropdownBorder, width: 1.8),
-                      gradient: p.dropdownBevelGradient,
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(
-                            alpha: p.isDark ? 0.72 : 0.38,
-                          ),
-                          blurRadius: 26,
-                          offset: const Offset(0, 8),
+                child: Container(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(color: p.dropdownBorder, width: 1.8),
+                    gradient: p.dropdownBevelGradient,
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(
+                          alpha: p.isDark ? 0.72 : 0.38,
                         ),
-                      ],
-                    ),
-                    padding: const EdgeInsets.all(2),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(5),
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(gradient: p.dropdownBgGradient),
-                        child: entries.isEmpty
-                            ? Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                  vertical: 14,
-                                ),
-                                child: Text(
-                                  '検索履歴はありません',
-                                  textAlign: TextAlign.center,
-                                  style: appGothicTextStyle(
-                                    TextStyle(
-                                      fontSize: 12.5,
-                                      color: p.textMuted,
-                                    ),
-                                  ),
-                                ),
-                              )
-                            : SingleChildScrollView(
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    for (var i = 0; i < entries.length; i++)
-                                      _TorneHistoryRow(
-                                        keyword: entries[i].keyword,
-                                        locked: entries[i].locked,
-                                        selected:
-                                            entries[i].keyword.toLowerCase() ==
-                                            currentQuery.trim().toLowerCase(),
-                                        showDivider: i < entries.length - 1,
-                                        autofocus: i == 0,
-                                        onSelect: () => Navigator.of(dialogCtx).pop(
-                                          TorneHistoryActionResult(
-                                            TorneHistoryActionKind.select,
-                                            entries[i].keyword,
-                                          ),
-                                        ),
-                                        onToggleLock: () =>
-                                            Navigator.of(dialogCtx).pop(
-                                              TorneHistoryActionResult(
-                                                TorneHistoryActionKind
-                                                    .toggleLock,
-                                                entries[i].keyword,
-                                              ),
-                                            ),
-                                      ),
-                                  ],
+                        blurRadius: 26,
+                        offset: const Offset(0, 8),
+                      ),
+                    ],
+                  ),
+                  padding: const EdgeInsets.all(2),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(5),
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(gradient: p.dropdownBgGradient),
+                      child: SingleChildScrollView(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            // 1. Pinned (locked) entries at top
+                            for (var i = 0; i < _pinned.length; i++)
+                              _TorneHistoryRow(
+                                keyword: _pinned[i].keyword,
+                                locked: _pinned[i].locked,
+                                selected:
+                                    _pinned[i].keyword.toLowerCase() ==
+                                    activeLower,
+                                showDivider: true,
+                                autofocus: i == 0,
+                                onSelect: (ctx) =>
+                                    _selectAndClose(ctx, _pinned[i].keyword),
+                                onToggleLock: (ctx) => unawaited(
+                                  _handleToggleLock(ctx, _pinned[i]),
                                 ),
                               ),
+                            // 2. "(指定なし)" row
+                            _TorneHistoryActionRow(
+                              key: const ValueKey('torne_history_none_row'),
+                              label: '(指定なし)',
+                              selected: activeLower.isEmpty,
+                              showDivider: true,
+                              autofocus: _pinned.isEmpty,
+                              onActivate: (ctx) => _selectAndClose(ctx, ''),
+                            ),
+                            // 3. Normal (unlocked) entries
+                            for (var i = 0; i < _normal.length; i++)
+                              _TorneHistoryRow(
+                                keyword: _normal[i].keyword,
+                                locked: _normal[i].locked,
+                                selected:
+                                    _normal[i].keyword.toLowerCase() ==
+                                    activeLower,
+                                showDivider: true,
+                                autofocus: false,
+                                onSelect: (ctx) =>
+                                    _selectAndClose(ctx, _normal[i].keyword),
+                                onToggleLock: (ctx) => unawaited(
+                                  _handleToggleLock(ctx, _normal[i]),
+                                ),
+                              ),
+                            // 4. "履歴を削除" footer action row
+                            _TorneHistoryActionRow(
+                              key: const ValueKey('torne_history_clear_row'),
+                              label: '履歴を削除',
+                              selected: false,
+                              showDivider: false,
+                              autofocus: false,
+                              onActivate: (ctx) =>
+                                  unawaited(_handleClearUnlocked(ctx)),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -2046,13 +3367,148 @@ Future<TorneHistoryActionResult?> showTorneHistoryDropdown({
             ),
           ],
         ),
-      );
-    },
-    transitionBuilder: (_, anim, _, child) {
-      final curved = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
-      return FadeTransition(opacity: curved, child: child);
-    },
-  );
+      ),
+    );
+  }
+}
+
+class _TorneHistoryActionRow extends StatefulWidget {
+  const _TorneHistoryActionRow({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.showDivider,
+    required this.autofocus,
+    required this.onActivate,
+  });
+
+  final String label;
+  final bool selected;
+  final bool showDivider;
+  final bool autofocus;
+  final void Function(BuildContext ctx) onActivate;
+
+  @override
+  State<_TorneHistoryActionRow> createState() => _TorneHistoryActionRowState();
+}
+
+class _TorneHistoryActionRowState extends State<_TorneHistoryActionRow> {
+  bool _focused = false;
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = TornePalette.of(context);
+    return Builder(
+      builder: (rowCtx) => FocusableActionDetector(
+        autofocus: widget.autofocus,
+        onShowFocusHighlight: (v) {
+          if (_focused != v) setState(() => _focused = v);
+        },
+        onShowHoverHighlight: (v) {
+          if (_hovered != v) setState(() => _hovered = v);
+        },
+        shortcuts: const <ShortcutActivator, Intent>{
+          SingleActivator(
+            LogicalKeyboardKey.select,
+            includeRepeats: false,
+          ): ActivateIntent(),
+          SingleActivator(
+            LogicalKeyboardKey.enter,
+            includeRepeats: false,
+          ): ActivateIntent(),
+          SingleActivator(
+            LogicalKeyboardKey.numpadEnter,
+            includeRepeats: false,
+          ): ActivateIntent(),
+          SingleActivator(
+            LogicalKeyboardKey.gameButtonA,
+            includeRepeats: false,
+          ): ActivateIntent(),
+        },
+        actions: <Type, Action<Intent>>{
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              widget.onActivate(rowCtx);
+              return null;
+            },
+          ),
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => widget.onActivate(rowCtx),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 37),
+            decoration: BoxDecoration(
+              color: (_focused || _hovered)
+                  ? p.dropdownRowHover
+                  : Colors.transparent,
+              border: Border(
+                bottom: widget.showDivider
+                    ? BorderSide(color: p.modalDivider)
+                    : BorderSide.none,
+              ),
+              boxShadow: _focused
+                  ? [
+                      BoxShadow(
+                        color: p.focusAmber,
+                        blurRadius: 0,
+                        spreadRadius: -1.5,
+                      ),
+                    ]
+                  : null,
+            ),
+            child: SizedBox(
+              height: 37,
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  if (widget.selected)
+                    Positioned(
+                      left: 10,
+                      child: Container(
+                        width: 18,
+                        height: 18,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          gradient: p.checkOnGradient,
+                          border: Border.all(color: Colors.white),
+                        ),
+                        child: const Center(
+                          child: Icon(
+                            Icons.check_rounded,
+                            size: 11,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 34),
+                    child: Text(
+                      widget.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style: appGothicTextStyle(
+                        TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: widget.selected
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                          color: p.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _TorneHistoryRow extends StatefulWidget {
@@ -2071,8 +3527,8 @@ class _TorneHistoryRow extends StatefulWidget {
   final bool selected;
   final bool showDivider;
   final bool autofocus;
-  final VoidCallback onSelect;
-  final VoidCallback onToggleLock;
+  final void Function(BuildContext ctx) onSelect;
+  final void Function(BuildContext ctx) onToggleLock;
 
   @override
   State<_TorneHistoryRow> createState() => _TorneHistoryRowState();
@@ -2081,6 +3537,7 @@ class _TorneHistoryRow extends StatefulWidget {
 class _TorneHistoryRowState extends State<_TorneHistoryRow> {
   bool _focused = false;
   bool _hovered = false;
+  bool _lockFocused = false;
 
   @override
   Widget build(BuildContext context) {
@@ -2098,13 +3555,98 @@ class _TorneHistoryRowState extends State<_TorneHistoryRow> {
       child: Row(
         children: [
           Expanded(
-            child: FocusableActionDetector(
-              autofocus: widget.autofocus,
+            child: Builder(
+              builder: (rowCtx) => FocusableActionDetector(
+                autofocus: widget.autofocus,
+                onShowFocusHighlight: (v) {
+                  if (_focused != v) setState(() => _focused = v);
+                },
+                onShowHoverHighlight: (v) {
+                  if (_hovered != v) setState(() => _hovered = v);
+                },
+                shortcuts: const <ShortcutActivator, Intent>{
+                  SingleActivator(
+                    LogicalKeyboardKey.select,
+                    includeRepeats: false,
+                  ): ActivateIntent(),
+                  SingleActivator(
+                    LogicalKeyboardKey.enter,
+                    includeRepeats: false,
+                  ): ActivateIntent(),
+                  SingleActivator(
+                    LogicalKeyboardKey.numpadEnter,
+                    includeRepeats: false,
+                  ): ActivateIntent(),
+                  SingleActivator(
+                    LogicalKeyboardKey.gameButtonA,
+                    includeRepeats: false,
+                  ): ActivateIntent(),
+                },
+                actions: <Type, Action<Intent>>{
+                  ActivateIntent: CallbackAction<ActivateIntent>(
+                    onInvoke: (_) {
+                      widget.onSelect(rowCtx);
+                      return null;
+                    },
+                  ),
+                },
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => widget.onSelect(rowCtx),
+                  child: SizedBox(
+                    height: 37,
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        if (widget.selected)
+                          Positioned(
+                            left: 10,
+                            child: Container(
+                              width: 18,
+                              height: 18,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                gradient: p.checkOnGradient,
+                                border: Border.all(color: Colors.white),
+                              ),
+                              child: const Center(
+                                child: Icon(
+                                  Icons.check_rounded,
+                                  size: 11,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                          ),
+                        Padding(
+                          padding: const EdgeInsets.only(left: 34, right: 6),
+                          child: Text(
+                            widget.keyword,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: appGothicTextStyle(
+                              TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: widget.selected
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                color: p.textPrimary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Builder(
+            builder: (lockCtx) => FocusableActionDetector(
               onShowFocusHighlight: (v) {
-                if (_focused != v) setState(() => _focused = v);
-              },
-              onShowHoverHighlight: (v) {
-                if (_hovered != v) setState(() => _hovered = v);
+                if (_lockFocused != v) setState(() => _lockFocused = v);
               },
               shortcuts: const <ShortcutActivator, Intent>{
                 SingleActivator(
@@ -2115,78 +3657,54 @@ class _TorneHistoryRowState extends State<_TorneHistoryRow> {
                   LogicalKeyboardKey.enter,
                   includeRepeats: false,
                 ): ActivateIntent(),
+                SingleActivator(
+                  LogicalKeyboardKey.numpadEnter,
+                  includeRepeats: false,
+                ): ActivateIntent(),
+                SingleActivator(
+                  LogicalKeyboardKey.gameButtonA,
+                  includeRepeats: false,
+                ): ActivateIntent(),
               },
               actions: <Type, Action<Intent>>{
                 ActivateIntent: CallbackAction<ActivateIntent>(
                   onInvoke: (_) {
-                    widget.onSelect();
+                    widget.onToggleLock(lockCtx);
                     return null;
                   },
                 ),
               },
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: widget.onSelect,
-                child: SizedBox(
-                  height: 37,
-                  child: Stack(
+              child: Tooltip(
+                message: widget.locked
+                    ? '履歴の保護を解除'
+                    : '履歴を保護（一括削除の対象外）',
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => widget.onToggleLock(lockCtx),
+                  child: Container(
+                    width: 38,
+                    height: 37,
                     alignment: Alignment.center,
-                    children: [
-                      if (widget.selected)
-                        Positioned(
-                          left: 10,
-                          child: Container(
-                            width: 18,
-                            height: 18,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              gradient: p.checkOnGradient,
-                              border: Border.all(color: Colors.white),
-                            ),
-                            child: const Center(
-                              child: Icon(
-                                Icons.check_rounded,
-                                size: 11,
-                                color: Colors.white,
-                              ),
-                            ),
-                          ),
-                        ),
-                      Padding(
-                        padding: const EdgeInsets.only(left: 34, right: 6),
-                        child: Text(
-                          widget.keyword,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          textAlign: TextAlign.center,
-                          style: appGothicTextStyle(
-                            TextStyle(
-                              fontSize: 13.5,
-                              fontWeight: widget.selected
-                                  ? FontWeight.w700
-                                  : FontWeight.w500,
-                              color: p.textPrimary,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
+                    decoration: _lockFocused
+                        ? BoxDecoration(
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(color: p.focusAmber, width: 1.8),
+                          )
+                        : null,
+                    child: TorneLockIcon(
+                      width: 17,
+                      height: 18,
+                      color: widget.locked
+                          ? Colors.white
+                          : (p.isDark
+                                ? const Color(0xFF5A606E)
+                                : const Color(0xFFB5B9C2)),
+                      debossed: !widget.locked && !p.isDark,
+                      whiteDropShadow: widget.locked,
+                    ),
                   ),
                 ),
               ),
-            ),
-          ),
-          IconButton(
-            onPressed: widget.onToggleLock,
-            tooltip: widget.locked ? '履歴の保護を解除' : '履歴を保護',
-            icon: TorneLockIcon(
-              width: 15,
-              height: 17,
-              color: widget.locked
-                  ? Colors.white
-                  : (p.isDark
-                        ? const Color(0xFF525764)
-                        : const Color(0xFFC4C7CE)),
             ),
           ),
         ],
@@ -2267,40 +3785,40 @@ Future<void> showTorneRightActionDrawer({
 
       return Material(
         type: MaterialType.transparency,
-        child: Stack(
-          children: [
-            Positioned.fill(
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () => Navigator.of(dialogCtx).pop(),
+        child: FocusScope(
+          autofocus: true,
+          onKeyEvent: swallowActivateRepeatKeyEvent,
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => Navigator.of(dialogCtx).pop(),
+                  child: FadeTransition(
+                    opacity: anim,
+                    child: ColoredBox(color: backdropColor),
+                  ),
+                ),
+              ),
+              ?focusPreview,
+              Positioned(
+                left: 16,
+                bottom: mq.padding.bottom + 22,
                 child: FadeTransition(
                   opacity: anim,
-                  child: ColoredBox(color: backdropColor),
+                  child: TorneCloseFab(
+                    tooltip: 'メニューを閉じる',
+                    onPressed: () => Navigator.of(dialogCtx).pop(),
+                  ),
                 ),
               ),
-            ),
-            ?focusPreview,
-            Positioned(
-              left: 16,
-              bottom: mq.padding.bottom + 22,
-              child: FadeTransition(
-                opacity: anim,
-                child: TorneCloseFab(
-                  tooltip: 'メニューを閉じる',
-                  onPressed: () => Navigator.of(dialogCtx).pop(),
-                ),
-              ),
-            ),
-            Positioned(
-              top: 0,
-              right: 0,
-              bottom: 0,
-              width: drawerWidth,
-              child: SlideTransition(
-                position: slide,
-                child: FocusScope(
-                  autofocus: true,
-                  onKeyEvent: swallowActivateRepeatKeyEvent,
+              Positioned(
+                top: 0,
+                right: 0,
+                bottom: 0,
+                width: drawerWidth,
+                child: SlideTransition(
+                  position: slide,
                   child: Container(
                     decoration: BoxDecoration(
                       gradient: p.drawerBgGradient,
@@ -2315,49 +3833,54 @@ Future<void> showTorneRightActionDrawer({
                         ),
                       ],
                     ),
-                    child: SafeArea(
-                      left: false,
-                      right: false,
-                      child: SingleChildScrollView(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            ruledRow(),
-                            ruledRow(),
-                            ruledRow(
-                              child: headerNote != null && headerNote.isNotEmpty
-                                  ? Text(
-                                      headerNote,
-                                      style: appGothicTextStyle(
-                                        TextStyle(
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w700,
-                                          color: p.textMuted,
-                                        ),
-                                      ),
-                                    )
-                                  : null,
-                            ),
-                            for (var i = 0; i < actions.length; i++)
-                              _TorneDrawerRow(
-                                action: actions[i],
-                                autofocus: i == 0,
-                                onTrigger: () {
-                                  Navigator.of(dialogCtx).pop();
-                                  actions[i].onTap();
-                                },
+                    child: SingleChildScrollView(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (mq.padding.top > 0)
+                            Container(
+                              height: mq.padding.top,
+                              decoration: BoxDecoration(
+                                border: Border(
+                                  bottom: BorderSide(color: p.drawerRowBorder),
+                                ),
                               ),
-                            for (var i = 0; i < trailingEmptyCount; i++)
-                              ruledRow(),
-                          ],
-                        ),
+                            ),
+                          ruledRow(),
+                          ruledRow(),
+                          ruledRow(
+                            child: headerNote != null && headerNote.isNotEmpty
+                                ? Text(
+                                    headerNote,
+                                    style: appGothicTextStyle(
+                                      TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: p.textMuted,
+                                      ),
+                                    ),
+                                  )
+                                : null,
+                          ),
+                          for (var i = 0; i < actions.length; i++)
+                            _TorneDrawerRow(
+                              action: actions[i],
+                              autofocus: i == 0,
+                              onTrigger: () {
+                                Navigator.of(dialogCtx).pop();
+                                actions[i].onTap();
+                              },
+                            ),
+                          for (var i = 0; i < trailingEmptyCount; i++)
+                            ruledRow(),
+                        ],
                       ),
                     ),
                   ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       );
     },
@@ -2408,6 +3931,10 @@ class _TorneDrawerRowState extends State<_TorneDrawerRow> {
         SingleActivator(LogicalKeyboardKey.select, includeRepeats: false):
             ActivateIntent(),
         SingleActivator(LogicalKeyboardKey.enter, includeRepeats: false):
+            ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.numpadEnter, includeRepeats: false):
+            ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.gameButtonA, includeRepeats: false):
             ActivateIntent(),
       },
       actions: <Type, Action<Intent>>{
@@ -2500,177 +4027,295 @@ class _TorneDrawerRowState extends State<_TorneDrawerRow> {
   }
 }
 
-/// Official torne sky-blue glossy completion dialog (`録画予約の完了` etc.).
+/// Official torne sky-blue glossy completion dialog (`録画予約の完了` etc.)
+/// with `scale(0.95 -> 1.0)` card entrance and `90ms` OK tap-ring close delay.
 Future<void> showTorneDoneDialog({
   required BuildContext context,
   required String title,
   required String headline,
   required String programmeTitle,
 }) {
-  return showDialog<void>(
+  return showGeneralDialog<void>(
     context: context,
+    barrierDismissible: true,
+    barrierLabel: '完了ダイアログを閉じる',
     barrierColor: const Color(0x7A000000),
-    builder: (dialogCtx) {
-      final p = TornePalette.of(dialogCtx);
-      return Dialog(
-        backgroundColor: Colors.transparent,
-        insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
-        child: TorneDoubleRimDialog(
-          maxWidth: 296,
-          padding: const EdgeInsets.fromLTRB(10, 10, 10, 11),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // Sky-blue glossy pill header + left circular 'i' orb
-              SizedBox(
-                height: 34,
-                child: Stack(
-                  clipBehavior: Clip.none,
-                  alignment: Alignment.centerLeft,
-                  children: [
-                    Container(
-                      height: 32,
-                      width: double.infinity,
-                      padding: const EdgeInsets.only(left: 42, right: 12),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        gradient: const LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          stops: [0.0, 0.48, 0.52, 1.0],
-                          colors: [
-                            Color(0xFF98D3FF),
-                            Color(0xFF63ACE8),
-                            Color(0xFF4D97DC),
-                            Color(0xFF6CB4ED),
-                          ],
-                        ),
-                        boxShadow: const [
-                          BoxShadow(
-                            color: Color(0x3D000000),
-                            blurRadius: 4,
-                            offset: Offset(0, 1.5),
-                          ),
-                        ],
-                      ),
-                      alignment: Alignment.centerLeft,
-                      child: Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: appGothicTextStyle(
-                          const TextStyle(
-                            color: Colors.white,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w700,
-                            shadows: [
-                              Shadow(
-                                color: Color(0x8C003C82),
-                                offset: Offset(0, 1),
-                                blurRadius: 1,
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    Container(
-                      width: 34,
-                      height: 34,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        border: Border.all(color: Colors.white, width: 2),
-                        gradient: const RadialGradient(
-                          center: Alignment(-0.24, -0.52),
-                          radius: 0.92,
-                          stops: [0.0, 0.50, 1.0],
-                          colors: [
-                            Color(0xFFB5E4FF),
-                            Color(0xFF58A9EC),
-                            Color(0xFF2F7AC7),
-                          ],
-                        ),
-                        boxShadow: const [
-                          BoxShadow(
-                            color: Color(0x52000000),
-                            blurRadius: 5,
-                            offset: Offset(0, 2),
-                          ),
-                        ],
-                      ),
-                      child: const Center(
-                        child: Text(
-                          'i',
-                          style: TextStyle(
-                            fontFamily: 'Georgia',
-                            fontStyle: FontStyle.italic,
-                            fontWeight: FontWeight.w700,
-                            fontSize: 18,
-                            color: Colors.white,
-                            height: 1.0,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 9),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.fromLTRB(11, 12, 11, 14),
-                decoration: BoxDecoration(
-                  color: p.isDark ? const Color(0xFF1B1E25) : Colors.white,
-                  borderRadius: BorderRadius.circular(5),
-                  boxShadow: const [
-                    BoxShadow(color: Color(0x24000000), blurRadius: 3),
-                  ],
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      headline,
-                      style: appGothicTextStyle(
-                        TextStyle(
-                          fontSize: 12,
-                          height: 1.5,
-                          color: p.textPrimary,
-                        ),
-                      ),
-                    ),
-                    if (programmeTitle.isNotEmpty) ...[
-                      const SizedBox(height: 8),
-                      Text(
-                        programmeTitle,
-                        style: appProgramTitleTextStyle(
-                          TextStyle(
-                            fontSize: 12.5,
-                            height: 1.4,
-                            color: p.textPrimary,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              const SizedBox(height: 10),
-              Torne3DButton(
-                width: 118,
-                height: 32,
-                borderRadius: 999,
-                innerRadius: 999,
-                autofocus: true,
-                onPressed: () => Navigator.of(dialogCtx).pop(),
-                child: const Text('OK'),
-              ),
-            ],
-          ),
-        ),
+    transitionDuration: const Duration(milliseconds: 185),
+    pageBuilder: (dialogCtx, anim, _) {
+      return _TorneDoneDialogCard(
+        animation: anim,
+        title: title,
+        headline: headline,
+        programmeTitle: programmeTitle,
       );
     },
+    transitionBuilder: (_, anim, _, child) {
+      final curved = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
+      return FadeTransition(opacity: curved, child: child);
+    },
   );
+}
+
+class _TorneDoneDialogCard extends StatefulWidget {
+  const _TorneDoneDialogCard({
+    required this.animation,
+    required this.title,
+    required this.headline,
+    required this.programmeTitle,
+  });
+
+  final Animation<double> animation;
+  final String title;
+  final String headline;
+  final String programmeTitle;
+
+  @override
+  State<_TorneDoneDialogCard> createState() => _TorneDoneDialogCardState();
+}
+
+class _TorneDoneDialogCardState extends State<_TorneDoneDialogCard> {
+  bool _closing = false;
+  Timer? _okTimer;
+
+  @override
+  void dispose() {
+    _okTimer?.cancel();
+    super.dispose();
+  }
+
+  void _handleOk() {
+    if (_closing) return;
+    _closing = true;
+    _okTimer?.cancel();
+    _okTimer = Timer(const Duration(milliseconds: 90), () {
+      if (mounted) Navigator.of(context).pop();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = TornePalette.of(context);
+    final cardScale = Tween<double>(begin: 0.95, end: 1.0).animate(
+      CurvedAnimation(
+        parent: widget.animation,
+        curve: const Cubic(0.22, 1.0, 0.36, 1.0),
+      ),
+    );
+    return Material(
+      type: MaterialType.transparency,
+      child: FocusScope(
+        autofocus: true,
+        onKeyEvent: swallowActivateRepeatKeyEvent,
+        child: Center(
+          child: ScaleTransition(
+            scale: cardScale,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+              child: TorneDoubleRimDialog(
+                maxWidth: 296,
+                padding: const EdgeInsets.fromLTRB(10, 10, 10, 11),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    // Sky-blue glossy pill header + left-protruding circular 'i' orb
+                    SizedBox(
+                      height: 34,
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        alignment: Alignment.centerLeft,
+                        children: [
+                          Container(
+                            height: 32,
+                            width: double.infinity,
+                            padding: const EdgeInsets.only(left: 40, right: 12),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              gradient: const LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                stops: [0.0, 0.48, 0.52, 1.0],
+                                colors: [
+                                  Color(0xFF98D3FF),
+                                  Color(0xFF63ACE8),
+                                  Color(0xFF4D97DC),
+                                  Color(0xFF6CB4ED),
+                                ],
+                              ),
+                              border: Border.all(
+                                color: Colors.white.withValues(alpha: 0.55),
+                                width: 0.8,
+                              ),
+                              boxShadow: const [
+                                BoxShadow(
+                                  color: Color(0x3D000000),
+                                  blurRadius: 4,
+                                  offset: Offset(0, 1.5),
+                                ),
+                              ],
+                            ),
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              widget.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: appGothicTextStyle(
+                                const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                  shadows: [
+                                    Shadow(
+                                      color: Color(0x8C003C82),
+                                      offset: Offset(0, 1),
+                                      blurRadius: 1,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          Positioned(
+                            left: -2,
+                            child: Container(
+                              width: 34,
+                              height: 34,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: Colors.white,
+                                  width: 2,
+                                ),
+                                gradient: const RadialGradient(
+                                  center: Alignment(-0.24, -0.52),
+                                  radius: 0.92,
+                                  stops: [0.0, 0.50, 1.0],
+                                  colors: [
+                                    Color(0xFFB5E4FF),
+                                    Color(0xFF58A9EC),
+                                    Color(0xFF2F7AC7),
+                                  ],
+                                ),
+                                boxShadow: const [
+                                  BoxShadow(
+                                    color: Color(0x52000000),
+                                    blurRadius: 5,
+                                    offset: Offset(0, 2),
+                                  ),
+                                ],
+                              ),
+                              child: const Center(
+                                child: Text(
+                                  'i',
+                                  style: TextStyle(
+                                    fontFamily: 'Georgia',
+                                    fontStyle: FontStyle.italic,
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 18,
+                                    color: Colors.white,
+                                    height: 1.0,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 9),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(5),
+                      child: Container(
+                        width: double.infinity,
+                        decoration: BoxDecoration(
+                          color: p.isDark
+                              ? const Color(0xFF1B1E25)
+                              : Colors.white,
+                          borderRadius: BorderRadius.circular(5),
+                          border: Border.all(
+                            color: Colors.black.withValues(
+                              alpha: p.isDark ? 0.35 : 0.12,
+                            ),
+                            width: 0.8,
+                          ),
+                        ),
+                        child: Stack(
+                          children: [
+                            Positioned(
+                              top: 0,
+                              left: 0,
+                              right: 0,
+                              height: 4,
+                              child: IgnorePointer(
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    gradient: LinearGradient(
+                                      begin: Alignment.topCenter,
+                                      end: Alignment.bottomCenter,
+                                      colors: [
+                                        Colors.black.withValues(
+                                          alpha: p.isDark ? 0.36 : 0.14,
+                                        ),
+                                        Colors.transparent,
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(11, 12, 11, 14),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    widget.headline,
+                                    style: appGothicTextStyle(
+                                      TextStyle(
+                                        fontSize: 12,
+                                        height: 1.5,
+                                        color: p.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  if (widget.programmeTitle.isNotEmpty) ...[
+                                    const SizedBox(height: 8),
+                                    Text(
+                                      widget.programmeTitle,
+                                      style: appProgramTitleTextStyle(
+                                        TextStyle(
+                                          fontSize: 12.5,
+                                          height: 1.4,
+                                          color: p.textPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Torne3DButton(
+                      width: 118,
+                      height: 32,
+                      borderRadius: 999,
+                      innerRadius: 999,
+                      autofocus: true,
+                      onPressed: _handleOk,
+                      child: const Text('OK'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// Spawns a continuous-loop rainbow hollow tap ring around [context]'s render
@@ -2778,8 +4423,7 @@ class _TorneTapRingOverlayState extends State<_TorneTapRingOverlay>
                   widget.rect.width,
                   widget.rect.height,
                 ).inflate(inset),
-                borderRadius:
-                    widget.borderRadius + BorderRadius.circular(2 + inset),
+                borderRadius: widget.borderRadius,
                 colors: widget.colors,
                 glowColor: widget.glowColor,
                 opacity: opacity,
@@ -2854,18 +4498,18 @@ class _TorneHeaderDropEntranceState extends State<TorneHeaderDropEntrance>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 235),
+    duration: const Duration(milliseconds: 245),
   );
   late final Animation<double> _interval = CurvedAnimation(
     parent: _controller,
-    curve: const Interval(0.45, 1.0, curve: Cubic(0.22, 1.0, 0.36, 1.0)),
+    curve: const Interval(0.35, 1.0, curve: Cubic(0.22, 1.0, 0.36, 1.0)),
   );
   late final Animation<Offset> _slide = Tween<Offset>(
     begin: const Offset(0, -1.08),
     end: Offset.zero,
   ).animate(_interval);
   late final Animation<double> _opacity = Tween<double>(
-    begin: 0.4,
+    begin: 0.0,
     end: 1.0,
   ).animate(_interval);
 

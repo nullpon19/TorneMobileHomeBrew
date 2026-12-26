@@ -22,6 +22,7 @@ class EpgEvent {
     this.extendedText,
     this.genreLevel1,
     this.genreLevel2,
+    this.freeCaMode,
   });
 
   final int eventId;
@@ -53,6 +54,10 @@ class EpgEvent {
   /// Content descriptor (0x54) genre nibbles, when present.
   final int? genreLevel1;
   final int? genreLevel2;
+
+  /// ARIB EIT `free_CA_mode` flag (`true` = scrambled/paid, `false` = free,
+  /// `null` when loaded from legacy cache without the field).
+  final bool? freeCaMode;
 }
 
 /// One labelled item of an extended event descriptor.

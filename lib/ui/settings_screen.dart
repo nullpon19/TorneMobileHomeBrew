@@ -33,6 +33,7 @@ import 'live_chase_policy.dart';
 import 'nasne_monitor_settings_screen.dart';
 import 'nasne_speed_test_screen.dart';
 import 'player_cache_policy.dart';
+import 'player_deinterlace_policy.dart';
 import 'subtitle_settings_screen.dart';
 import 'widgets.dart';
 
@@ -76,10 +77,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   bool _openingLogFolder = false;
   bool _exportingLogs = false;
   final _manualHost = TextEditingController();
+  final _deviceFilter = TextEditingController();
+  String _deviceFilterQuery = '';
 
   @override
   void dispose() {
     _manualHost.dispose();
+    _deviceFilter.dispose();
     super.dispose();
   }
 
@@ -87,6 +91,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Widget build(BuildContext context) {
     final registrations = ref.watch(registrationsProvider);
     final selected = ref.watch(selectedRegistrationProvider);
+    final displayNames = ref.watch(nasneDisplayNamesProvider);
     final debugSettings = ref.watch(debugSettingsProvider);
     final storeDir = ref.watch(storeDirectoryProvider);
     final recordedBufferSeconds = ref.watch(recordedBufferSecondsProvider);
@@ -101,6 +106,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       chaseRecordingRetentionPolicyProvider,
     );
     final videoHwdecMode = ref.watch(videoHwdecModeProvider);
+    final deinterlaceMode = ref.watch(deinterlaceModeProvider);
     final startupTab = ref.watch(startupTabPreferenceProvider);
     final autoPipOnBackground = ref.watch(autoPipOnBackgroundProvider);
     final bgIdleReleaseMinutes = ref.watch(backgroundIdleReleaseMinutesProvider);
@@ -110,6 +116,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       child: Scaffold(
         appBar: AppBar(title: const Text('設定')),
         body: ListView(
+        scrollCacheExtent: ref.watch(uiControlModeProvider).isTv
+            ? const ScrollCacheExtent.pixels(2000)
+            : null,
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         children: [
           _sectionTitle(context, '登録済み nasne'),
@@ -122,31 +131,68 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               padding: const EdgeInsets.all(16),
               child: Text(userMessageForError(e)),
             ),
-            data: (list) => Column(
-              children: [
-                if (list.isEmpty)
-                  const Padding(
-                    padding: EdgeInsets.all(16),
-                    child: Text('登録済みの nasne はありません。下の「探す」か手動登録で追加してください。'),
-                  ),
-                for (final reg in list)
-                  ListTile(
-                    leading: Icon(
-                      selected?.host == reg.host
-                          ? Icons.radio_button_checked
-                          : Icons.radio_button_unchecked,
+            data: (list) {
+              final visible = filterRegistrations(
+                list,
+                displayNames,
+                _deviceFilterQuery,
+              );
+              return Column(
+                children: [
+                  if (list.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Text('登録済みの nasne はありません。下の「探す」か手動登録で追加してください。'),
                     ),
-                    title: Text(reg.friendlyName),
-                    subtitle: Text('${reg.host}\nMAC ${maskMac(reg.macAddr)}'),
-                    isThreeLine: true,
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _showRegistrationActions(
-                      reg,
-                      isSelected: selected?.host == reg.host,
+                  if (list.length > 1)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                      child: FireTvTextInputField(
+                        controller: _deviceFilter,
+                        labelText: '登録済み nasne を絞り込む',
+                        hintText: '表示名・機器名・アドレス',
+                        dialogTitle: '登録済み nasne を絞り込む',
+                        prefixIcon: Icons.filter_alt_outlined,
+                        showClearButton: true,
+                        onChanged: (value) =>
+                            setState(() => _deviceFilterQuery = value),
+                      ),
                     ),
-                  ),
-              ],
-            ),
+                  if (list.isNotEmpty && visible.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Text('絞り込みに合う nasne はありません。'),
+                    ),
+                  for (final reg in visible)
+                    () {
+                      final displayName = resolveNasneDisplayName(
+                        reg,
+                        displayNames,
+                      );
+                      final hasCustomName = displayName != reg.friendlyName;
+                      return ListTile(
+                        leading: Icon(
+                          selected?.host == reg.host
+                              ? Icons.radio_button_checked
+                              : Icons.radio_button_unchecked,
+                        ),
+                        title: Text(displayName),
+                        subtitle: Text(
+                          hasCustomName
+                              ? '${reg.friendlyName} ・ ${reg.host}\nMAC ${maskMac(reg.macAddr)}'
+                              : '${reg.host}\nMAC ${maskMac(reg.macAddr)}',
+                        ),
+                        isThreeLine: true,
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => _showRegistrationActions(
+                          reg,
+                          isSelected: selected?.host == reg.host,
+                        ),
+                      );
+                    }(),
+                ],
+              );
+            },
           ),
           const Divider(),
           _sectionTitle(context, 'nasne を探す'),
@@ -312,40 +358,41 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ),
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '録画予約済みの表示',
-                  style: Theme.of(context).textTheme.titleSmall,
-                ),
-                const SizedBox(height: 8),
-                SegmentedButton<EpgReservedStyle>(
-                  segments: const [
-                    ButtonSegment(
-                      value: EpgReservedStyle.fill,
-                      label: Text('赤塗りつぶし'),
-                    ),
-                    ButtonSegment(
-                      value: EpgReservedStyle.border,
-                      label: Text('赤枠'),
-                    ),
-                  ],
-                  selected: {ref.watch(epgReservedStyleProvider)},
-                  onSelectionChanged: (selection) => ref
-                      .read(epgReservedStyleProvider.notifier)
-                      .set(selection.first),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  '番組表で録画予約が入っている番組を目立たせる表示スタイルを選びます。',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ],
+          if (!isTorneUi)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '録画予約済みの表示',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                  const SizedBox(height: 8),
+                  SegmentedButton<EpgReservedStyle>(
+                    segments: const [
+                      ButtonSegment(
+                        value: EpgReservedStyle.fill,
+                        label: Text('赤塗りつぶし'),
+                      ),
+                      ButtonSegment(
+                        value: EpgReservedStyle.border,
+                        label: Text('赤枠'),
+                      ),
+                    ],
+                    selected: {ref.watch(epgReservedStyleProvider)},
+                    onSelectionChanged: (selection) => ref
+                        .read(epgReservedStyleProvider.notifier)
+                        .set(selection.first),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '番組表で録画予約が入っている番組を目立たせる表示スタイルを選びます。',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ],
+              ),
             ),
-          ),
           const Divider(),
           _sectionTitle(context, '録画・予約'),
           Padding(
@@ -394,20 +441,23 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   style: Theme.of(context).textTheme.titleSmall,
                 ),
                 const SizedBox(height: 8),
-                SegmentedButton<bool>(
+                SegmentedButton<PlaybackQuality>(
                   segments: const [
-                    ButtonSegment(value: false, label: Text('元画質 (DR)')),
-                    ButtonSegment(value: true, label: Text('モバイル')),
+                    ButtonSegment(value: PlaybackQuality.dr, label: Text('DR')),
+                    ButtonSegment(value: PlaybackQuality.x3, label: Text('3倍')),
+                    ButtonSegment(
+                      value: PlaybackQuality.mobile,
+                      label: Text('モバイル'),
+                    ),
                   ],
-                  selected: {ref.watch(playbackQualityProvider)},
+                  selected: {ref.watch(playbackQualityChoiceProvider)},
                   onSelectionChanged: (selection) => ref
-                      .read(playbackQualityProvider.notifier)
+                      .read(playbackQualityChoiceProvider.notifier)
                       .set(selection.first),
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  'TV 視聴・録画再生で個別に画質を選ばなかったときに使われる既定の画質です'
-                  '（モバイル画質がない番組は元画質で再生します）。',
+                  'TV 視聴・録画再生の既定画質です。番組・録画に該当画質がない場合は近い画質へ自動でフォールバックします。',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
               ],
@@ -561,6 +611,23 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ],
             ),
             onTap: () => _pickVideoHwdecMode(videoHwdecMode),
+          ),
+          ListTile(
+            key: const ValueKey('settings_deinterlace_tile'),
+            title: const Text('インターレース解除'),
+            subtitle: Text(deinterlaceMode.description),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  deinterlaceMode.shortLabel,
+                  style: Theme.of(context).textTheme.labelLarge,
+                ),
+                const SizedBox(width: 4),
+                const Icon(Icons.chevron_right),
+              ],
+            ),
+            onTap: () => _pickDeinterlaceMode(deinterlaceMode),
           ),
           ListTile(
             title: const Text('字幕表示設定'),
@@ -719,6 +786,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 ),
               ),
           ],
+          if (Platform.isAndroid || Platform.isIOS)
+            const TailscaleLaunchTile(),
           const Divider(),
           _sectionTitle(context, '録画再生 (DTCP-IP)'),
           ListTile(
@@ -851,11 +920,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 builder: (tileContext) => ListTile(
                   leading: const Icon(Icons.share),
                   title: const Text('デバッグログを共有'),
-                  subtitle: const Text('保存済みの診断ログファイルを共有シートで送ります'),
+                  subtitle: const Text(
+                    '保存済みの診断ログを共有シートで送ります（最新のログだけ、または全件を選べます）',
+                  ),
                   enabled: !_sharingLogs,
                   onTap: _sharingLogs
                       ? null
-                      : () => _shareDebugLogs(tileContext),
+                      : () => _chooseShareDebugLogs(tileContext),
                 ),
               ),
           if (storeDir != null && Platform.isAndroid)
@@ -923,10 +994,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     );
   }
 
-  /// Shares the recorded debug logs via the OS share sheet
-  /// (plan 46). The tile's global rect anchors the iPad popover
-  /// presentation; Android ignores it.
-  Future<void> _shareDebugLogs(BuildContext tileContext) async {
+  /// Asks whether to share only the latest debug log or every retained log,
+  /// capturing the tile's global rect before opening the dialog so iPad
+  /// popovers keep a valid anchor.
+  Future<void> _chooseShareDebugLogs(BuildContext tileContext) async {
     final sharer = ref.read(debugLogSharerProvider);
     if (sharer == null || _sharingLogs) return;
     Rect? origin;
@@ -934,12 +1005,27 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     if (renderObject is RenderBox && renderObject.hasSize) {
       origin = renderObject.localToGlobal(Offset.zero) & renderObject.size;
     }
+    final latestOnly = await showDialog<bool>(
+      context: context,
+      builder: (_) => const DebugLogShareChoiceDialog(),
+    );
+    if (latestOnly == null || !mounted) return;
+    await _shareDebugLogs(origin, latestOnly: latestOnly);
+  }
+
+  /// Shares the recorded debug logs via the OS share sheet (plan 46).
+  Future<void> _shareDebugLogs(Rect? origin, {bool latestOnly = false}) async {
+    final sharer = ref.read(debugLogSharerProvider);
+    if (sharer == null || _sharingLogs) return;
     setState(() => _sharingLogs = true);
     try {
-      final outcome = await sharer.share(origin: origin);
+      final outcome = await sharer.share(
+        origin: origin,
+        latestOnly: latestOnly,
+      );
       ref.read(diagLogProvider)(
         DiagCategory.ui,
-        'debug log share: outcome=${outcome.name}',
+        'debug log share: outcome=${outcome.name} latestOnly=$latestOnly',
       );
       if (!mounted) return;
       final message = switch (outcome) {
@@ -1390,6 +1476,37 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     }
   }
 
+  Future<void> _pickDeinterlaceMode(DeinterlaceMode current) async {
+    final chosen = await showDialog<DeinterlaceMode>(
+      context: context,
+      builder: (dialogContext) => AppGothicScope(
+        child: SimpleDialog(
+          title: const Text('インターレース解除'),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+              child: Text(
+                '変更は次回の再生から反映されます。',
+                style: Theme.of(dialogContext).textTheme.bodySmall,
+              ),
+            ),
+            for (final mode in DeinterlaceMode.values)
+              _BufferOptionTile(
+                label: mode.shortLabel,
+                subtitleText: mode.description,
+                selected: mode == current,
+                autofocus: mode == current,
+                onTap: () => Navigator.of(dialogContext).pop(mode),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (chosen != null && mounted) {
+      await ref.read(deinterlaceModeProvider.notifier).set(chosen);
+    }
+  }
+
   Future<void> _pickStartupTab(StartupTabPreference current) async {
     final chosen = await showDialog<StartupTabPreference>(
       context: context,
@@ -1454,13 +1571,73 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     }
   }
 
+  Future<void> _editDisplayName(RegisteredNasne reg) async {
+    final current =
+        ref.read(nasneDisplayNamesProvider)[nasneDisplayNameKey(reg)] ?? '';
+    final controller = TextEditingController(text: current);
+    final result = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AppGothicScope(
+        child: AlertDialog(
+          title: const Text('表示名を変更'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'アプリ内での表示名を設定します。空欄にすると機器名（${reg.friendlyName}）に戻ります。',
+                style: Theme.of(dialogContext).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 12),
+              FireTvTextInputField(
+                controller: controller,
+                labelText: '表示名',
+                hintText: reg.friendlyName,
+                dialogTitle: '表示名',
+                autofocus: true,
+                showClearButton: true,
+                onSubmitted: (v) => Navigator.of(dialogContext).pop(v),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('キャンセル'),
+            ),
+            if (current.isNotEmpty)
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(''),
+                child: const Text('初期値に戻す'),
+              ),
+            FilledButton(
+              onPressed: () =>
+                  Navigator.of(dialogContext).pop(controller.text),
+              child: const Text('保存'),
+            ),
+          ],
+        ),
+      ),
+    );
+    controller.dispose();
+    if (result == null || !mounted) return;
+    await ref.read(nasneDisplayNamesProvider.notifier).setName(reg, result);
+    if (!mounted) return;
+    final normalized = normalizeNasneDisplayName(result);
+    showSnack(
+      context,
+      normalized.isEmpty
+          ? '表示名を機器名（${reg.friendlyName}）に戻しました'
+          : '表示名を「$normalized」に変更しました',
+    );
+  }
+
   Future<void> _showRegistrationActions(
     RegisteredNasne reg, {
     required bool isSelected,
   }) async {
-    final title = reg.friendlyName.trim().isNotEmpty
-        ? reg.friendlyName.trim()
-        : reg.host;
+    final displayNames = ref.read(nasneDisplayNamesProvider);
+    final title = resolveNasneDisplayName(reg, displayNames);
     final action = await showDialog<String>(
       context: context,
       builder: (dialogContext) => AppGothicScope(
@@ -1479,6 +1656,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 ),
               ListTile(
                 autofocus: isSelected,
+                leading: const Icon(Icons.edit_outlined),
+                title: const Text('表示名を変更'),
+                onTap: () => Navigator.of(dialogContext).pop('rename'),
+              ),
+              ListTile(
                 leading: const Icon(Icons.verified_outlined),
                 title: const Text('登録を検証'),
                 onTap: () => Navigator.of(dialogContext).pop('verify'),
@@ -1513,6 +1695,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     switch (action) {
       case 'select':
         await ref.read(selectedHostProvider.notifier).select(reg.host);
+      case 'rename':
+        await _editDisplayName(reg);
       case 'verify':
         try {
           final ok = await ref.read(registrationServiceProvider).verify(reg);
@@ -1683,6 +1867,120 @@ class _BufferOptionTileState extends State<_BufferOptionTile> {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Full-width 64dp choice dialog between sharing only the latest debug log
+/// and sharing all retained logs.
+class DebugLogShareChoiceDialog extends StatelessWidget {
+  const DebugLogShareChoiceDialog({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('デバッグログを共有'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(
+            height: 64,
+            child: FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('最新のログだけ共有', style: TextStyle(fontSize: 16)),
+            ),
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            height: 64,
+            child: OutlinedButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('すべてのログを共有', style: TextStyle(fontSize: 16)),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Visibility rule for [TailscaleLaunchTile]: Android renders it only when
+/// Tailscale is installed; iOS always renders it because `canOpenURL` can
+/// read false under sideload hosts such as LiveContainer.
+bool tailscaleLaunchTileVisible({
+  required bool isAndroid,
+  required bool isIOS,
+  required bool tailscaleInstalled,
+}) {
+  if (isIOS) return true;
+  if (isAndroid) return tailscaleInstalled;
+  return false;
+}
+
+/// Settings tile that opens the Tailscale app on Android or iOS.
+class TailscaleLaunchTile extends ConsumerWidget {
+  const TailscaleLaunchTile({
+    super.key,
+    this.isAndroidOverride,
+    this.isIOSOverride,
+  });
+
+  final bool? isAndroidOverride;
+  final bool? isIOSOverride;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final installed = ref.watch(tailscaleAppInstalledProvider).value ?? false;
+    final isAndroid = isAndroidOverride ?? Platform.isAndroid;
+    final isIOS = isIOSOverride ?? Platform.isIOS;
+    if (!tailscaleLaunchTileVisible(
+      isAndroid: isAndroid,
+      isIOS: isIOS,
+      tailscaleInstalled: installed,
+    )) {
+      return const SizedBox.shrink();
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Divider(),
+        ListTile(
+          key: const ValueKey('settings_tailscale_launch_tile'),
+          leading: const Icon(Icons.vpn_lock),
+          title: const Text('Tailscale を開く'),
+          subtitle: const Text('VPN 接続の切り替えや状態確認のため Tailscale アプリを開きます'),
+          trailing: const Icon(Icons.open_in_new),
+          onTap: () async {
+            final platform = isIOS ? 'ios' : 'android';
+            final diag = ref.read(diagLogProvider);
+            diag(
+              DiagCategory.tailscale,
+              'tailscale launch start platform=$platform installed=$installed',
+            );
+            final helper = ref.read(fireTvHelperProvider);
+            final launched = await helper.launchTailscale();
+            diag(
+              DiagCategory.tailscale,
+              'tailscale launch done platform=$platform launched=$launched',
+            );
+            if (launched) {
+              if (isAndroid) {
+                ref
+                    .read(tailscaleManualLaunchSignalProvider.notifier)
+                    .notifyLaunched();
+              }
+              return;
+            }
+            if (!context.mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('Tailscale を開けませんでした。アプリがインストールされているか確認してください。'),
+              ),
+            );
+          },
+        ),
+      ],
     );
   }
 }

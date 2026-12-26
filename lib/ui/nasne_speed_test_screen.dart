@@ -238,6 +238,9 @@ class _NasneSpeedTestScreenState extends ConsumerState<NasneSpeedTestScreen> {
               )
             : ListView(
                 controller: _scrollController,
+                scrollCacheExtent: ref.watch(uiControlModeProvider).isTv
+                    ? const ScrollCacheExtent.pixels(2000)
+                    : null,
                 padding: isCompact
                     ? const EdgeInsets.fromLTRB(16, 8, 16, 12)
                     : const EdgeInsets.all(16),
@@ -254,7 +257,12 @@ class _NasneSpeedTestScreenState extends ConsumerState<NasneSpeedTestScreen> {
                       ),
                       for (final item in regs)
                         ChoiceChip(
-                          label: Text(item.friendlyName),
+                          label: Text(
+                            resolveNasneDisplayName(
+                              item,
+                              ref.watch(nasneDisplayNamesProvider),
+                            ),
+                          ),
                           selected: item.host == reg.host,
                           onSelected: _running
                               ? null

@@ -71,6 +71,7 @@ class JikkyoDanmakuController {
 class _ActiveDanmakuItem {
   _ActiveDanmakuItem({
     required this.comment,
+    required this.position,
     required this.laneIndex,
     required this.elapsedSeconds,
     required this.durationSeconds,
@@ -78,6 +79,7 @@ class _ActiveDanmakuItem {
   });
 
   final JikkyoComment comment;
+  final JikkyoCommentPosition position;
   final int laneIndex;
   double elapsedSeconds;
   final double durationSeconds;
@@ -142,6 +144,7 @@ class _JikkyoDanmakuOverlayState extends State<JikkyoDanmakuOverlay>
   double _devicePixelRatio = 1.0;
   Timer? _previewTimer;
   int _previewCursor = 0;
+  final JikkyoPerSecondLimiter _perSecondLimiter = JikkyoPerSecondLimiter();
 
   @override
   void initState() {
@@ -181,7 +184,14 @@ class _JikkyoDanmakuOverlayState extends State<JikkyoDanmakuOverlay>
       widget.controller?._addListeners(_handleIncomingComments, _handleClear);
     }
     if (oldWidget.settings.textSize != widget.settings.textSize ||
-        oldWidget.settings.forceWhiteText != widget.settings.forceWhiteText) {
+        oldWidget.settings.fontSizePercent != widget.settings.fontSizePercent ||
+        oldWidget.settings.forceWhiteText != widget.settings.forceWhiteText ||
+        oldWidget.settings.baseColorValue != widget.settings.baseColorValue ||
+        oldWidget.settings.outlineColorValue !=
+            widget.settings.outlineColorValue ||
+        oldWidget.settings.outlineWidthTenths !=
+            widget.settings.outlineWidthTenths ||
+        oldWidget.settings.usePosterSize != widget.settings.usePosterSize) {
       _clearSpriteCache();
       _repaintTick.value++;
     } else if (oldWidget.settings.opacityPercent !=
@@ -219,15 +229,20 @@ class _JikkyoDanmakuOverlayState extends State<JikkyoDanmakuOverlay>
 
   void _handleClear() {
     _active.clear();
+    _perSecondLimiter.clear();
     _syncTicker();
     _repaintTick.value++;
   }
 
   double _resolvedBaseFontSize(double viewHeight) =>
-      resolveJikkyoBaseFontSize(widget.settings.textSize, viewHeight);
+      (resolveJikkyoBaseFontSize(widget.settings.textSize, viewHeight) *
+              widget.settings.fontSizePercent /
+              100)
+          .clamp(10.0, 168.0)
+          .toDouble();
 
   double _commentFontSize(JikkyoComment comment, double baseFontSize) {
-    switch (comment.size) {
+    switch (widget.settings.effectiveSize(comment)) {
       case JikkyoCommentSize.small:
         return baseFontSize * 0.80;
       case JikkyoCommentSize.big:
@@ -239,18 +254,20 @@ class _JikkyoDanmakuOverlayState extends State<JikkyoDanmakuOverlay>
 
   _CachedCommentSprite _spriteFor(JikkyoComment comment, double baseFontSize) {
     final fontSize = _commentFontSize(comment, baseFontSize);
-    final effectiveColorValue =
-        widget.settings.forceWhiteText ? 0xFFFFFFFF : comment.colorValue;
+    final effectiveColorValue = widget.settings.effectiveColorValue(comment);
     final baseDpr = _devicePixelRatio.clamp(1.0, 3.0);
     final key =
-        '${comment.text}|$effectiveColorValue|${fontSize.toStringAsFixed(1)}|${baseDpr.toStringAsFixed(2)}';
+        '${comment.text}|$effectiveColorValue|'
+        '${widget.settings.outlineColorValue}|'
+        '${widget.settings.outlineWidthTenths}|'
+        '${fontSize.toStringAsFixed(1)}|${baseDpr.toStringAsFixed(2)}';
     final cached = _spriteCache.remove(key);
     if (cached != null) {
       _spriteCache[key] = cached;
       return cached;
     }
 
-    final strokeWidth = (fontSize * 0.14).clamp(1.8, 6.8);
+    final strokeWidth = widget.settings.outlineStrokeWidth(fontSize);
     final strokePainter = TextPainter(
       text: TextSpan(
         text: comment.text,
@@ -265,7 +282,7 @@ class _JikkyoDanmakuOverlayState extends State<JikkyoDanmakuOverlay>
             ..style = PaintingStyle.stroke
             ..strokeWidth = strokeWidth
             ..strokeJoin = StrokeJoin.round
-            ..color = Colors.black,
+            ..color = Color(widget.settings.outlineColorValue),
         ),
       ),
       textDirection: TextDirection.ltr,
@@ -363,7 +380,7 @@ class _JikkyoDanmakuOverlayState extends State<JikkyoDanmakuOverlay>
         position == JikkyoCommentPosition.shita) {
       final used = <int>{
         for (final item in _active)
-          if (item.comment.position == position) item.laneIndex,
+          if (item.position == position) item.laneIndex,
       };
       for (var lane = 0; lane < laneCount; lane++) {
         if (!used.contains(lane)) return lane;
@@ -376,7 +393,7 @@ class _JikkyoDanmakuOverlayState extends State<JikkyoDanmakuOverlay>
     for (var lane = 0; lane < laneCount; lane++) {
       var laneClear = true;
       for (final item in _active) {
-        if (item.comment.position != JikkyoCommentPosition.naka ||
+        if (item.position != JikkyoCommentPosition.naka ||
             item.laneIndex != lane) {
           continue;
         }
@@ -405,7 +422,7 @@ class _JikkyoDanmakuOverlayState extends State<JikkyoDanmakuOverlay>
     for (var lane = 0; lane < laneCount; lane++) {
       var maxRight = -double.infinity;
       for (final item in _active) {
-        if (item.comment.position == JikkyoCommentPosition.naka &&
+        if (item.position == JikkyoCommentPosition.naka &&
             item.laneIndex == lane) {
           final x =
               viewWidth - (viewWidth + item.textWidth) * item.progress;
@@ -429,17 +446,20 @@ class _JikkyoDanmakuOverlayState extends State<JikkyoDanmakuOverlay>
     final laneCount = _usableLaneCount(viewH, baseFont);
     final maxCap = widget.settings.maxConcurrentComments;
 
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
     for (final comment in comments) {
       if (!widget.settings.matchesFilter(comment)) continue;
+      if (!_perSecondLimiter.admit(widget.settings, nowMs)) continue;
       while (_active.length >= maxCap && _active.isNotEmpty) {
         _active.removeAt(0);
       }
       final sprite = _spriteFor(comment, baseFont);
-      final duration = comment.position == JikkyoCommentPosition.naka
-          ? widget.settings.speed.durationSeconds
+      final position = widget.settings.effectivePosition(comment);
+      final duration = position == JikkyoCommentPosition.naka
+          ? widget.settings.scrollDurationSeconds
           : 3.5;
       final lane = _pickLane(
-        position: comment.position,
+        position: position,
         laneCount: laneCount,
         textWidth: sprite.textWidth,
         viewWidth: viewW,
@@ -448,6 +468,7 @@ class _JikkyoDanmakuOverlayState extends State<JikkyoDanmakuOverlay>
       _active.add(
         _ActiveDanmakuItem(
           comment: comment,
+          position: position,
           laneIndex: lane,
           elapsedSeconds: 0.0,
           durationSeconds: duration,
@@ -506,7 +527,7 @@ class _JikkyoDanmakuOverlayState extends State<JikkyoDanmakuOverlay>
       _devicePixelRatio = dpr;
       _clearSpriteCache();
     }
-    final opacity = (widget.settings.opacityPercent / 100.0).clamp(0.1, 1.0);
+    final opacity = (widget.settings.opacityPercent / 100.0).clamp(0.0, 1.0);
     return IgnorePointer(
       child: RepaintBoundary(
         child: LayoutBuilder(
@@ -575,7 +596,7 @@ class _JikkyoDanmakuPainter extends CustomPainter {
       final lane = item.laneIndex % laneCount;
       final double x;
       final double y;
-      switch (item.comment.position) {
+      switch (item.position) {
         case JikkyoCommentPosition.ue:
           x = (size.width - sprite.textWidth) / 2.0;
           y = 8.0 + lane * laneHeight;

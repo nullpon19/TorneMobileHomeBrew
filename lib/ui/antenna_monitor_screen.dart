@@ -616,6 +616,9 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
                 )
               : ListView(
                   controller: _scrollController,
+                  scrollCacheExtent: ref.watch(uiControlModeProvider).isTv
+                      ? const ScrollCacheExtent.pixels(2000)
+                      : null,
                   padding: isCompactViewport
                       ? const EdgeInsets.fromLTRB(16, 6, 16, 8)
                       : const EdgeInsets.all(16),
@@ -635,7 +638,12 @@ class _AntennaMonitorScreenState extends ConsumerState<AntennaMonitorScreen>
                               visualDensity: isCompactViewport
                                   ? VisualDensity.compact
                                   : null,
-                              label: Text(item.friendlyName),
+                              label: Text(
+                                resolveNasneDisplayName(
+                                  item,
+                                  ref.watch(nasneDisplayNamesProvider),
+                                ),
+                              ),
                               selected: item.host == reg.host,
                               onSelected: (selected) {
                                 if (!selected || item.host == reg.host) return;

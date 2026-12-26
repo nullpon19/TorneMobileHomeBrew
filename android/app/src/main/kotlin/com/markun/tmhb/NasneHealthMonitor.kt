@@ -105,6 +105,7 @@ object NasneMonitorScheduler {
         val pi = buildPendingIntent(context)
         if (isTvDevice(context)) {
             am.cancel(pi)
+            NasneHealthMonitorRunner.cancelAlertNotifications(context)
             NasneHealthMonitorRunner.syncOngoingStatusNotification(context)
             return
         }
@@ -112,6 +113,7 @@ object NasneMonitorScheduler {
         val config = NasneHealthMonitorRunner.readConfig(context)
         if (config == null || !config.optBoolean("enabled", false)) {
             am.cancel(pi)
+            NasneHealthMonitorRunner.cancelAlertNotifications(context)
             NasneHealthMonitorRunner.syncOngoingStatusNotification(context)
             return
         }
@@ -124,6 +126,38 @@ object NasneMonitorScheduler {
 
 object NasneHealthMonitorRunner {
     private val notificationIdSeq = AtomicInteger(5000)
+    private val postedAlertNotificationIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+
+    /// Cancels all posted health-monitor alert/recovery notifications while
+    /// keeping the silent ongoing status notification intact, so launcher
+    /// badges do not linger after opening the app or disabling monitoring.
+    fun cancelAlertNotifications(context: Context) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                for (sbn in nm.activeNotifications) {
+                    if (sbn.id == NasneMonitorConstants.STATUS_NOTIFICATION_ID) continue
+                    val channelId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        sbn.notification.channelId
+                    } else {
+                        null
+                    }
+                    val isMonitorChannel = channelId == null ||
+                        channelId == NasneMonitorConstants.ALERT_CHANNEL_ID ||
+                        channelId == NasneMonitorConstants.RECOVERY_CHANNEL_ID
+                    if (isMonitorChannel) {
+                        nm.cancel(sbn.tag, sbn.id)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        for (id in postedAlertNotificationIds.toList()) {
+            nm.cancel(id)
+            postedAlertNotificationIds.remove(id)
+        }
+    }
 
     private fun flutterStoreDir(context: Context): File =
         context.getDir("flutter", Context.MODE_PRIVATE)
@@ -330,6 +364,16 @@ object NasneHealthMonitorRunner {
         } else {
             notificationIdSeq.incrementAndGet()
         }
+        // When emitting a recovery notification for a host, clear any prior
+        // alert notification for the same host so stale alerts do not stack.
+        if (!isAlert && host.isNotEmpty()) {
+            for (alertKind in listOf("offline", "warn", "poor", "alert")) {
+                val oldId = (host.hashCode() xor alertKind.hashCode()) and 0x7fffffff
+                nm.cancel(oldId)
+                postedAlertNotificationIds.remove(oldId)
+            }
+        }
+        postedAlertNotificationIds.add(stableId)
         nm.notify(stableId, builder.build())
     }
 

@@ -1052,7 +1052,9 @@ class _TorneRemoteCardFocusState extends State<TorneRemoteCardFocus> {
   @override
   void didUpdateWidget(covariant TorneRemoteCardFocus oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!widget.enableRemoteLongPress && _holdingActivate) {
+    if (oldWidget.enableRemoteLongPress &&
+        !widget.enableRemoteLongPress &&
+        _holdingActivate) {
       _cancelHold();
     }
   }

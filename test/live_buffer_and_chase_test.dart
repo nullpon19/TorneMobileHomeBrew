@@ -1419,4 +1419,241 @@ void main() {
       expect(traces.any((t) => t.contains('byteStitch=true')), isTrue);
     });
   });
+
+  group('LiveRebufferRecoveryPolicy', () {
+    test('defines expected constants and ladders for 0/15/30/60/180/300 seconds', () {
+      expect(liveRebufferRecoveryLadderStepsSeconds, [15, 30, 60, 120]);
+      expect(liveRebufferEscalationWindow, const Duration(seconds: 180));
+      expect(liveRebufferEscalationThreshold, 2);
+      expect(liveRebufferDecayStableDuration, const Duration(minutes: 5));
+      expect(liveRebufferStableMarginSeconds, 1.5);
+
+      final p0 = LiveRebufferRecoveryPolicy(configuredSeconds: 0);
+      expect(p0.enabled, isFalse);
+      expect(p0.ladder, [0]);
+      expect(p0.targetWaitSeconds, 0);
+
+      final p15 = LiveRebufferRecoveryPolicy(configuredSeconds: 15);
+      expect(p15.enabled, isFalse);
+      expect(p15.ladder, [15]);
+      expect(p15.targetWaitSeconds, 15);
+
+      final p30 = LiveRebufferRecoveryPolicy(configuredSeconds: 30);
+      expect(p30.enabled, isTrue);
+      expect(p30.ladder, [15, 30]);
+      expect(p30.targetWaitSeconds, 15);
+
+      final p60 = LiveRebufferRecoveryPolicy(configuredSeconds: 60);
+      expect(p60.enabled, isTrue);
+      expect(p60.ladder, [15, 30, 60]);
+
+      final p180 = LiveRebufferRecoveryPolicy(configuredSeconds: 180);
+      expect(p180.enabled, isTrue);
+      expect(p180.ladder, [15, 30, 60, 120, 180]);
+
+      final p300 = LiveRebufferRecoveryPolicy(configuredSeconds: 300);
+      expect(p300.enabled, isTrue);
+      expect(p300.ladder, [15, 30, 60, 120, 300]);
+    });
+
+    test('escalates on 2nd sustained rebuffer within 180s and ignores expired events', () {
+      final policy = LiveRebufferRecoveryPolicy(configuredSeconds: 300);
+      final t0 = DateTime.utc(2026, 12, 20, 10, 0, 0);
+
+      // First event -> stays at level 0 (15s).
+      final r1 = policy.recordSustainedRebuffer(t0);
+      expect(r1.escalated, isFalse);
+      expect(r1.level, 0);
+      expect(r1.targetWaitSeconds, 15);
+      expect(r1.countInWindow, 1);
+
+      // Outside 180s window -> old event expires, count resets to 1.
+      final r2 = policy.recordSustainedRebuffer(
+        t0.add(const Duration(seconds: 181)),
+      );
+      expect(r2.escalated, isFalse);
+      expect(r2.level, 0);
+      expect(r2.countInWindow, 1);
+
+      // Exactly within 180s of previous event -> escalates to level 1 (30s).
+      final r3 = policy.recordSustainedRebuffer(
+        t0.add(const Duration(seconds: 361)),
+      );
+      expect(r3.escalated, isTrue);
+      expect(r3.level, 1);
+      expect(r3.targetWaitSeconds, 30);
+      expect(r3.countInWindow, 2);
+
+      // Each subsequent event while window count >= 2 escalates one step.
+      final r4 = policy.recordSustainedRebuffer(
+        t0.add(const Duration(seconds: 400)),
+      );
+      expect(r4.escalated, isTrue);
+      expect(r4.level, 2);
+      expect(r4.targetWaitSeconds, 60);
+    });
+
+    test('caps at max level and never exceeds configuredSeconds', () {
+      final policy = LiveRebufferRecoveryPolicy(configuredSeconds: 60);
+      final t0 = DateTime.utc(2026, 12, 20, 10, 0, 0);
+
+      expect(policy.recordSustainedRebuffer(t0).escalated, isFalse);
+      final r1 = policy.recordSustainedRebuffer(
+        t0.add(const Duration(seconds: 10)),
+      );
+      expect(r1.escalated, isTrue);
+      expect(r1.level, 1);
+      expect(r1.targetWaitSeconds, 30);
+
+      final r2 = policy.recordSustainedRebuffer(
+        t0.add(const Duration(seconds: 20)),
+      );
+      expect(r2.escalated, isTrue);
+      expect(r2.level, 2);
+      expect(r2.targetWaitSeconds, 60);
+
+      // Already at max level -> does not escalate further.
+      final r3 = policy.recordSustainedRebuffer(
+        t0.add(const Duration(seconds: 30)),
+      );
+      expect(r3.escalated, isFalse);
+      expect(r3.level, 2);
+      expect(r3.targetWaitSeconds, 60);
+    });
+
+    test('decays one level per 5 stable minutes and resets streak below target or pause', () {
+      final policy = LiveRebufferRecoveryPolicy(
+        configuredSeconds: 60,
+        initialLevel: 2,
+      );
+      final t0 = DateTime.utc(2026, 12, 20, 10, 0, 0);
+
+      expect(
+        policy.recordStablePlayback(t0, bufferAtTarget: true).decayed,
+        isFalse,
+      );
+      expect(
+        policy
+            .recordStablePlayback(
+              t0.add(const Duration(minutes: 4)),
+              bufferAtTarget: true,
+            )
+            .decayed,
+        isFalse,
+      );
+      // Drop below target resets streak to zero.
+      final dropped = policy.recordStablePlayback(
+        t0.add(const Duration(minutes: 4, seconds: 30)),
+        bufferAtTarget: false,
+      );
+      expect(dropped.decayed, isFalse);
+      expect(dropped.stableSeconds, 0);
+      expect(policy.level, 2);
+
+      // Restarting streak from t1 = +5m -> still level 2 at +9m, decays at +10m.
+      final t1 = t0.add(const Duration(minutes: 5));
+      expect(
+        policy.recordStablePlayback(t1, bufferAtTarget: true).decayed,
+        isFalse,
+      );
+      expect(
+        policy
+            .recordStablePlayback(
+              t1.add(const Duration(minutes: 4)),
+              bufferAtTarget: true,
+            )
+            .decayed,
+        isFalse,
+      );
+      final d1 = policy.recordStablePlayback(
+        t1.add(const Duration(minutes: 5)),
+        bufferAtTarget: true,
+      );
+      expect(d1.decayed, isTrue);
+      expect(d1.level, 1);
+      expect(d1.targetWaitSeconds, 30);
+      expect(d1.stableSeconds, 300);
+
+      // User pause clears streak without changing level.
+      policy.clearStableStreak();
+      expect(policy.level, 1);
+      final t2 = t1.add(const Duration(minutes: 7));
+      expect(
+        policy.recordStablePlayback(t2, bufferAtTarget: true).decayed,
+        isFalse,
+      );
+      expect(
+        policy
+            .recordStablePlayback(
+              t2.add(const Duration(minutes: 4)),
+              bufferAtTarget: true,
+            )
+            .decayed,
+        isFalse,
+      );
+      final d2 = policy.recordStablePlayback(
+        t2.add(const Duration(minutes: 5)),
+        bufferAtTarget: true,
+      );
+      expect(d2.decayed, isTrue);
+      expect(d2.level, 0);
+      expect(d2.targetWaitSeconds, 15);
+    });
+
+    test('reset clears level and history, reconfigure clamps preserved level', () {
+      final policy = LiveRebufferRecoveryPolicy(configuredSeconds: 300);
+      final t0 = DateTime.utc(2026, 12, 20, 10, 0, 0);
+      policy.recordSustainedRebuffer(t0);
+      policy.recordSustainedRebuffer(t0.add(const Duration(seconds: 20)));
+      policy.recordSustainedRebuffer(t0.add(const Duration(seconds: 40)));
+      expect(policy.level, 2);
+      expect(policy.targetWaitSeconds, 60);
+
+      final same = policy.reconfigure(60);
+      expect(same.level, 2);
+      expect(same.targetWaitSeconds, 60);
+
+      final clamped = policy.reconfigure(30);
+      expect(clamped.level, 1);
+      expect(clamped.targetWaitSeconds, 30);
+
+      final disabled = policy.reconfigure(15);
+      expect(disabled.enabled, isFalse);
+      expect(disabled.level, 0);
+      expect(disabled.targetWaitSeconds, 15);
+
+      policy.reset();
+      expect(policy.level, 0);
+      expect(policy.targetWaitSeconds, 15);
+      expect(policy.recentEventCount, 0);
+      // After reset, a single event must not escalate immediately.
+      expect(
+        policy
+            .recordSustainedRebuffer(t0.add(const Duration(seconds: 50)))
+            .escalated,
+        isFalse,
+      );
+    });
+
+    test('stall and resume watchdog timeouts scale with active recovery target', () {
+      for (final target in [15, 30, 60, 120, 180, 300]) {
+        expect(
+          computeEffectiveStallTimeout(live: true, rebufferWaitSeconds: target),
+          Duration(seconds: target + 20),
+        );
+        expect(
+          computeResumeWatchdogTimeout(live: true, rebufferWaitSeconds: target),
+          Duration(seconds: target + 30),
+        );
+      }
+      expect(
+        computeEffectiveStallTimeout(live: true, rebufferWaitSeconds: 0),
+        const Duration(seconds: 30),
+      );
+      expect(
+        computeResumeWatchdogTimeout(live: true, rebufferWaitSeconds: 0),
+        const Duration(seconds: 45),
+      );
+    });
+  });
 }

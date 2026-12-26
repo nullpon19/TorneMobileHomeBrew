@@ -236,9 +236,19 @@ class _AribB24Decoder {
       final set = g[area];
       final first = byte & 0x7f;
       if (set.bytes == 2) {
-        final second = (at + 1 < data.length ? data[at + 1] : 0) & 0x7f;
+        if (at + 1 >= data.length) {
+          at += 1;
+          continue;
+        }
+        final nextByte = data[at + 1];
+        final second = nextByte & 0x7f;
+        // If the trailing byte is actually a control code (e.g. MSZ/ESC/C0/C1),
+        // advance only 1 byte so the control code is not swallowed.
+        if (second < 0x21 || nextByte == 0x7f || nextByte == 0xff) {
+          at += 1;
+          continue;
+        }
         at += 2;
-        if (second < 0x21) continue;
         if (set.kind != 'blank') {
           out.write(_twoByte((first << 8) | second, set.kind));
         }

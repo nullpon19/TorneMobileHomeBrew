@@ -241,6 +241,7 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "setIcon" -> result.success(setLauncherIcon(call.arguments as? String))
+                    "getIconState" -> result.success(launcherIconState())
                     else -> result.notImplemented()
                 }
             }
@@ -892,6 +893,7 @@ class MainActivity : FlutterActivity() {
         activityStopped = false
         pipDismissDispatched = false
         exitedPipAtMs = 0L
+        NasneHealthMonitorRunner.cancelAlertNotifications(this)
         syncFireTvLauncherBannerAsync()
     }
 
@@ -1318,28 +1320,49 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun launcherIconAliases(): Map<String, String> = mapOf(
+        "katte" to "com.markun.tmhb.IconKatte",
+        "new" to "com.markun.tmhb.IconNew",
+        "illustration" to "com.markun.tmhb.IconIllustration",
+        "legacy" to "com.markun.tmhb.IconLegacy",
+    )
+
+    private fun launcherIconState(): List<String> {
+        if (isTvDevice()) return listOf("katte")
+        return launcherIconAliases().entries.mapNotNull { (id, className) ->
+            val setting = packageManager.getComponentEnabledSetting(
+                ComponentName(packageName, className),
+            )
+            val enabled = when (setting) {
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED -> true
+                PackageManager.COMPONENT_ENABLED_STATE_DEFAULT -> id == "katte"
+                else -> false
+            }
+            if (enabled) id else null
+        }
+    }
+
     private fun setLauncherIcon(iconId: String?): Boolean {
         if (isTvDevice()) return false
-        val aliases = mapOf(
-            "katte" to "com.markun.tmhb.IconKatte",
-            "new" to "com.markun.tmhb.IconNew",
-            "illustration" to "com.markun.tmhb.IconIllustration",
-            "legacy" to "com.markun.tmhb.IconLegacy",
-        )
+        val aliases = launcherIconAliases()
         val target = aliases[iconId] ?: return false
         return try {
+            // Enable the target first so an interrupted switch cannot leave
+            // the app without any launcher entry, then disable the others.
+            packageManager.setComponentEnabledSetting(
+                ComponentName(packageName, target),
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                PackageManager.DONT_KILL_APP,
+            )
             for ((_, className) in aliases) {
+                if (className == target) continue
                 packageManager.setComponentEnabledSetting(
                     ComponentName(packageName, className),
-                    if (className == target) {
-                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-                    } else {
-                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-                    },
+                    PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
                     PackageManager.DONT_KILL_APP,
                 )
             }
-            true
+            launcherIconState() == listOf(iconId)
         } catch (_: Exception) {
             false
         }

@@ -105,7 +105,7 @@ void main() {
       final keyValues = InMemoryKeyValueStore();
       await pumpSettings(tester, keyValues);
       expect(find.text('デフォルト再生画質'), findsOneWidget);
-      expect(find.byType(SegmentedButton<bool>), findsOneWidget);
+      expect(find.byType(SegmentedButton<PlaybackQuality>), findsOneWidget);
 
       await tester.tap(find.text('モバイル'));
       await tester.pumpAndSettle();
@@ -160,16 +160,16 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.byType(SegmentedButton<bool>), findsOneWidget);
+      expect(find.byType(SegmentedButton<PlaybackQuality>), findsOneWidget);
       expect(container.read(playbackQualityProvider), isFalse);
 
       await tester.tap(find.text('モバイル'));
       await tester.pumpAndSettle();
       // Per-visit UI updates without persisting back to global default.
-      final button = tester.widget<SegmentedButton<bool>>(
-        find.byType(SegmentedButton<bool>),
+      final button = tester.widget<SegmentedButton<PlaybackQuality>>(
+        find.byType(SegmentedButton<PlaybackQuality>),
       );
-      expect(button.selected, {true});
+      expect(button.selected, {PlaybackQuality.mobile});
       expect(container.read(playbackQualityProvider), isFalse);
       expect(await kv.read('firetv_default_use_mobile'), isNull);
     });

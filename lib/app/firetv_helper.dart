@@ -28,23 +28,40 @@ class CredentialCandidateFile {
   final int size;
 }
 
-/// Platform channel wrapper for Fire TV specific helpers.
+/// Platform channel wrapper for Fire TV / Android / iOS Tailscale helpers.
 class FireTvHelper {
   FireTvHelper({
     MethodChannel? channel,
+    MethodChannel? externalBrowserChannel,
     bool? isAndroidOverride,
+    bool? isIOSOverride,
     bool? isTvOverride,
   }) : _channel = channel ?? const MethodChannel(_channelName),
+       _externalBrowserChannel =
+           externalBrowserChannel ??
+           const MethodChannel(_externalBrowserChannelName),
        _isAndroidOverride = isAndroidOverride, // ignore: prefer_initializing_formals
+       _isIOSOverride = isIOSOverride, // ignore: prefer_initializing_formals
        _isTvOverride = isTvOverride; // ignore: prefer_initializing_formals
 
   static const String _channelName = 'com.markun.tmhb/firetv_helper';
+  static const String _externalBrowserChannelName =
+      'com.markun.tmhb/external_browser';
+
+  /// Deep link that opens the Tailscale app on iOS/iPadOS without surfacing
+  /// an authentication error (unlike the bare scheme or connect path).
+  static const String iosTailscaleLaunchUrl =
+      'tailscale://navigate/main/devices';
 
   final MethodChannel _channel;
+  final MethodChannel _externalBrowserChannel;
   final bool? _isAndroidOverride;
+  final bool? _isIOSOverride;
   final bool? _isTvOverride;
 
   bool get isAndroid => _isAndroidOverride ?? (!kIsWeb && Platform.isAndroid);
+
+  bool get isIOS => _isIOSOverride ?? (!kIsWeb && Platform.isIOS);
 
   Future<bool> isTvDevice() async {
     if (_isTvOverride != null) return _isTvOverride;
@@ -81,14 +98,30 @@ class FireTvHelper {
   }
 
   Future<bool> isTailscaleInstalled() async {
-    if (!isAndroid) return false;
-    try {
-      return await _channel.invokeMethod<bool>('isTailscaleInstalled') ?? false;
-    } on MissingPluginException {
-      return false;
-    } on PlatformException {
-      return false;
+    if (isAndroid) {
+      try {
+        return await _channel.invokeMethod<bool>('isTailscaleInstalled') ??
+            false;
+      } on MissingPluginException {
+        return false;
+      } on PlatformException {
+        return false;
+      }
     }
+    if (isIOS) {
+      try {
+        return await _externalBrowserChannel.invokeMethod<bool>(
+              'canOpenUrl',
+              iosTailscaleLaunchUrl,
+            ) ??
+            false;
+      } on MissingPluginException {
+        return false;
+      } on PlatformException {
+        return false;
+      }
+    }
+    return false;
   }
 
   Future<bool> tryConnectTailscale() async {
@@ -103,14 +136,29 @@ class FireTvHelper {
   }
 
   Future<bool> launchTailscale() async {
-    if (!isAndroid) return false;
-    try {
-      return await _channel.invokeMethod<bool>('launchTailscale') ?? false;
-    } on MissingPluginException {
-      return false;
-    } on PlatformException {
-      return false;
+    if (isAndroid) {
+      try {
+        return await _channel.invokeMethod<bool>('launchTailscale') ?? false;
+      } on MissingPluginException {
+        return false;
+      } on PlatformException {
+        return false;
+      }
     }
+    if (isIOS) {
+      try {
+        return await _externalBrowserChannel.invokeMethod<bool>(
+              'openUrl',
+              iosTailscaleLaunchUrl,
+            ) ??
+            false;
+      } on MissingPluginException {
+        return false;
+      } on PlatformException {
+        return false;
+      }
+    }
+    return false;
   }
 
   Future<bool> hasStoragePermission() async {

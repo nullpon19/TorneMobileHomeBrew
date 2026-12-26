@@ -1742,10 +1742,10 @@ class LiveChannelDetailView extends ConsumerStatefulWidget {
 }
 
 class _LiveChannelDetailViewState extends ConsumerState<LiveChannelDetailView> {
-  /// Optional per-visit quality override (`false` = original, `true` = mobile).
+  /// Optional per-visit quality override (`DR` / `3倍` / `モバイル`).
   /// Null until changed on this detail screen; falls back to the saved
   /// settings default without overwriting it.
-  bool? _useMobileChoice;
+  PlaybackQuality? _qualityChoice;
 
   /// A viewing start is in flight (plan 35 guard, shared with
   /// recordings): while set, the button is disabled and _watch
@@ -1760,20 +1760,18 @@ class _LiveChannelDetailViewState extends ConsumerState<LiveChannelDetailView> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.channel.id != widget.channel.id ||
         oldWidget.reg.host != widget.reg.host) {
-      _useMobileChoice = null;
+      _qualityChoice = null;
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final ch = channel;
-    final mobileRes = ch.mobileRes;
-    final originalRes = ch.originalRes;
-    final bool useMobile =
-        _useMobileChoice ?? ref.watch(playbackQualityProvider);
-    final originalLabel = originalRes?.quality == null
-        ? '元画質'
-        : '元画質 (${resQualityLabel(originalRes!.quality)})';
+    final availableQualities = ch.res.availableQualities;
+    final PlaybackQuality preferredQuality =
+        _qualityChoice ?? ref.watch(playbackQualityChoiceProvider);
+    final effectiveQuality =
+        ch.res.effectiveQuality(preferredQuality) ?? PlaybackQuality.dr;
     final effectiveCandidates =
         widget.candidates != null && widget.candidates!.isNotEmpty
         ? widget.candidates!
@@ -1884,15 +1882,18 @@ class _LiveChannelDetailViewState extends ConsumerState<LiveChannelDetailView> {
               icon: const Icon(Icons.play_arrow),
               label: const Text('視聴'),
             ),
-            if (mobileRes != null)
-              SegmentedButton<bool>(
+            if (availableQualities.length >= 2)
+              SegmentedButton<PlaybackQuality>(
                 segments: [
-                  ButtonSegment(value: false, label: Text(originalLabel)),
-                  const ButtonSegment(value: true, label: Text('モバイル')),
+                  for (final q in availableQualities)
+                    ButtonSegment(
+                      value: q,
+                      label: Text(ch.res.qualityLabel(q)),
+                    ),
                 ],
-                selected: {useMobile},
+                selected: {effectiveQuality},
                 onSelectionChanged: (selection) =>
-                    setState(() => _useMobileChoice = selection.first),
+                    setState(() => _qualityChoice = selection.first),
               ),
           ],
         ),
@@ -1922,8 +1923,9 @@ class _LiveChannelDetailViewState extends ConsumerState<LiveChannelDetailView> {
 
   Future<void> _watch(BuildContext context, WidgetRef ref) async {
     if (_starting) return;
-    final bool useMobile =
-        _useMobileChoice ?? ref.read(playbackQualityProvider);
+    final PlaybackQuality preferredQuality =
+        _qualityChoice ?? ref.read(playbackQualityChoiceProvider);
+    final bool useMobile = preferredQuality == PlaybackQuality.mobile;
     setState(() => _starting = true);
     try {
       final returnedTarget = await _launchLiveChannel(
@@ -1932,6 +1934,7 @@ class _LiveChannelDetailViewState extends ConsumerState<LiveChannelDetailView> {
         reg: reg,
         channel: channel,
         useMobile: useMobile,
+        qualityOverride: preferredQuality,
         candidates: widget.candidates,
       );
       if (!mounted) return;
@@ -1997,12 +2000,15 @@ Future<PlaybackSession> _startLiveSession(
   PlaybackEngine engine,
   LiveChannel channel, {
   required bool useMobile,
+  PlaybackQuality? qualityOverride,
   required bool allowQualityFallback,
 }) async {
-  final primaryRes = useMobile
-      ? (channel.mobileRes ?? channel.originalRes ?? channel.res.first)
-      : (channel.originalRes ?? channel.mobileRes ?? channel.res.first);
-  final secondaryRes = useMobile
+  final preferred =
+      qualityOverride ??
+      (useMobile ? PlaybackQuality.mobile : PlaybackQuality.dr);
+  final primaryRes =
+      channel.res.resForPreferredQuality(preferred) ?? channel.res.first;
+  final secondaryRes = primaryRes.quality == PlaybackQuality.mobile.value
       ? (channel.originalRes != primaryRes ? channel.originalRes : null)
       : (channel.mobileRes != primaryRes ? channel.mobileRes : null);
   try {
@@ -2156,6 +2162,7 @@ List<Channel> _allCachedChannelsForContainer(
   RegisteredNasne reg, {
   EpgGuide? terrestrialGuide,
   EpgGuide? bsGuide,
+  EpgGuide? csGuide,
 }) {
   final ter =
       container.read(channelsProvider(reg)).value ??
@@ -2176,7 +2183,15 @@ List<Channel> _allCachedChannelsForContainer(
                 const <EpgServiceGuide>[])
           s.channel,
       ];
-  final cs = container.read(csChannelsProvider(reg)).value ?? const <Channel>[];
+  final cs =
+      container.read(csChannelsProvider(reg)).value ??
+      [
+        for (final s
+            in (csGuide ?? container.read(csEpgGuideProvider(reg)).value)
+                    ?.services ??
+                const <EpgServiceGuide>[])
+          s.channel,
+      ];
   return <Channel>[...ter, ...bs, ...cs];
 }
 
@@ -2335,6 +2350,9 @@ EpgGuide? _cachedEpgGuideForBand(
   if (bandType == bsBroadcastingType) {
     return container.read(bsEpgGuideProvider(reg)).value;
   }
+  if (bandType == csBroadcastingType) {
+    return container.read(csEpgGuideProvider(reg)).value;
+  }
   return null;
 }
 
@@ -2346,6 +2364,7 @@ Future<EpgGuide?> _loadEpgGuideForBand(
   final provider = switch (bandType) {
     terrestrialBroadcastingType => epgGuideProvider(reg),
     bsBroadcastingType => bsEpgGuideProvider(reg),
+    csBroadcastingType => csEpgGuideProvider(reg),
     _ => null,
   };
   if (provider == null) return null;
@@ -2401,6 +2420,7 @@ LiveMiniEpgSnapshot _assembleAllBandsMiniEpgSnapshot({
   required List<LiveChannelSwitchEntry> allEntries,
   required EpgGuide? terrestrialGuide,
   required EpgGuide? bsGuide,
+  EpgGuide? csGuide,
   required bool loadingOtherBands,
 }) {
   final cachedChannels = _allCachedChannelsForContainer(
@@ -2408,6 +2428,7 @@ LiveMiniEpgSnapshot _assembleAllBandsMiniEpgSnapshot({
     reg,
     terrestrialGuide: terrestrialGuide,
     bsGuide: bsGuide,
+    csGuide: csGuide,
   );
   final sortedEntries = List<LiveChannelSwitchEntry>.of(allEntries)
     ..sort((a, b) {
@@ -2421,6 +2442,7 @@ LiveMiniEpgSnapshot _assembleAllBandsMiniEpgSnapshot({
   final guideEvents = <String, List<EpgEvent>>{
     ..._bandGuideEventsMap(terrestrialGuide, allChannels),
     ..._bandGuideEventsMap(bsGuide, allChannels),
+    ..._bandGuideEventsMap(csGuide, allChannels),
   };
   final numbers = <String, String>{};
   final logos = <String, Uint8List>{};
@@ -2508,45 +2530,35 @@ Future<LiveMiniEpgSnapshot> _loadAllBandsMiniEpgSnapshot({
   required RegisteredNasne reg,
   required List<RegisteredNasne> multiNasneRegs,
   required List<LiveChannelSwitchEntry> currentBandFallback,
+  void Function(LiveMiniEpgSnapshot partial)? onPartial,
 }) async {
   final showSubchannels = container.read(showSubchannelsProvider);
   Future<T?> safeRead<T>(Future<T> future) async {
     try {
-      return await future.timeout(const Duration(seconds: 8));
+      return await future.timeout(const Duration(seconds: 10));
     } catch (_) {
       return null;
     }
   }
 
-  final regsToFetch = multiNasneRegs.length <= 1 ? [reg] : multiNasneRegs;
-  final results = await Future.wait([
-    Future.wait([
-      for (final r in regsToFetch)
-        safeRead(container.read(liveChannelsProvider(r).future)).then(
-          (raw) => (reg: r, bands: raw),
-        ),
-    ]),
-    safeRead(container.read(epgGuideProvider(reg).future)),
-    safeRead(container.read(bsEpgGuideProvider(reg).future)),
-    safeRead(container.read(channelsProvider(reg).future)),
-    safeRead(container.read(bsChannelsProvider(reg).future)),
-    safeRead(container.read(csChannelsProvider(reg).future)),
-    safeRead(container.read(channelLogosProvider(reg).future)),
-    safeRead(container.read(bsChannelLogosProvider(reg).future)),
-    safeRead(container.read(csChannelLogosProvider(reg).future)),
-  ]);
+  var allEntries = _cachedAllBandEntries(
+    container,
+    reg,
+    multiNasneRegs,
+    currentBandFallback,
+  );
+  EpgGuide? terGuide = container.read(epgGuideProvider(reg)).value;
+  EpgGuide? bsGuide = container.read(bsEpgGuideProvider(reg)).value;
+  EpgGuide? csGuide = container.read(csEpgGuideProvider(reg)).value;
 
-  final rawBandResults =
-      results[0] as List<({RegisteredNasne reg, List<LiveBand>? bands})>;
-  final terGuide = results[1] as EpgGuide?;
-  final bsGuide = results[2] as EpgGuide?;
-
-  final List<LiveChannelSwitchEntry> allEntries;
-  if (multiNasneRegs.length <= 1) {
-    final raw = rawBandResults.isNotEmpty ? rawBandResults.first.bands : null;
-    if (raw != null) {
+  List<LiveChannelSwitchEntry> buildEntriesFromRaw(
+    List<({RegisteredNasne reg, List<LiveBand>? bands})> rawBandResults,
+  ) {
+    if (multiNasneRegs.length <= 1) {
+      final raw = rawBandResults.isNotEmpty ? rawBandResults.first.bands : null;
+      if (raw == null) return currentBandFallback;
       final filtered = liveBandsWithSubchannelSetting(raw, showSubchannels);
-      allEntries = [
+      return [
         for (final band in filtered)
           for (final ch in band.channels)
             LiveChannelSwitchEntry(
@@ -2555,10 +2567,7 @@ Future<LiveMiniEpgSnapshot> _loadAllBandsMiniEpgSnapshot({
               candidates: [OwnedLiveChannel(reg: reg, channel: ch)],
             ),
       ];
-    } else {
-      allEntries = currentBandFallback;
     }
-  } else {
     final loadedSources = <({RegisteredNasne reg, List<LiveBand> bands})>[
       for (final r in rawBandResults)
         if (r.bands != null)
@@ -2567,21 +2576,79 @@ Future<LiveMiniEpgSnapshot> _loadAllBandsMiniEpgSnapshot({
             bands: liveBandsWithSubchannelSetting(r.bands!, showSubchannels),
           ),
     ];
-    if (loadedSources.isNotEmpty) {
-      final merged = mergeLiveBands(loadedSources, preferredReg: reg);
-      allEntries = [
-        for (final band in merged)
-          for (final m in band.channels)
-            LiveChannelSwitchEntry(
-              channel: m.primary,
-              primaryReg: m.primaryReg,
-              candidates: m.candidates,
-            ),
-      ];
-    } else {
-      allEntries = currentBandFallback;
-    }
+    if (loadedSources.isEmpty) return currentBandFallback;
+    final merged = mergeLiveBands(loadedSources, preferredReg: reg);
+    return [
+      for (final band in merged)
+        for (final m in band.channels)
+          LiveChannelSwitchEntry(
+            channel: m.primary,
+            primaryReg: m.primaryReg,
+            candidates: m.candidates,
+          ),
+    ];
   }
+
+  var pending = 10;
+  void emitPartial() {
+    pending -= 1;
+    if (pending <= 0 || onPartial == null) return;
+    onPartial(
+      _assembleAllBandsMiniEpgSnapshot(
+        container: container,
+        reg: reg,
+        allEntries: allEntries,
+        terrestrialGuide:
+            terGuide ?? container.read(epgGuideProvider(reg)).value,
+        bsGuide: bsGuide ?? container.read(bsEpgGuideProvider(reg)).value,
+        csGuide: csGuide ?? container.read(csEpgGuideProvider(reg)).value,
+        loadingOtherBands: true,
+      ),
+    );
+  }
+
+  final regsToFetch = multiNasneRegs.length <= 1 ? [reg] : multiNasneRegs;
+  await Future.wait([
+    Future.wait([
+      for (final r in regsToFetch)
+        safeRead(container.read(liveChannelsProvider(r).future)).then(
+          (raw) => (reg: r, bands: raw),
+        ),
+    ]).then((rawBandResults) {
+      allEntries = buildEntriesFromRaw(rawBandResults);
+      emitPartial();
+    }),
+    safeRead(container.read(epgGuideProvider(reg).future)).then((g) {
+      if (g != null) terGuide = g;
+      emitPartial();
+    }),
+    safeRead(container.read(bsEpgGuideProvider(reg).future)).then((g) {
+      if (g != null) bsGuide = g;
+      emitPartial();
+    }),
+    safeRead(container.read(csEpgGuideProvider(reg).future)).then((g) {
+      if (g != null) csGuide = g;
+      emitPartial();
+    }),
+    safeRead(container.read(channelsProvider(reg).future)).then((_) {
+      emitPartial();
+    }),
+    safeRead(container.read(bsChannelsProvider(reg).future)).then((_) {
+      emitPartial();
+    }),
+    safeRead(container.read(csChannelsProvider(reg).future)).then((_) {
+      emitPartial();
+    }),
+    safeRead(container.read(channelLogosProvider(reg).future)).then((_) {
+      emitPartial();
+    }),
+    safeRead(container.read(bsChannelLogosProvider(reg).future)).then((_) {
+      emitPartial();
+    }),
+    safeRead(container.read(csChannelLogosProvider(reg).future)).then((_) {
+      emitPartial();
+    }),
+  ]);
 
   return _assembleAllBandsMiniEpgSnapshot(
     container: container,
@@ -2590,6 +2657,7 @@ Future<LiveMiniEpgSnapshot> _loadAllBandsMiniEpgSnapshot({
     terrestrialGuide:
         terGuide ?? container.read(epgGuideProvider(reg)).value,
     bsGuide: bsGuide ?? container.read(bsEpgGuideProvider(reg)).value,
+    csGuide: csGuide ?? container.read(csEpgGuideProvider(reg)).value,
     loadingOtherBands: false,
   );
 }
@@ -2681,6 +2749,7 @@ Widget _buildLivePlayerScreen({
   final initialMeta = buildCachedChannelMeta();
   final cachedTerGuide = container.read(epgGuideProvider(reg)).value;
   final cachedBsGuide = container.read(bsEpgGuideProvider(reg)).value;
+  final cachedCsGuide = container.read(csEpgGuideProvider(reg)).value;
   final cachedAllEntries = _cachedAllBandEntries(
     container,
     reg,
@@ -2693,7 +2762,11 @@ Widget _buildLivePlayerScreen({
     allEntries: cachedAllEntries,
     terrestrialGuide: cachedTerGuide,
     bsGuide: cachedBsGuide,
-    loadingOtherBands: cachedTerGuide == null || cachedBsGuide == null,
+    csGuide: cachedCsGuide,
+    loadingOtherBands:
+        cachedTerGuide == null ||
+        cachedBsGuide == null ||
+        cachedCsGuide == null,
   );
   return PlayerScreen(
     title: channel.channelName ?? channel.programTitle,
@@ -2713,11 +2786,12 @@ Widget _buildLivePlayerScreen({
     initialLiveChannelNumbers: initialMeta.numbers,
     initialLiveChannelLogos: initialMeta.logos,
     initialAllBandsMiniEpg: initialAllBandsMiniEpg,
-    loadAllBandsMiniEpg: () => _loadAllBandsMiniEpgSnapshot(
+    loadAllBandsMiniEpg: ({onPartial}) => _loadAllBandsMiniEpgSnapshot(
       container: container,
       reg: reg,
       multiNasneRegs: multiNasneRegs,
       currentBandFallback: liveSwitchChannels,
+      onPartial: onPartial,
     ),
     onShowMiniEpgNextProgramDetail: (playerContext, entry, nextEvent) {
       final cachedChannels = _allCachedChannelsForContainer(
@@ -4285,6 +4359,7 @@ Future<LiveWatchedChannelTarget?> _launchLiveChannel({
   required RegisteredNasne reg,
   required LiveChannel channel,
   required bool useMobile,
+  PlaybackQuality? qualityOverride,
   List<OwnedLiveChannel>? candidates,
   bool checkConflictBeforeStart = true,
   bool allowQualityFallback = false,
@@ -4343,6 +4418,7 @@ Future<LiveWatchedChannelTarget?> _launchLiveChannel({
               reg: conflict.sourceRegistration ?? conflictOwner.reg,
               channel: conflict.liveChannel!,
               useMobile: useMobile,
+              qualityOverride: qualityOverride,
               checkConflictBeforeStart: false,
               allowQualityFallback: true,
             );
@@ -4384,6 +4460,7 @@ Future<LiveWatchedChannelTarget?> _launchLiveChannel({
             reg: conflict.sourceRegistration ?? chosenReg,
             channel: conflict.liveChannel!,
             useMobile: useMobile,
+            qualityOverride: qualityOverride,
             checkConflictBeforeStart: false,
             allowQualityFallback: true,
           );
@@ -4476,6 +4553,7 @@ Future<LiveWatchedChannelTarget?> _launchLiveChannel({
         activeEngine,
         activeChannel,
         useMobile: useMobile,
+        qualityOverride: qualityOverride,
         allowQualityFallback: allowQualityFallback || sameChannelRecording,
       );
     },

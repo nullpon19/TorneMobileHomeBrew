@@ -333,6 +333,7 @@ class ChannelCache {
     if (c.remoteControlKeyId != null)
       'remoteControlKeyId': c.remoteControlKeyId,
     'contract': c.contract,
+    'freeCAMode': c.freeCaMode,
   };
 }
 
@@ -386,6 +387,7 @@ class EpgGuideCache {
     if (e.extendedText != null) 'extendedText': e.extendedText,
     if (e.genreLevel1 != null) 'genreLevel1': e.genreLevel1,
     if (e.genreLevel2 != null) 'genreLevel2': e.genreLevel2,
+    if (e.freeCaMode != null) 'freeCaMode': e.freeCaMode,
     'extendedItems': [
       for (final i in e.extendedItems) {'label': i.label, 'value': i.value},
     ],
@@ -410,6 +412,7 @@ class EpgGuideCache {
     extendedText: j['extendedText'] as String?,
     genreLevel1: (j['genreLevel1'] as num?)?.toInt(),
     genreLevel2: (j['genreLevel2'] as num?)?.toInt(),
+    freeCaMode: j['freeCaMode'] is bool ? j['freeCaMode'] as bool : null,
   );
 }
 

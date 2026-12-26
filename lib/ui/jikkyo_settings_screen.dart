@@ -2,6 +2,7 @@
 /// comment preview and channel mapping management (Phase 40).
 library;
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -49,6 +50,9 @@ class JikkyoSettingsScreen extends ConsumerStatefulWidget {
 class _JikkyoSettingsScreenState extends ConsumerState<JikkyoSettingsScreen> {
   final TextEditingController _ngWordController = TextEditingController();
 
+  /// Uncommitted slider drag preview, written only on drag end.
+  JikkyoSettings? _draft;
+
   @override
   void dispose() {
     _ngWordController.dispose();
@@ -62,11 +66,99 @@ class _JikkyoSettingsScreenState extends ConsumerState<JikkyoSettingsScreen> {
     _ngWordController.clear();
   }
 
+  Widget _sliderRow({
+    required String label,
+    required int value,
+    required int min,
+    required int max,
+    required int step,
+    required String valueLabel,
+    required JikkyoSettings Function(JikkyoSettings base, int value) apply,
+    required Future<void> Function(int value) commit,
+    bool enabled = true,
+  }) {
+    final settings = ref.read(jikkyoSettingsProvider);
+    final isTv = ref.watch(uiControlModeProvider).isTv;
+    return Row(
+      children: [
+        SizedBox(width: 132, child: Text(label)),
+        Expanded(
+          child: _TvFriendlySlider(
+            isTv: isTv,
+            value: value.clamp(min, max).toDouble(),
+            min: min.toDouble(),
+            max: max.toDouble(),
+            divisions: (max - min) ~/ step,
+            step: step,
+            label: valueLabel,
+            enabled: enabled,
+            onChanged: enabled
+                ? (v) => setState(
+                    () => _draft = apply(_draft ?? settings, v.round()),
+                  )
+                : null,
+            onChangeEnd: enabled
+                ? (v) async {
+                    await commit(v.round());
+                    if (mounted) setState(() => _draft = null);
+                  }
+                : null,
+          ),
+        ),
+        SizedBox(width: 72, child: Text(valueLabel, textAlign: TextAlign.end)),
+      ],
+    );
+  }
+
+  Widget _colorRow({
+    required String label,
+    required int value,
+    required ValueChanged<int> onSelected,
+  }) {
+    return Row(
+      children: [
+        SizedBox(width: 132, child: Text(label)),
+        Expanded(
+          child: Wrap(
+            spacing: 4,
+            children: [
+              for (final color in jikkyoColorPalette)
+                IconButton(
+                  tooltip: '$label ${color.label}',
+                  onPressed: () => onSelected(color.value),
+                  icon: Container(
+                    width: 24,
+                    height: 24,
+                    decoration: BoxDecoration(
+                      color: Color(color.value),
+                      border: Border.all(color: Colors.grey),
+                      shape: BoxShape.circle,
+                    ),
+                    child: value == color.value
+                        ? Icon(
+                            Icons.check,
+                            size: 16,
+                            color: Color(color.value).computeLuminance() > 0.4
+                                ? Colors.black
+                                : Colors.white,
+                          )
+                        : null,
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final settings = ref.watch(jikkyoSettingsProvider);
+    final storedSettings = ref.watch(jikkyoSettingsProvider);
+    final settings = _draft ?? storedSettings;
     final notifier = ref.read(jikkyoSettingsProvider.notifier);
     final enabled = ref.watch(jikkyoEnabledProvider);
+    final isTv = ref.watch(uiControlModeProvider).isTv;
     final theme = Theme.of(context);
     final overrides = settings.channelOverrides.entries.toList()
       ..sort((a, b) => a.key.compareTo(b.key));
@@ -180,6 +272,9 @@ class _JikkyoSettingsScreenState extends ConsumerState<JikkyoSettingsScreen> {
           const Divider(height: 1),
           Expanded(
             child: ListView(
+              scrollCacheExtent: isTv
+                  ? const ScrollCacheExtent.pixels(2000)
+                  : null,
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
               children: [
                 SwitchListTile(
@@ -192,22 +287,17 @@ class _JikkyoSettingsScreenState extends ConsumerState<JikkyoSettingsScreen> {
                 ),
                 const Divider(height: 16),
                 _SectionHeader(title: '文字の濃さ（不透明度）', theme: theme),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    for (final opacity in jikkyoOpacityOptions)
-                      ChoiceChip(
-                        label: Text('$opacity%'),
-                        selected: settings.opacityPercent == opacity,
-                        onSelected: (selected) {
-                          if (selected) notifier.setOpacity(opacity);
-                        },
-                      ),
-                  ],
+                _sliderRow(
+                  label: '不透明度',
+                  value: settings.opacityPercent,
+                  min: 0,
+                  max: 100,
+                  step: 5,
+                  valueLabel: '${settings.opacityPercent}%',
+                  apply: (base, v) => base.copyWith(opacityPercent: v),
+                  commit: notifier.setOpacity,
                 ),
-                const SizedBox(height: 20),
+                const SizedBox(height: 12),
                 _SectionHeader(title: '文字サイズ', theme: theme),
                 const SizedBox(height: 8),
                 SegmentedButton<JikkyoTextSizePreset>(
@@ -218,7 +308,17 @@ class _JikkyoSettingsScreenState extends ConsumerState<JikkyoSettingsScreen> {
                   selected: {settings.textSize},
                   onSelectionChanged: (sel) => notifier.setTextSize(sel.first),
                 ),
-                const SizedBox(height: 20),
+                _sliderRow(
+                  label: 'サイズ微調整',
+                  value: settings.fontSizePercent,
+                  min: jikkyoFontSizePercentMin,
+                  max: jikkyoFontSizePercentMax,
+                  step: 5,
+                  valueLabel: '${settings.fontSizePercent}%',
+                  apply: (base, v) => base.copyWith(fontSizePercent: v),
+                  commit: notifier.setFontSizePercent,
+                ),
+                const SizedBox(height: 12),
                 _SectionHeader(title: '流れる速度', theme: theme),
                 const SizedBox(height: 8),
                 SegmentedButton<JikkyoSpeedPreset>(
@@ -229,17 +329,103 @@ class _JikkyoSettingsScreenState extends ConsumerState<JikkyoSettingsScreen> {
                   selected: {settings.speed},
                   onSelectionChanged: (sel) => notifier.setSpeed(sel.first),
                 ),
-                const SizedBox(height: 20),
-                _SectionHeader(title: '画面内の同時表示上限', theme: theme),
+                _sliderRow(
+                  label: '速度微調整',
+                  value: settings.speedPercent,
+                  min: jikkyoSpeedPercentMin,
+                  max: jikkyoSpeedPercentMax,
+                  step: 5,
+                  valueLabel: '${settings.speedPercent}%',
+                  apply: (base, v) => base.copyWith(speedPercent: v),
+                  commit: notifier.setSpeedPercent,
+                ),
+                const SizedBox(height: 12),
+                _SectionHeader(title: '表示数', theme: theme),
+                _sliderRow(
+                  label: '同時表示上限',
+                  value: settings.maxConcurrentComments,
+                  min: jikkyoMaxConcurrentMin,
+                  max: jikkyoMaxConcurrentMax,
+                  step: 10,
+                  valueLabel: '${settings.maxConcurrentComments}件',
+                  apply: (base, v) => base.copyWith(maxConcurrentComments: v),
+                  commit: notifier.setMaxConcurrent,
+                ),
+                _sliderRow(
+                  label: '秒間表示上限',
+                  value: settings.maxPerSecond,
+                  min: 0,
+                  max: jikkyoMaxPerSecondMax,
+                  step: 1,
+                  valueLabel: settings.maxPerSecond == 0
+                      ? '制限なし'
+                      : '${settings.maxPerSecond}件/秒',
+                  apply: (base, v) => base.copyWith(maxPerSecond: v),
+                  commit: notifier.setMaxPerSecond,
+                ),
+                const SizedBox(height: 12),
+                _SectionHeader(title: '色と縁取り', theme: theme),
+                const SizedBox(height: 4),
+                _colorRow(
+                  label: '基本文字色',
+                  value: settings.baseColorValue,
+                  onSelected: notifier.setBaseColorValue,
+                ),
+                _colorRow(
+                  label: '縁取り色',
+                  value: settings.outlineColorValue,
+                  onSelected: notifier.setOutlineColorValue,
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('縁取りの太さを自動にする'),
+                  subtitle: const Text('文字サイズに合わせて縁取りの太さを決めます'),
+                  value: settings.outlineWidthTenths == jikkyoOutlineWidthAuto,
+                  onChanged: (auto) => notifier.setOutlineWidthTenths(
+                    auto ? jikkyoOutlineWidthAuto : 20,
+                  ),
+                ),
+                _sliderRow(
+                  label: '縁取りの太さ',
+                  value: settings.outlineWidthTenths == jikkyoOutlineWidthAuto
+                      ? 20
+                      : settings.outlineWidthTenths,
+                  min: 0,
+                  max: jikkyoOutlineWidthTenthsMax,
+                  step: 5,
+                  valueLabel:
+                      '${((settings.outlineWidthTenths == jikkyoOutlineWidthAuto ? 20 : settings.outlineWidthTenths) / 10).toStringAsFixed(1)}px',
+                  apply: (base, v) => base.copyWith(outlineWidthTenths: v),
+                  commit: notifier.setOutlineWidthTenths,
+                  enabled:
+                      settings.outlineWidthTenths != jikkyoOutlineWidthAuto,
+                ),
                 const SizedBox(height: 8),
-                SegmentedButton<int>(
-                  segments: [
-                    for (final count in jikkyoMaxConcurrentOptions)
-                      ButtonSegment(value: count, label: Text('$count件')),
-                  ],
-                  selected: {settings.maxConcurrentComments},
-                  onSelectionChanged: (sel) =>
-                      notifier.setMaxConcurrent(sel.first),
+                _SectionHeader(title: '投稿者の指定', theme: theme),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('投稿者指定の文字サイズ'),
+                  subtitle: const Text('大きい文字・小さい文字の指定を反映します'),
+                  value: settings.usePosterSize,
+                  onChanged: notifier.setUsePosterSize,
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('投稿者指定の表示位置'),
+                  subtitle: const Text('上・下に固定する指定を反映します。オフではすべて流れます'),
+                  value: settings.usePosterPosition,
+                  onChanged: notifier.setUsePosterPosition,
+                ),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton.icon(
+                    onPressed: () async {
+                      setState(() => _draft = null);
+                      await notifier.resetDisplay();
+                    },
+                    icon: const Icon(Icons.restart_alt),
+                    label: const Text('表示設定のみ初期化'),
+                  ),
                 ),
                 const SizedBox(height: 16),
                 SwitchListTile(
@@ -357,9 +543,12 @@ class _JikkyoSettingsScreenState extends ConsumerState<JikkyoSettingsScreen> {
                 ),
                 const SizedBox(height: 6),
                 if (overrides.isEmpty)
-                  Text(
-                    '現在はすべて自動判定です。ローカル局などで調整したい場合は再生中の OSD「実況調整」から変更できます。',
-                    style: theme.textTheme.bodySmall,
+                  Focus(
+                    canRequestFocus: isTv,
+                    child: Text(
+                      '現在はすべて自動判定です。ローカル局などで調整したい場合は再生中の OSD「実況調整」から変更できます。',
+                      style: theme.textTheme.bodySmall,
+                    ),
                   )
                 else
                   for (final entry in overrides)
@@ -400,5 +589,92 @@ class _SectionHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Text(title, style: theme.textTheme.titleSmall);
+  }
+}
+
+/// Slider wrapper that prevents Flutter's default Slider from consuming
+/// Up/Down D-pad keys on TV (keeping Left/Right for value adjustment and
+/// letting Up/Down traverse freely between rows).
+class _TvFriendlySlider extends StatefulWidget {
+  const _TvFriendlySlider({
+    required this.isTv,
+    required this.value,
+    required this.min,
+    required this.max,
+    required this.divisions,
+    required this.step,
+    required this.label,
+    required this.enabled,
+    required this.onChanged,
+    required this.onChangeEnd,
+  });
+
+  final bool isTv;
+  final double value;
+  final double min;
+  final double max;
+  final int divisions;
+  final int step;
+  final String label;
+  final bool enabled;
+  final ValueChanged<double>? onChanged;
+  final ValueChanged<double>? onChangeEnd;
+
+  @override
+  State<_TvFriendlySlider> createState() => _TvFriendlySliderState();
+}
+
+class _TvFriendlySliderState extends State<_TvFriendlySlider> {
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final slider = Slider(
+      value: widget.value,
+      min: widget.min,
+      max: widget.max,
+      divisions: widget.divisions,
+      label: widget.label,
+      onChanged: widget.onChanged,
+      onChangeEnd: widget.onChangeEnd,
+    );
+    if (!widget.isTv) return slider;
+
+    return Focus(
+      canRequestFocus: widget.enabled,
+      onFocusChange: (focused) => setState(() => _focused = focused),
+      onKeyEvent: (node, event) {
+        if (!widget.enabled) return KeyEventResult.ignored;
+        if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+          return KeyEventResult.ignored;
+        }
+        final key = event.logicalKey;
+        if (key == LogicalKeyboardKey.arrowLeft ||
+            key == LogicalKeyboardKey.arrowRight) {
+          final delta = key == LogicalKeyboardKey.arrowRight
+              ? widget.step.toDouble()
+              : -widget.step.toDouble();
+          final next = (widget.value + delta).clamp(widget.min, widget.max);
+          if (next != widget.value) {
+            widget.onChanged?.call(next);
+            widget.onChangeEnd?.call(next);
+          }
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(8),
+          border: _focused
+              ? Border.all(
+                  color: Theme.of(context).colorScheme.primary,
+                  width: 2,
+                )
+              : null,
+        ),
+        child: ExcludeFocus(child: slider),
+      ),
+    );
   }
 }

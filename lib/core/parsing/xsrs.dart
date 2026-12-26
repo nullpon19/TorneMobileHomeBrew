@@ -91,6 +91,11 @@ final RegExp _protectFlagElement = RegExp(
   dotAll: true,
 );
 
+final RegExp _newFlagElement = RegExp(
+  r'<titleNewFlag\b[^>]*(?:/>|>.*?</titleNewFlag>)',
+  dotAll: true,
+);
+
 /// Builds the `Elements` document for an X_UpdateTitle call that
 /// sets a recorded title's protection (plan 86.3, device-verified;
 /// plan 98). The verified shape is the item document exactly as
@@ -104,6 +109,20 @@ String buildTitleProtectElements(String itemXml, {required bool protect}) {
   final String updated;
   if (_protectFlagElement.hasMatch(itemXml)) {
     updated = itemXml.replaceFirst(_protectFlagElement, flag);
+  } else {
+    updated = itemXml.replaceFirst('</item>', '$flag</item>');
+  }
+  return buildXsrsDocument(updated);
+}
+
+/// Builds the `Elements` document for an X_UpdateTitle call that
+/// sets or clears a recorded title's unwatched flag (`titleNewFlag`),
+/// verified on real nasne (`1 -> 0` and `0 -> 1` both accepted and persisted).
+String buildTitleNewFlagElements(String itemXml, {required bool isNew}) {
+  final flag = '<titleNewFlag>${isNew ? '1' : '0'}</titleNewFlag>';
+  final String updated;
+  if (_newFlagElement.hasMatch(itemXml)) {
+    updated = itemXml.replaceFirst(_newFlagElement, flag);
   } else {
     updated = itemXml.replaceFirst('</item>', '$flag</item>');
   }

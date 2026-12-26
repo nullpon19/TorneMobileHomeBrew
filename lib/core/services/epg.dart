@@ -286,7 +286,8 @@ EpgEvent _fillFrom(EpgEvent fresh, EpgEvent? cached) {
       fresh.extendedText != null &&
       fresh.extendedItems.isNotEmpty &&
       fresh.genreLevel1 != null &&
-      fresh.genreLevel2 != null) {
+      fresh.genreLevel2 != null &&
+      fresh.freeCaMode != null) {
     return fresh;
   }
   return EpgEvent(
@@ -302,5 +303,6 @@ EpgEvent _fillFrom(EpgEvent fresh, EpgEvent? cached) {
     extendedText: fresh.extendedText ?? cached.extendedText,
     genreLevel1: fresh.genreLevel1 ?? cached.genreLevel1,
     genreLevel2: fresh.genreLevel2 ?? cached.genreLevel2,
+    freeCaMode: fresh.freeCaMode ?? cached.freeCaMode,
   );
 }

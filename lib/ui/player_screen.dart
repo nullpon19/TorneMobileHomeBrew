@@ -209,11 +209,14 @@ import 'nasuka_pip_frame.dart';
 import 'player_multiplatform_controls.dart';
 import 'widgets.dart';
 import 'antenna_signal_graph.dart';
+import 'player_audio_policy.dart';
 import 'player_cache_policy.dart';
 import 'player_chapter_policy.dart';
+import 'player_deinterlace_policy.dart';
 import 'player_error_policy.dart';
 import 'player_resume_policy.dart';
 import 'player_seek_policy.dart';
+import 'player_seek_preview.dart';
 import 'player_speed_policy.dart';
 import 'player_teardown_policy.dart';
 import 'player_track_policy.dart';
@@ -3453,6 +3456,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.knownDuration,
     this.onResumePosition,
     this.loadChapters,
+    this.seekThumbnailSource,
     this.programDetailTitle,
     this.programDetailMeta,
     this.programDetailBody,
@@ -3561,6 +3565,10 @@ class PlayerScreen extends ConsumerStatefulWidget {
   /// must not delay or fail it.
   final Future<List<Duration>> Function()? loadChapters;
 
+  /// Optional thumbnail map/frame source for seek-bar scrub previews on
+  /// recorded playback. Null for live viewing or callers that do not wire it.
+  final SeekThumbnailSource? seekThumbnailSource;
+
   /// Full programme heading shown in the OSD detail viewer (defaults to [title]).
   final String? programDetailTitle;
 
@@ -3641,8 +3649,12 @@ class PlayerScreen extends ConsumerStatefulWidget {
   final LiveMiniEpgSnapshot? initialAllBandsMiniEpg;
 
   /// Asynchronous all-band snapshot loader triggered when opening the live
-  /// mini-EPG strip while other bands are still uncached.
-  final Future<LiveMiniEpgSnapshot> Function()? loadAllBandsMiniEpg;
+  /// mini-EPG strip while other bands are still uncached. Emits progressive
+  /// updates through [onPartial] as each band finishes loading.
+  final Future<LiveMiniEpgSnapshot> Function({
+    void Function(LiveMiniEpgSnapshot partial)? onPartial,
+  })?
+  loadAllBandsMiniEpg;
 
   /// Called when live playback actually exits (skipping `pushReplacement` hops
   /// such as channel/quality switches or failover), passing the last active channel.
@@ -3789,6 +3801,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   late final int? _androidSdkInt;
   late final bool _useLegacySyncMpvInit;
   late final VideoHwdecMode _hwdecMode;
+  late final DeinterlaceMode _deinterlaceMode;
+  final LiveAudioStartupRecovery _audioStartup = LiveAudioStartupRecovery();
+  Timer? _audioStartupTimer;
+  late final ChapterSeekCoalescer _chapterCoalescer;
   bool _decodeStatusLogged = false;
   final List<StreamSubscription<dynamic>> _subscriptions = [];
   Timer? _watchdog;
@@ -4074,6 +4090,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   ChannelSwitchDirection? _hoveredChannelEdge;
   Timer? _desktopEdgeHideTimer;
   Duration? _scrubbingPosition;
+  SeekPreviewController? _seekPreviewController;
+  int? _seekPreviewEntry;
+  Uint8List? _seekPreviewImage;
+  bool _seekPreviewMapRetried = false;
   Timer? _orientationResetTimer;
   bool _touchPortraitOverlayOpen = false;
   Timer? _touchPortraitOverlayTimer;
@@ -4181,6 +4201,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool _preBufferingEnforcedPause = false;
   bool _osdBufferToppingUp = false;
   int _osdBufferTopUpTargetSeconds = 0;
+  LiveRebufferRecoveryPolicy _liveRebufferRecovery = LiveRebufferRecoveryPolicy(
+    configuredSeconds: 0,
+  );
+  bool _liveRebufferRecoveryInitialized = false;
+  bool _isResumePreBuffering = false;
+  bool _sustainedRebufferRecordedForCurrentStall = false;
+  int _rebufferRecoveryActiveTargetSeconds = 0;
+  bool _rebufferRecoveryToppingUp = false;
+  DateTime? _lastStableRecoveryCheckAt;
+  bool _checkingStableRecovery = false;
   int _startTimeoutDeferCount = 0;
   int _lastStartTimeoutServedBytes = 0;
   int _resumeWatchdogDeferCount = 0;
@@ -4190,6 +4220,216 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   Timer? _rebufferInstabilityTimer;
   bool _showChaseSuggestionBanner = false;
   bool _chaseToggleInFlight = false;
+
+  bool get _isNormalLive => widget.live && !widget.isChasePlayback;
+
+  bool get _isAnyEnforcedBufferTopUp =>
+      _osdBufferToppingUp || _rebufferRecoveryToppingUp;
+
+  int get _activeRebufferWaitSeconds =>
+      (_isNormalLive && _liveRebufferRecovery.enabled)
+      ? _liveRebufferRecovery.targetWaitSeconds
+      : (_bufferPlan?.rebufferWaitSeconds ?? 0);
+
+  int get _activePreBufferWaitSeconds =>
+      (_isResumePreBuffering && _isNormalLive && _liveRebufferRecovery.enabled)
+      ? _liveRebufferRecovery.targetWaitSeconds
+      : (_bufferPlan?.cachePauseWaitSeconds ?? 0);
+
+  int _currentRebufferRecoverySeconds(int targetSeconds) =>
+      computePreBufferSeconds(
+        targetSeconds: targetSeconds,
+        demuxerCacheDuration: _bufferedAheadSeconds,
+        bufferingPercentage: _bufferingPercentage,
+        bufferDeltaSeconds: _bufferDeltaSeconds,
+        liveTransferSeconds: _liveTransferAccumulatedSeconds,
+      );
+
+  void _recordLiveRebufferRecovery(String source) {
+    if (!_isNormalLive ||
+        !_liveRebufferRecovery.enabled ||
+        _userPaused ||
+        _switchingChannel ||
+        _conflictHandled ||
+        _completed ||
+        _sustainedRebufferRecordedForCurrentStall) {
+      return;
+    }
+    _sustainedRebufferRecordedForCurrentStall = true;
+    final res = _liveRebufferRecovery.recordSustainedRebuffer(_now());
+    _lastStableRecoveryCheckAt = null;
+    if (!res.escalated) return;
+    _ringLog('rebuffer_escalate', {
+      'level': res.level,
+      'target': res.targetWaitSeconds,
+      'countInWindow': res.countInWindow,
+      'ahead': _bufferedAheadSeconds.toStringAsFixed(1),
+      'reconn': _readProxyReconnecting(),
+    });
+    _showCustomCornerNotice(
+      '回線が不安定なため、バッファ目標を${_formatOverlaySeconds(res.targetWaitSeconds)}に上げました',
+    );
+    final platform = _player.platform;
+    if (platform is NativePlayer) {
+      unawaited(
+        platform.setProperty('cache-pause-wait', '${res.targetWaitSeconds}'),
+      );
+    }
+    if (source == 'rebuffer_sustained' &&
+        _buffering &&
+        !_interrupted &&
+        !_userPaused) {
+      _rebufferRecoveryActiveTargetSeconds = res.targetWaitSeconds;
+      _stallTimer?.cancel();
+      _stallDeferCount = 0;
+      _stallTimer = Timer(
+        computeEffectiveStallTimeout(
+          live: true,
+          rebufferWaitSeconds: res.targetWaitSeconds,
+        ),
+        _onStallTimeout,
+      );
+      _startPreBufferPoller();
+      if (mounted) setState(() {});
+    }
+  }
+
+  bool _maybeEnforceRebufferRecoveryPause({required String where}) {
+    if (!_isNormalLive ||
+        !_initialPlaybackStarted ||
+        _rebufferRecoveryActiveTargetSeconds <= 0 ||
+        _rebufferRecoveryToppingUp ||
+        _osdBufferToppingUp ||
+        _userPaused ||
+        _interrupted ||
+        _conflictHandled ||
+        _switchingChannel) {
+      return false;
+    }
+    final target = _rebufferRecoveryActiveTargetSeconds;
+    final curSec = _currentRebufferRecoverySeconds(target);
+    if (curSec >= target - 1.0 || _isDemuxerCacheNearFull) {
+      _rebufferRecoveryActiveTargetSeconds = 0;
+      _ringLog('rebuffer_recovery_complete', {
+        'level': _liveRebufferRecovery.level,
+        'target': target,
+        'cur': curSec,
+        'enforcedPause': false,
+        'cacheFull': _isDemuxerCacheNearFull,
+      });
+      return false;
+    }
+    _rebufferRecoveryToppingUp = true;
+    _preBufferingEnforcedPause = true;
+    _ringLog('rebuffer_recovery_enforced_pause', {
+      'where': where,
+      'level': _liveRebufferRecovery.level,
+      'target': target,
+      'cur': curSec,
+      'ahead': _bufferedAheadSeconds.toStringAsFixed(1),
+      'fwB': _demuxerFwBytes,
+    });
+    unawaited(_player.pause());
+    _startPreBufferPoller();
+    if (_stallTimer == null || !_stallTimer!.isActive) {
+      _stallDeferCount = 0;
+      _stallTimer = Timer(
+        computeEffectiveStallTimeout(live: true, rebufferWaitSeconds: target),
+        _onStallTimeout,
+      );
+    }
+    if (mounted) setState(() {});
+    return true;
+  }
+
+  void _checkLiveRebufferRecoveryStability(DateTime now) {
+    if (!_isNormalLive ||
+        !_liveRebufferRecovery.enabled ||
+        _liveRebufferRecovery.level == 0) {
+      _lastStableRecoveryCheckAt = null;
+      return;
+    }
+    final stablePlaybackNow =
+        _initialPlaybackStarted &&
+        _playingNow &&
+        !_buffering &&
+        !_userPaused &&
+        !_interrupted &&
+        _error == null &&
+        !_isPreBuffering &&
+        !_isAnyEnforcedBufferTopUp;
+    if (!stablePlaybackNow) {
+      _liveRebufferRecovery.clearStableStreak();
+      _lastStableRecoveryCheckAt = null;
+      return;
+    }
+    final lastCheck = _lastStableRecoveryCheckAt;
+    if (lastCheck != null &&
+        now.difference(lastCheck) < const Duration(seconds: 60)) {
+      return;
+    }
+    if (_checkingStableRecovery) return;
+    _lastStableRecoveryCheckAt = now;
+    final platform = _player.platform;
+    if (platform is NativePlayer) {
+      _checkingStableRecovery = true;
+      unawaited(
+        platform
+            .getProperty('demuxer-cache-duration')
+            .then((rawDur) {
+              final parsed = double.tryParse(rawDur);
+              if (parsed != null && parsed.isFinite && parsed >= 0) {
+                _bufferedAheadSeconds = parsed;
+              }
+            })
+            .catchError((_) {})
+            .whenComplete(() {
+              _checkingStableRecovery = false;
+              if (!mounted ||
+                  !_isNormalLive ||
+                  !_liveRebufferRecovery.enabled ||
+                  _liveRebufferRecovery.level == 0 ||
+                  !_initialPlaybackStarted ||
+                  !_playingNow ||
+                  _buffering ||
+                  _userPaused ||
+                  _interrupted ||
+                  _error != null ||
+                  _isPreBuffering ||
+                  _isAnyEnforcedBufferTopUp ||
+                  _switchingChannel ||
+                  _conflictHandled) {
+                return;
+              }
+              _applyLiveRebufferStabilityCheck(_now());
+            }),
+      );
+      return;
+    }
+    _applyLiveRebufferStabilityCheck(now);
+  }
+
+  void _applyLiveRebufferStabilityCheck(DateTime checkNow) {
+    final target = _liveRebufferRecovery.targetWaitSeconds;
+    final ahead = math.max(_bufferedAheadSeconds, _bufferDeltaSeconds);
+    final bufferAtTarget = ahead >= (target - liveRebufferStableMarginSeconds);
+    final res = _liveRebufferRecovery.recordStablePlayback(
+      checkNow,
+      bufferAtTarget: bufferAtTarget,
+    );
+    if (!res.decayed) return;
+    final platform = _player.platform;
+    if (platform is NativePlayer) {
+      unawaited(
+        platform.setProperty('cache-pause-wait', '${res.targetWaitSeconds}'),
+      );
+    }
+    _ringLog('rebuffer_decay', {
+      'level': res.level,
+      'target': res.targetWaitSeconds,
+      'stableSeconds': res.stableSeconds,
+    });
+  }
 
   void _ringLog(String event, [Map<String, Object?> fields = const {}]) {
     _ringLogSink?.record(event, fields);
@@ -4265,14 +4505,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final plan = _bufferPlan;
     return plan != null &&
         plan.cachePauseInitial &&
-        plan.cachePauseWaitSeconds > 0 &&
+        _activePreBufferWaitSeconds > 0 &&
         !_initialPlaybackStarted;
   }
 
   bool _maybeLatchInitialPlaybackStarted() {
     if (_initialPlaybackStarted) return false;
     final targetSec = (_bufferPlan?.cachePauseInitial == true)
-        ? (_bufferPlan?.cachePauseWaitSeconds ?? 0)
+        ? _activePreBufferWaitSeconds
         : 0;
     final ready = shouldLatchInitialPlaybackStarted(
       hasVideoFrame: _hasVideoFrame,
@@ -4286,7 +4526,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     );
     if (!ready) return false;
     _initialPlaybackStarted = true;
+    if (_audioStartup.onPlaybackStarted()) {
+      _audioStartupTimer?.cancel();
+      _audioStartupTimer = null;
+      _diag(
+        DiagCategory.playback,
+        'player: recovered from transient startup AAC error',
+      );
+    }
+    _isResumePreBuffering = false;
     _preBufferingEnforcedPause = false;
+    _sustainedRebufferRecordedForCurrentStall = false;
+    _lastStableRecoveryCheckAt = null;
     _maybeCancelStartWatchdog();
     _stopStartupTraceTimer();
     _startTraceCompleted = true;
@@ -4294,21 +4545,22 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _ringLog('prebuf_complete', {
       'live': widget.live,
       'chase': widget.isChasePlayback,
-      'target': plan?.cachePauseWaitSeconds ?? 0,
+      'target': targetSec,
       'cur': _effectivePreBufferSeconds,
       'fwB': _demuxerFwBytes,
       'cacheFull': _isDemuxerCacheNearFull,
     });
+    final activeRebufferWait = _activeRebufferWaitSeconds;
     final platform = _player.platform;
     if (plan != null &&
-        plan.rebufferWaitSeconds != plan.cachePauseWaitSeconds &&
+        activeRebufferWait != targetSec &&
         platform is NativePlayer) {
       unawaited(
-        platform.setProperty('cache-pause-wait', '${plan.rebufferWaitSeconds}'),
+        platform.setProperty('cache-pause-wait', '$activeRebufferWait'),
       );
       _diag(
         DiagCategory.playback,
-        'player: post-start cache-pause-wait -> ${plan.rebufferWaitSeconds}s',
+        'player: post-start cache-pause-wait -> ${activeRebufferWait}s',
       );
     }
     if (!_buffering) {
@@ -4403,7 +4655,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   int get _effectivePreBufferSeconds {
-    final target = _bufferPlan?.cachePauseWaitSeconds ?? 0;
+    final target = _activePreBufferWaitSeconds;
     final transferFallback = widget.live
         ? _liveTransferAccumulatedSeconds
         : math.min(
@@ -4421,8 +4673,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   int get _effectiveLoadingCurrentSeconds {
     final activeTarget = _initialPlaybackStarted
-        ? (_bufferPlan?.rebufferWaitSeconds ?? 0)
-        : (_bufferPlan?.cachePauseWaitSeconds ?? 0);
+        ? (_rebufferRecoveryActiveTargetSeconds > 0
+              ? _rebufferRecoveryActiveTargetSeconds
+              : _activeRebufferWaitSeconds)
+        : _activePreBufferWaitSeconds;
     if (activeTarget > 0 && _isPreBuffering) {
       return _effectivePreBufferSeconds;
     }
@@ -4447,13 +4701,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   bool get _shouldPollLiveBuffering =>
       _isPreBuffering ||
-      _osdBufferToppingUp ||
+      _isAnyEnforcedBufferTopUp ||
+      _rebufferRecoveryActiveTargetSeconds > 0 ||
       _preBufferingEnforcedPause ||
       ((widget.live ||
               (!widget.isChasePlayback &&
                   !widget.isInProgressRecording &&
-                  (_bufferPlan?.rebufferWaitSeconds ?? 0) > 5)) &&
-          (_bufferPlan?.cachePauseWaitSeconds ?? 0) > 0 &&
+                  _activeRebufferWaitSeconds > 5)) &&
+          _activePreBufferWaitSeconds > 0 &&
           (!_initialPlaybackStarted || _buffering));
 
   void _startPreBufferPoller() {
@@ -4589,9 +4844,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (widget.live &&
           !_initialPlaybackStarted &&
           _isPreBuffering &&
-          !_osdBufferToppingUp &&
+          !_isAnyEnforcedBufferTopUp &&
           !_userPaused) {
-        final targetSec = _bufferPlan?.cachePauseWaitSeconds ?? 0;
+        final targetSec = _activePreBufferWaitSeconds;
         final curSec = _effectivePreBufferSeconds;
         if (_playingNow && curSec < targetSec - 1 && !_isDemuxerCacheNearFull) {
           if (!_preBufferingEnforcedPause) {
@@ -4629,7 +4884,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             unawaited(
               platform.setProperty(
                 'cache-pause-wait',
-                '${_bufferPlan!.rebufferWaitSeconds}',
+                '$_activeRebufferWaitSeconds',
               ),
             );
           }
@@ -4646,6 +4901,35 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             'cacheFull': _isDemuxerCacheNearFull,
           });
         }
+      }
+      if (_rebufferRecoveryToppingUp) {
+        final recTarget = _rebufferRecoveryActiveTargetSeconds;
+        final curRec = _currentRebufferRecoverySeconds(recTarget);
+        if (recTarget <= 0 ||
+            curRec >= recTarget - 0.5 ||
+            _isDemuxerCacheNearFull ||
+            _userPaused) {
+          _rebufferRecoveryToppingUp = false;
+          _preBufferingEnforcedPause = false;
+          _rebufferRecoveryActiveTargetSeconds = 0;
+          _stallTimer?.cancel();
+          _stallDeferCount = 0;
+          _ringLog('rebuffer_recovery_complete', {
+            'level': _liveRebufferRecovery.level,
+            'target': recTarget,
+            'cur': curRec,
+            'enforcedPause': true,
+            'cacheFull': _isDemuxerCacheNearFull,
+          });
+          if (!_userPaused) {
+            _sustainedRebufferRecordedForCurrentStall = false;
+            unawaited(_player.play());
+          }
+        }
+      } else if (_rebufferRecoveryActiveTargetSeconds > 0 &&
+          !_buffering &&
+          _playingNow) {
+        _maybeEnforceRebufferRecoveryPause(where: 'poll');
       }
       final latched = _maybeLatchInitialPlaybackStarted();
       final nextLoadSec = _effectiveLoadingCurrentSeconds;
@@ -4753,6 +5037,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       androidSdkInt: _androidSdkInt,
     );
     _hwdecMode = ref.read(videoHwdecModeProvider);
+    _deinterlaceMode = ref.read(deinterlaceModeProvider);
+    _chapterCoalescer = ChapterSeekCoalescer(
+      (target) => unawaited(_commitChapterSeek(target)),
+    );
     _subtitlesOn = ref.read(subtitlesEnabledProvider);
     _jikkyoOn = ref.read(jikkyoEnabledProvider);
     _currentLiveChannel = widget.currentLiveChannel;
@@ -4862,6 +5150,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         // Live silent-freeze watchdog: catch mpv freezing on a corrupted
         // MPEG-TS frame where playing=true & buffering=false yet position
         // stops advancing altogether.
+        _checkLiveRebufferRecoveryStability(_now());
         if (widget.live &&
             _initialPlaybackStarted &&
             _playingNow &&
@@ -4870,7 +5159,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             !_interrupted &&
             _error == null &&
             !_isPreBuffering &&
-            !_osdBufferToppingUp) {
+            !_isAnyEnforcedBufferTopUp) {
           final now = _now();
           final lastAdvance = _lastLiveProgressAt;
           if (lastAdvance == null) {
@@ -4930,9 +5219,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             widget.live &&
             !_initialPlaybackStarted &&
             _isPreBuffering &&
-            !_osdBufferToppingUp &&
+            !_isAnyEnforcedBufferTopUp &&
             !_userPaused) {
-          final targetSec = _bufferPlan?.cachePauseWaitSeconds ?? 0;
+          final targetSec = _activePreBufferWaitSeconds;
           final curSec = _effectivePreBufferSeconds;
           if (curSec < targetSec - 1 && !_isDemuxerCacheNearFull) {
             enforcedPauseNow = true;
@@ -4947,6 +5236,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               unawaited(_player.pause());
             }
           }
+        } else if (playing &&
+            _initialPlaybackStarted &&
+            _rebufferRecoveryActiveTargetSeconds > 0 &&
+            !_buffering &&
+            !_isAnyEnforcedBufferTopUp) {
+          enforcedPauseNow = _maybeEnforceRebufferRecoveryPause(
+            where: 'playing_stream',
+          );
         }
         if (widget.live && _playing) {
           if (!playing) {
@@ -4954,12 +5251,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                 !_interrupted &&
                 _initialPlaybackStarted &&
                 !_preBufferingEnforcedPause &&
-                !_osdBufferToppingUp) {
+                !_isAnyEnforcedBufferTopUp) {
               _markLivePaused(notify: false);
             } else if (_liveDelayedByPause) {
               _livePausedAt ??= _now();
             }
-          } else if (!enforcedPauseNow && !_osdBufferToppingUp) {
+          } else if (!enforcedPauseNow && !_isAnyEnforcedBufferTopUp) {
             if (_livePausedAt != null) {
               if (_liveDelayedByPause) {
                 final pauseDelta =
@@ -4975,7 +5272,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         if (mounted) {
           setState(() {
             _playingNow = playing;
-            if (playing && !enforcedPauseNow && !_osdBufferToppingUp) {
+            if (playing && !enforcedPauseNow && !_isAnyEnforcedBufferTopUp) {
               _playing = true;
               _userPaused = false;
               _interrupted = false;
@@ -4986,7 +5283,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           });
         } else {
           _playingNow = playing;
-          if (playing && !enforcedPauseNow && !_osdBufferToppingUp) {
+          if (playing && !enforcedPauseNow && !_isAnyEnforcedBufferTopUp) {
             _playing = true;
             _userPaused = false;
             if (!_buffering) _resuming = false;
@@ -5004,11 +5301,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           }
           _syncIosNowPlaying(force: true);
         }
-        if (playing && !enforcedPauseNow && !_osdBufferToppingUp) {
+        if (playing && !enforcedPauseNow && !_isAnyEnforcedBufferTopUp) {
           _maybeCancelStartWatchdog();
           if (!_buffering) {
             _resumeWatchdogTimer?.cancel();
             _autoResumeAttempts = 0;
+            _sustainedRebufferRecordedForCurrentStall = false;
           }
           _autoResumeTimer?.cancel();
           _autoResumeCountdown = 0;
@@ -5022,7 +5320,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           if (widget.live && _liveDelayedByPause) {
             unawaited(_updateLiveCatchUpSpeed(immediate: true));
           }
-        } else if (wasPlaying && !playing) {
+        } else if (wasPlaying && !playing && !_rebufferRecoveryToppingUp) {
           _onPlaybackStopped();
         }
       }),
@@ -5046,15 +5344,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         if (!buffering) {
           _rebufferInstabilityTimer?.cancel();
           _rebufferInstabilityTimer = null;
-          _stallTimer?.cancel();
-          _stallDeferCount = 0;
-          if (_playingNow) {
-            _resumeWatchdogTimer?.cancel();
-            _resuming = false;
-            _autoResumeAttempts = 0;
-            if (!_decodeStatusLogged) {
-              _decodeStatusLogged = true;
-              unawaited(_logDecodeStatus());
+          final enforcedRecovery = _maybeEnforceRebufferRecoveryPause(
+            where: 'buffering_end',
+          );
+          if (!enforcedRecovery && !_rebufferRecoveryToppingUp) {
+            _stallTimer?.cancel();
+            _stallDeferCount = 0;
+            if (_playingNow) {
+              _resumeWatchdogTimer?.cancel();
+              _resuming = false;
+              _autoResumeAttempts = 0;
+              _sustainedRebufferRecordedForCurrentStall = false;
+              if (!_decodeStatusLogged) {
+                _decodeStatusLogged = true;
+                unawaited(_logDecodeStatus());
+              }
             }
           }
         } else if (_playingNow &&
@@ -5064,6 +5368,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           _ringLog('rebuffer_start', {
             'ahead': _bufferedAheadSeconds.toStringAsFixed(1),
             'reconn': _readProxyReconnecting(),
+            'level': _liveRebufferRecovery.level,
+            'target': _activeRebufferWaitSeconds,
           });
           if (_rebufferInstabilityTimer == null ||
               !_rebufferInstabilityTimer!.isActive) {
@@ -5078,11 +5384,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   return;
                 }
                 _recordLiveInstability('rebuffer_sustained');
+                _recordLiveRebufferRecovery('rebuffer_sustained');
               },
             );
           }
           if (_stallTimer == null || !_stallTimer!.isActive) {
-            final waitSec = _bufferPlan?.rebufferWaitSeconds ?? 0;
+            final waitSec = _activeRebufferWaitSeconds;
             final timeout = computeEffectiveStallTimeout(
               live: widget.live,
               rebufferWaitSeconds: waitSec,
@@ -5315,6 +5622,27 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _player.stream.error.listen((error) {
         if (_conflictHandled || _switchingChannel) return;
         _diag(DiagCategory.playback, 'player: error: $error');
+        final audioDecision = _audioStartup.onError(
+          error,
+          live: widget.live,
+          alreadyPlaying: _playing || _initialPlaybackStarted,
+          now: DateTime.now(),
+        );
+        if (audioDecision == LiveAudioStartupDecision.hold) {
+          _diag(
+            DiagCategory.playback,
+            'player: holding transient startup AAC error for up to '
+            '${liveAudioStartupRecoveryWindow.inSeconds}s',
+          );
+          _audioStartupTimer ??= Timer(liveAudioStartupRecoveryWindow, () {
+            _audioStartupTimer = null;
+            if (!mounted || !_audioStartup.onWindowExpired()) return;
+            _watchdog?.cancel();
+            _stopStartupTraceTimer();
+            setState(() => _error = 'Error decoding audio.');
+          });
+          return;
+        }
         final fatal = playerErrorIsFatal(
           error,
           live: widget.live,
@@ -5359,7 +5687,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               'reconnecting=${_readProxyReconnecting()})',
             );
             if (_stallTimer == null || !_stallTimer!.isActive) {
-              final waitSec = _bufferPlan?.rebufferWaitSeconds ?? 0;
+              final waitSec = _activeRebufferWaitSeconds;
               final timeout = computeEffectiveStallTimeout(
                 live: widget.live,
                 rebufferWaitSeconds: waitSec,
@@ -5386,6 +5714,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _observeAssSubtitle();
     _open();
     _loadChapters();
+    _initSeekPreview();
     if (widget.live &&
         ((_liveBandGuideEvents.isEmpty && widget.loadLiveBandGuideEvents != null) ||
             (_liveGuideEvents.isEmpty && widget.loadLiveGuideEvents != null))) {
@@ -5953,8 +6282,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _buffering = true;
       _hasVideoFrame = false;
       _initialPlaybackStarted = false;
+      _isResumePreBuffering = false;
       _preBufferingEnforcedPause = false;
       _osdBufferToppingUp = false;
+      _rebufferRecoveryToppingUp = false;
+      _rebufferRecoveryActiveTargetSeconds = 0;
+      _sustainedRebufferRecordedForCurrentStall = false;
+      _lastStableRecoveryCheckAt = null;
       _startTimeoutDeferCount = 0;
       _lastStartTimeoutServedBytes = 0;
       _demuxerFwBytes = 0;
@@ -5970,7 +6304,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (_rootFocusNode.canRequestFocus) {
       _rootFocusNode.requestFocus();
     }
-    await _open();
+    await _open(resetRecovery: true);
   }
 
   void _enterInterruptedState(String? detail) {
@@ -5979,6 +6313,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _resuming = false;
     _preBufferingEnforcedPause = false;
     _osdBufferToppingUp = false;
+    _rebufferRecoveryToppingUp = false;
+    _rebufferRecoveryActiveTargetSeconds = 0;
     _stopPreBufferPoller();
     _stopStartupTraceTimer();
     _ringLog('interrupted', {
@@ -5988,6 +6324,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       'attempts': _autoResumeAttempts,
     });
     _recordLiveInstability('interrupted');
+    _recordLiveRebufferRecovery('interrupted');
     _logPlaybackTrace(
       'interrupted detail=${detail ?? 'stall'} ${_buildCompactDiagnosticsSummary()}',
     );
@@ -6613,7 +6950,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _handleRecordedCompletion('stopped after buffering near end');
       return;
     }
-    final waitSec = _bufferPlan?.rebufferWaitSeconds ?? 0;
+    final waitSec = _activeRebufferWaitSeconds;
     final effectiveStallTimeout =
         (_bufferPlan != null && (widget.live || waitSec > 0))
         ? computeEffectiveStallTimeout(
@@ -6654,7 +6991,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         recentTransfer = true;
       }
     }
-    final maxDefers = (widget.live && _buffering) ? 2 : 12;
+    final maxDefers =
+        (widget.live && (_buffering || _rebufferRecoveryToppingUp)) ? 2 : 12;
     final canDefer =
         _stallDeferCount < maxDefers &&
         (_canAbsorbTransientInterruption() || recentTransfer);
@@ -6691,11 +7029,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       'player: resuming after an interruption at '
       '${_lastPosition.inSeconds}s (live=${widget.live})',
     );
+    _isResumePreBuffering = _isNormalLive && _liveRebufferRecovery.enabled;
+    final resumeTargetWaitSec = _activePreBufferWaitSeconds > 0
+        ? _activePreBufferWaitSeconds
+        : _activeRebufferWaitSeconds;
     _ringLog('resume_start', {
       'live': widget.live,
       'chase': widget.isChasePlayback,
       'attempt': _autoResumeAttempts,
-      'targetSec': _bufferPlan?.cachePauseWaitSeconds ?? 0,
+      'targetSec': resumeTargetWaitSec,
+      'level': _liveRebufferRecovery.level,
     });
     _stallTimer?.cancel();
     _autoResumeTimer?.cancel();
@@ -6718,6 +7061,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _initialPlaybackStarted = false;
       _preBufferingEnforcedPause = false;
       _osdBufferToppingUp = false;
+      _rebufferRecoveryToppingUp = false;
+      _rebufferRecoveryActiveTargetSeconds = 0;
+      _lastStableRecoveryCheckAt = null;
       _resumeWatchdogDeferCount = 0;
       _lastResumeWatchdogServedBytes = 0;
       _demuxerFwBytes = 0;
@@ -6753,10 +7099,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _rootFocusNode.requestFocus();
       }
     });
-    final resumeTargetWaitSec =
-        _bufferPlan?.cachePauseWaitSeconds ??
-        _bufferPlan?.rebufferWaitSeconds ??
-        0;
     final resumeTimeout = computeResumeWatchdogTimeout(
       live: widget.live,
       rebufferWaitSeconds: resumeTargetWaitSec,
@@ -6814,15 +7156,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       final platform = _player.platform;
       final plan = _bufferPlan;
       if (platform is NativePlayer && plan != null && plan.useCache) {
+        final resumeWait = _activePreBufferWaitSeconds;
         await platform.setProperty(
           'cache-pause-initial',
-          plan.cachePauseInitial ? 'yes' : 'no',
+          (plan.cachePauseInitial && resumeWait > 0) ? 'yes' : 'no',
         );
-        if (plan.cachePauseWaitSeconds > 0) {
-          await platform.setProperty(
-            'cache-pause-wait',
-            '${plan.cachePauseWaitSeconds}',
-          );
+        if (resumeWait > 0) {
+          await platform.setProperty('cache-pause-wait', '$resumeWait');
         }
       }
       var resumeUri = widget.session.mediaUri;
@@ -8152,7 +8492,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// has points and follow the same seekable signal as
   /// the skip buttons; a side with no point is a no-op.
   Future<void> _seekToChapter({required bool forward}) async {
-    final position = _effectiveRecordedPosition;
+    final position =
+        _chapterCoalescer.pendingTarget ?? _effectiveRecordedPosition;
     final target = forward
         ? nextChapterTarget(chapters: _chapters, position: position)
         : previousChapterTarget(chapters: _chapters, position: position);
@@ -8167,7 +8508,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _diag(
       DiagCategory.playback,
       'player: chapter seek ${forward ? 'next' : 'previous'} '
-      'to ${target.inSeconds}s (plan 112)',
+      'queued to ${target.inSeconds}s (plan 112)',
     );
     _committedSeekTarget = target;
     _committedSeekHoldTimer?.cancel();
@@ -8179,6 +8520,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       forward ? Icons.fast_forward : Icons.fast_rewind,
       forward ? '次チャプター' : '前チャプター',
     );
+    _chapterCoalescer.request(target);
+  }
+
+  Future<void> _commitChapterSeek(Duration target) async {
+    if (!mounted) return;
     _clearDisplayedSubtitles();
     _resetSubtitleTrackTracking();
     try {
@@ -8231,7 +8577,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     );
   }
 
-  Future<void> _open() async {
+  Future<void> _open({bool resetRecovery = false}) async {
     _userPaused = false;
     _openStartedAt = Stopwatch()..start();
     _diag(DiagCategory.playback, 'player: opening ${widget.session.mediaUri}');
@@ -8283,9 +8629,24 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       });
       _startStartupTraceTimer();
       _bufferPlan = plan;
+      if (!_liveRebufferRecoveryInitialized || resetRecovery) {
+        _liveRebufferRecovery = LiveRebufferRecoveryPolicy(
+          configuredSeconds: _isNormalLive ? plan.configuredSeconds : 0,
+        );
+        _liveRebufferRecoveryInitialized = true;
+      } else {
+        _liveRebufferRecovery = _liveRebufferRecovery.reconfigure(
+          _isNormalLive ? plan.configuredSeconds : 0,
+        );
+      }
+      _isResumePreBuffering = false;
       _initialPlaybackStarted = false;
       _preBufferingEnforcedPause = false;
       _osdBufferToppingUp = false;
+      _rebufferRecoveryToppingUp = false;
+      _rebufferRecoveryActiveTargetSeconds = 0;
+      _sustainedRebufferRecordedForCurrentStall = false;
+      _lastStableRecoveryCheckAt = null;
       _startTimeoutDeferCount = 0;
       _lastStartTimeoutServedBytes = 0;
       _demuxerFwBytes = 0;
@@ -8388,6 +8749,24 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               'player: hwdec-codecs=$mpeg2SoftwareHwdecCodecs',
             );
           }
+        }
+        final deinterlaceValue = deinterlacePropertyFor(_deinterlaceMode);
+        await platform.setProperty('deinterlace', deinterlaceValue);
+        _diag(DiagCategory.playback, 'player: deinterlace=$deinterlaceValue');
+        final audioOptions = android9LiveAudioOptions(
+          isAndroid: Platform.isAndroid,
+          live: widget.live,
+          tvVariant: _initialUiMode.isTv,
+          androidSdkInt: _androidSdkInt,
+        );
+        for (final option in audioOptions.entries) {
+          await platform.setProperty(option.key, option.value);
+        }
+        if (audioOptions.isNotEmpty) {
+          _diag(
+            DiagCategory.playback,
+            'player: android 9 live audio options applied: $audioOptions',
+          );
         }
         await platform.setProperty('sid', _subtitlesOn ? 'auto' : 'no');
         await platform.setProperty('sub-ass', 'yes');
@@ -8727,6 +9106,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           },
         ),
         (name: 'watchdog', run: () => _watchdog?.cancel()),
+        (
+          name: 'audio startup recovery',
+          run: () {
+            _audioStartupTimer?.cancel();
+            _audioStartupTimer = null;
+            _audioStartup.reset();
+          },
+        ),
+        (name: 'chapter coalescer', run: () => _chapterCoalescer.cancel()),
         (name: 'startup trace timer', run: () => _stopStartupTraceTimer()),
         (
           name: 'proxy reconnect timer',
@@ -9587,6 +9975,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         } else {
           await platform.setProperty('hwdec', 'auto-copy');
         }
+        await platform.setProperty(
+          'deinterlace',
+          deinterlacePropertyFor(_deinterlaceMode),
+        );
       }
 
       final idCompleter = Completer<void>();
@@ -9823,12 +10215,69 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
+  void _initSeekPreview() {
+    if (widget.live) return;
+    final source = widget.seekThumbnailSource;
+    if (source == null) return;
+    final controller = SeekPreviewController(source, _diag);
+    _seekPreviewController = controller;
+    unawaited(controller.ensureMap());
+  }
+
+  void _followSeekPreview(Duration target) {
+    final controller = _seekPreviewController;
+    if (controller == null) return;
+    final entry = controller.entryFor(target);
+    if (entry == null) {
+      if (controller.positions == null && !_seekPreviewMapRetried) {
+        _seekPreviewMapRetried = true;
+        unawaited(
+          controller.ensureMap().then((_) {
+            if (mounted && _scrubbingPosition != null) {
+              _followSeekPreview(_scrubbingPosition!);
+            }
+          }),
+        );
+      }
+      return;
+    }
+    if (entry == _seekPreviewEntry) return;
+    _seekPreviewEntry = entry;
+    final cached = controller.cachedEntry(entry);
+    if (cached != null) {
+      setState(() => _seekPreviewImage = cached);
+      return;
+    }
+    unawaited(
+      controller.entryImage(entry).then((bytes) {
+        if (!mounted || bytes == null) return;
+        if (_seekPreviewEntry != entry || _scrubbingPosition == null) return;
+        setState(() => _seekPreviewImage = bytes);
+      }),
+    );
+  }
+
+  void _clearSeekPreview() {
+    _seekPreviewEntry = null;
+    _seekPreviewImage = null;
+    _seekPreviewMapRetried = false;
+  }
+
   void _onRecordedScrubUpdate(double fraction) {
     final dur = _effectiveDuration;
     if (dur <= Duration.zero) return;
     final target = scrubFractionToDuration(fraction, dur);
     setState(() => _scrubbingPosition = target);
+    _followSeekPreview(target);
     _resetOsdTimer();
+  }
+
+  void _onRecordedScrubCancel() {
+    if (_scrubbingPosition == null && _seekPreviewEntry == null) return;
+    setState(() {
+      _scrubbingPosition = null;
+      _clearSeekPreview();
+    });
   }
 
   Future<void> _performTimeSeek(Duration target) async {
@@ -9869,7 +10318,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   void _onRecordedScrubEnd(double fraction) {
     final dur = _effectiveDuration;
     if (dur <= Duration.zero) {
-      if (_scrubbingPosition != null) setState(() => _scrubbingPosition = null);
+      if (_scrubbingPosition != null || _seekPreviewEntry != null) {
+        setState(() {
+          _scrubbingPosition = null;
+          _clearSeekPreview();
+        });
+      }
       return;
     }
     final target = scrubFractionToDuration(fraction, dur);
@@ -9882,7 +10336,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _committedSeekTarget = null;
       if (mounted) setState(() {});
     });
-    setState(() => _scrubbingPosition = null);
+    setState(() {
+      _scrubbingPosition = null;
+      _clearSeekPreview();
+    });
     _clearDisplayedSubtitles();
     _resetSubtitleTrackTracking();
     if (widget.session is TimeSeekableSession && !_seekable.value) {
@@ -10151,37 +10608,47 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
+  void _applyAllBandsMiniEpgSnapshot(
+    LiveMiniEpgSnapshot loaded, {
+    required bool finished,
+  }) {
+    if (!mounted) return;
+    final activeKey = _activeLiveChannel != null
+        ? liveServiceKey(_activeLiveChannel!)
+        : null;
+    final prevEntries = _effectiveMiniEpgSnapshot.entries;
+    final focusedKey =
+        (_miniEpgFocusedIndex >= 0 &&
+            _miniEpgFocusedIndex < prevEntries.length)
+        ? liveServiceKey(prevEntries[_miniEpgFocusedIndex].channel)
+        : activeKey;
+    final nextEntries = loaded.entries;
+    var nextIdx = focusedKey == null
+        ? -1
+        : nextEntries.indexWhere(
+            (e) => liveServiceKey(e.channel) == focusedKey,
+          );
+    if (nextIdx < 0 && nextEntries.isNotEmpty) {
+      nextIdx = _miniEpgFocusedIndex.clamp(0, nextEntries.length - 1);
+    }
+    setState(() {
+      _allBandsMiniEpg = loaded;
+      if (finished) _loadingAllBandsMiniEpg = false;
+      if (nextIdx >= 0) _miniEpgFocusedIndex = nextIdx;
+    });
+  }
+
   Future<void> _refreshAllBandsMiniEpg() async {
     final loader = widget.loadAllBandsMiniEpg;
     if (loader == null || _loadingAllBandsMiniEpg) return;
     _loadingAllBandsMiniEpg = true;
     if (mounted) setState(() {});
     try {
-      final loaded = await loader();
-      if (!mounted) return;
-      final activeKey = _activeLiveChannel != null
-          ? liveServiceKey(_activeLiveChannel!)
-          : null;
-      final prevEntries = _effectiveMiniEpgSnapshot.entries;
-      final focusedKey =
-          (_miniEpgFocusedIndex >= 0 &&
-              _miniEpgFocusedIndex < prevEntries.length)
-          ? liveServiceKey(prevEntries[_miniEpgFocusedIndex].channel)
-          : activeKey;
-      final nextEntries = loaded.entries;
-      var nextIdx = focusedKey == null
-          ? -1
-          : nextEntries.indexWhere(
-              (e) => liveServiceKey(e.channel) == focusedKey,
-            );
-      if (nextIdx < 0 && nextEntries.isNotEmpty) {
-        nextIdx = _miniEpgFocusedIndex.clamp(0, nextEntries.length - 1);
-      }
-      setState(() {
-        _allBandsMiniEpg = loaded;
-        _loadingAllBandsMiniEpg = false;
-        if (nextIdx >= 0) _miniEpgFocusedIndex = nextIdx;
-      });
+      final loaded = await loader(
+        onPartial: (partial) =>
+            _applyAllBandsMiniEpgSnapshot(partial, finished: false),
+      );
+      _applyAllBandsMiniEpgSnapshot(loaded, finished: true);
     } catch (_) {
       if (mounted) {
         setState(() {
@@ -10385,6 +10852,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (paused) {
       _rebufferInstabilityTimer?.cancel();
       _rebufferInstabilityTimer = null;
+      _liveRebufferRecovery.clearStableStreak();
+      _lastStableRecoveryCheckAt = null;
+      if (_rebufferRecoveryToppingUp) {
+        _rebufferRecoveryToppingUp = false;
+        _rebufferRecoveryActiveTargetSeconds = 0;
+        _preBufferingEnforcedPause = false;
+      }
       _userPaused = true;
       _bufferingSincePlaying = false;
       _stallTimer?.cancel();
@@ -10829,6 +11303,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (mounted) {
       setState(() {
         _switchingChannel = true;
+        _audioStartupTimer?.cancel();
+        _audioStartupTimer = null;
+        _audioStartup.reset();
         _resuming = false;
         _error = null;
         _interrupted = false;
@@ -11197,6 +11674,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final ahead = math.max(_bufferedAheadSeconds, _bufferDeltaSeconds);
     final needsTopUp = chosen > 0 && ahead < (chosen - 1.0);
     _bufferPlan = nextPlan;
+    if (_isNormalLive) {
+      _liveRebufferRecovery = _liveRebufferRecovery.reconfigure(chosen);
+      _rebufferRecoveryActiveTargetSeconds = 0;
+      _rebufferRecoveryToppingUp = false;
+      _lastStableRecoveryCheckAt = null;
+    }
     _ringLog('osd_buf_change', {
       'from': current,
       'to': chosen,
@@ -11228,8 +11711,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _preBufferingEnforcedPause = false;
     if (platform is NativePlayer) {
       final targetWait = _initialPlaybackStarted
-          ? nextPlan.rebufferWaitSeconds
-          : nextPlan.cachePauseWaitSeconds;
+          ? _activeRebufferWaitSeconds
+          : _activePreBufferWaitSeconds;
       await platform.setProperty('cache-pause-wait', '$targetWait');
     }
     if (!_playingNow && !_userPaused) {
@@ -12763,7 +13246,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                         if (!_conflictHandled &&
                             (loadingLabel != null ||
                                 (!_interrupted &&
-                                    (_isPreBuffering || _osdBufferToppingUp))))
+                                    (_isPreBuffering ||
+                                        _isAnyEnforcedBufferTopUp))))
                           _buildLoadingOverlay(loadingLabel ?? '読み込み中…'),
                         if (_hudText != null && !_osdOpen) _buildStatusHud(),
                         if (shouldShowPlayerCornerNotice(
@@ -12834,7 +13318,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                           hasError: _error != null,
                           switchingChannel: _switchingChannel,
                           preBuffering: _isPreBuffering,
-                          osdBufferToppingUp: _osdBufferToppingUp,
+                          osdBufferToppingUp: _isAnyEnforcedBufferTopUp,
                           inPipMode: _inPipMode,
                           miniEpgOpen: _miniEpgOpen,
                         ))
@@ -13385,7 +13869,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               if (!_conflictHandled &&
                   (loadingLabel != null ||
                       (!_interrupted &&
-                          (_isPreBuffering || _osdBufferToppingUp))))
+                          (_isPreBuffering || _isAnyEnforcedBufferTopUp))))
                 _buildLoadingOverlay(loadingLabel ?? '読み込み中…'),
               if (_hudText != null) _buildStatusHud(),
               if (shouldShowPlayerCornerNotice(
@@ -13529,7 +14013,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                 hasError: _error != null,
                 switchingChannel: _switchingChannel,
                 preBuffering: _isPreBuffering,
-                osdBufferToppingUp: _osdBufferToppingUp,
+                osdBufferToppingUp: _isAnyEnforcedBufferTopUp,
                 inPipMode: _inPipMode,
                 miniEpgOpen: _miniEpgOpen,
               ))
@@ -14052,26 +14536,22 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   Widget _buildLoadingOverlay(String fallbackLabel) {
-    final plan = _bufferPlan;
     final targetSeconds = _osdBufferToppingUp
         ? _osdBufferTopUpTargetSeconds
-        : (_initialPlaybackStarted
-              ? (plan?.rebufferWaitSeconds ?? 0)
-              : (plan?.cachePauseWaitSeconds ?? 0));
-    final currentSeconds = _osdBufferToppingUp
-        ? computePreBufferSeconds(
-            targetSeconds: _osdBufferTopUpTargetSeconds,
-            demuxerCacheDuration: _bufferedAheadSeconds,
-            bufferingPercentage: _bufferingPercentage,
-            bufferDeltaSeconds: _bufferDeltaSeconds,
-            liveTransferSeconds: _liveTransferAccumulatedSeconds,
-          )
+        : ((_rebufferRecoveryToppingUp ||
+                  _rebufferRecoveryActiveTargetSeconds > 0)
+              ? _rebufferRecoveryActiveTargetSeconds
+              : (_initialPlaybackStarted
+                    ? _activeRebufferWaitSeconds
+                    : _activePreBufferWaitSeconds));
+    final currentSeconds = _isAnyEnforcedBufferTopUp
+        ? _currentRebufferRecoverySeconds(targetSeconds)
         : _effectiveLoadingCurrentSeconds;
     final spec = liveLoadingOverlaySpec(
       isLive: widget.live,
       isPreBuffering:
           _isPreBuffering ||
-          _osdBufferToppingUp ||
+          _isAnyEnforcedBufferTopUp ||
           (!widget.live && _buffering && targetSeconds > 5),
       targetSeconds: targetSeconds,
       currentSeconds: currentSeconds,
@@ -14249,6 +14729,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     Color barColor = Colors.lightBlueAccent,
     ValueChanged<double>? onScrubUpdate,
     ValueChanged<double>? onScrubEnd,
+    VoidCallback? onScrubCancel,
+    Duration? previewPosition,
+    Uint8List? previewImage,
   }) {
     final clampedPos = posFraction.clamp(0.0, 1.0);
     final clampedBuf = bufferFraction?.clamp(clampedPos, 1.0);
@@ -14269,6 +14752,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
           }
 
           final stack = Stack(
+            clipBehavior: Clip.none,
             alignment: Alignment.centerLeft,
             children: [
               ClipRRect(
@@ -14319,6 +14803,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                   ),
                 ),
               ),
+              if (previewPosition != null)
+                Positioned(
+                  left: seekPreviewCardLeft(
+                    thumbX: width * clampedPos,
+                    areaWidth: width,
+                  ),
+                  bottom: trackHeight + 8,
+                  child: IgnorePointer(
+                    child: SeekPreviewCard(
+                      image: previewImage,
+                      position: previewPosition,
+                    ),
+                  ),
+                ),
             ],
           );
 
@@ -14340,6 +14838,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             },
             onHorizontalDragEnd: (_) {
               onScrubEnd?.call(lastFrac);
+            },
+            onHorizontalDragCancel: () {
+              onScrubCancel?.call();
             },
             child: stack,
           );
@@ -14406,6 +14907,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
               ),
               onScrubUpdate: _onRecordedScrubUpdate,
               onScrubEnd: _onRecordedScrubEnd,
+              onScrubCancel: _onRecordedScrubCancel,
+              previewPosition:
+                  (!widget.live &&
+                      interactive &&
+                      _seekPreviewController != null &&
+                      dur > Duration.zero)
+                  ? _scrubbingPosition
+                  : null,
+              previewImage: _seekPreviewImage,
             ),
             const SizedBox(height: 4),
             Row(

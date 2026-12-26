@@ -61,6 +61,49 @@ final registrationsProvider =
       RegistrationsNotifier.new,
     );
 
+/// Viewer-chosen display names for registered nasne devices, keyed by
+/// [nasneDisplayNameKey] and stored apart from the registration records so
+/// a corrupt names entry can never erase registrations.
+class NasneDisplayNamesNotifier extends Notifier<Map<String, String>> {
+  static const _key = 'nasne_display_names';
+  bool _dirty = false;
+
+  @override
+  Map<String, String> build() {
+    _dirty = false;
+    final store = ref.watch(keyValueStoreProvider);
+    Future.microtask(() async {
+      final raw = await store.read(_key);
+      if (!ref.mounted || _dirty) return;
+      final restored = parseNasneDisplayNames(raw);
+      if (restored.isNotEmpty) state = restored;
+    });
+    return const {};
+  }
+
+  /// Sets (or clears when empty) the custom display name for [reg].
+  Future<void> setName(RegisteredNasne reg, String name) async {
+    final key = nasneDisplayNameKey(reg);
+    final normalized = normalizeNasneDisplayName(name);
+    final next = Map<String, String>.from(state);
+    if (normalized.isEmpty) {
+      next.remove(key);
+    } else {
+      next[key] = normalized;
+    }
+    _dirty = true;
+    state = Map.unmodifiable(next);
+    await ref
+        .read(keyValueStoreProvider)
+        .write(_key, encodeNasneDisplayNames(next));
+  }
+}
+
+final nasneDisplayNamesProvider =
+    NotifierProvider<NasneDisplayNamesNotifier, Map<String, String>>(
+      NasneDisplayNamesNotifier.new,
+    );
+
 /// Host of the device the user explicitly selected; null means
 /// "the first registered device" (the v1 UI is single-device,
 /// plan 9 item 5c). The selection is persisted in the key-value
@@ -373,6 +416,20 @@ class TitlesNotifier extends StreamNotifier<TitleListProgress> {
     if (i < 0 || stage.titles[i].protectFlag == protect) return;
     final titles = [...stage.titles];
     titles[i] = titles[i].withProtectFlag(protect);
+    state = AsyncData(
+      TitleListProgress(titles, complete: stage.complete),
+    );
+  }
+
+  /// Rewrites the unwatched (`newFlag`) flag of [titleId] in place after
+  /// `X_UpdateTitle` succeeds.
+  void applyNewFlag(String titleId, bool isNew) {
+    final stage = state.value;
+    if (stage == null) return;
+    final i = stage.titles.indexWhere((t) => t.id == titleId);
+    if (i < 0 || stage.titles[i].newFlag == isNew) return;
+    final titles = [...stage.titles];
+    titles[i] = titles[i].withNewFlag(isNew);
     state = AsyncData(
       TitleListProgress(titles, complete: stage.complete),
     );

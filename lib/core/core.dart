@@ -11,6 +11,7 @@ export 'errors.dart';
 export 'diagnostics.dart';
 export 'broadcast_text.dart';
 export 'json_util.dart';
+export 'playback_quality.dart';
 export 'time_util.dart';
 export 'token.dart';
 export 'wakelock.dart';

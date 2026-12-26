@@ -114,8 +114,12 @@ class NewRecordSchedule {
   /// networkId of the channel (decimal; rendered as `0x%04x`).
   final int networkId;
 
-  /// EPG event id; 0 for a manual (time-based) reservation. Phase 0
-  /// confirmed the no-event form is accepted (plan 12.5).
+  /// EPG event id; 0 marks a manual (time-based) reservation at
+  /// this layer. The SOAP schedule service replaces a 0 with an
+  /// assigned unique event id before sending (plan 197), because
+  /// the device keys duplicate detection on (serviceId, eventId)
+  /// and a fixed 0 lets only one manual reservation exist per
+  /// service (plan 196).
   final int eventId;
 
   final int desiredQualityMode;
@@ -130,6 +134,21 @@ class NewRecordSchedule {
   String get desiredMatchingId =>
       ',,0x${networkId.toRadixString(16).padLeft(4, '0')},'
       '0x${eventId.toRadixString(16).padLeft(4, '0')}';
+
+  /// Returns a copy with [eventId] and/or [priorityFlag] replaced.
+  NewRecordSchedule copyWith({int? eventId, int? priorityFlag}) =>
+      NewRecordSchedule(
+        start: start,
+        durationSeconds: durationSeconds,
+        channel: channel,
+        networkId: networkId,
+        eventId: eventId ?? this.eventId,
+        desiredQualityMode: desiredQualityMode,
+        conditionId: conditionId,
+        reservationCreatorId: reservationCreatorId,
+        priorityFlag: priorityFlag ?? this.priorityFlag,
+        recordDestinationId: recordDestinationId,
+      );
 }
 
 /// A sparse schedule update (plan 12.5).
@@ -177,3 +196,34 @@ String normalizeScheduleId(String raw) {
   if (t.startsWith('0x') || t.startsWith('0X')) return t.substring(2);
   return t;
 }
+
+/// The desiredMatchingID event id a recurring reservation carries
+/// when the device cannot find that week's target programme in
+/// the guide (plan 202.4). Not a real 16-bit EIT event id.
+const int weeklyTargetNotFoundEventId = 65536;
+
+/// Classification of a listed reservation's `scheduledConditionID` (plan 203).
+enum ConditionIdKind { oneOff, recurrence, unknown }
+
+/// Classifies [conditionId] into one-off ("", "1"), known device-native
+/// recurrence ("d", "w15", "w16", "w1".."w7"), or unknown.
+ConditionIdKind conditionIdKindOf(String conditionId) {
+  if (conditionId.isEmpty || conditionId == '1') {
+    return ConditionIdKind.oneOff;
+  }
+  if (conditionId == 'd' || conditionId == 'w15' || conditionId == 'w16') {
+    return ConditionIdKind.recurrence;
+  }
+  if (conditionId.length == 2 && conditionId.startsWith('w')) {
+    final day = int.tryParse(conditionId.substring(1));
+    if (day != null && day >= 1 && day <= 7) {
+      return ConditionIdKind.recurrence;
+    }
+  }
+  return ConditionIdKind.unknown;
+}
+
+/// True when [conditionId] is an unrecognised value that must be protected
+/// from automatic cleanup and delete-and-recreate flows.
+bool isUnknownConditionId(String conditionId) =>
+    conditionIdKindOf(conditionId) == ConditionIdKind.unknown;

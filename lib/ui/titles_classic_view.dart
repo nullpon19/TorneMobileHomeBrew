@@ -36,6 +36,7 @@ class _TitlesClassicViewState extends ConsumerState<TitlesClassicView> {
   String? _selectedKey;
   String? _selectedSourceId;
   bool _selectionMode = false;
+  bool _unwatchedOnly = false;
   final Set<String> _batchSelectedKeys = <String>{};
   final FocusNode _detailPlayFocusNode = FocusNode(debugLabel: 'titlePlay');
 
@@ -118,6 +119,12 @@ class _TitlesClassicViewState extends ConsumerState<TitlesClassicView> {
             detailPlayFocusNode: _detailPlayFocusNode,
             selectionMode: _selectionMode,
             batchSelectedKeys: _batchSelectedKeys,
+            unwatchedOnly: _unwatchedOnly,
+            onSetUnwatchedOnly: (value) {
+              if (_unwatchedOnly != value) {
+                setState(() => _unwatchedOnly = value);
+              }
+            },
             onEnterSelectionMode: _enterSelectionMode,
             onExitSelectionMode: _exitSelectionMode,
             onToggleBatchSelection: _toggleBatchSelection,
@@ -212,6 +219,27 @@ class _TitlesClassicViewState extends ConsumerState<TitlesClassicView> {
           actions: [
             if (reg != null && activeDlna == null && !inSelection)
               IconButton(
+                key: const ValueKey('titles_unwatched_toggle_button'),
+                icon: Icon(
+                  _unwatchedOnly ? Icons.fiber_new : Icons.fiber_new_outlined,
+                ),
+                style: _unwatchedOnly
+                    ? IconButton.styleFrom(
+                        backgroundColor: Theme.of(
+                          context,
+                        ).colorScheme.primaryContainer,
+                        foregroundColor: Theme.of(
+                          context,
+                        ).colorScheme.onPrimaryContainer,
+                      )
+                    : null,
+                tooltip: _unwatchedOnly ? '未視聴のみ: ON' : '未視聴のみ: OFF',
+                onPressed: () {
+                  setState(() => _unwatchedOnly = !_unwatchedOnly);
+                },
+              ),
+            if (reg != null && activeDlna == null && !inSelection)
+              IconButton(
                 key: const ValueKey('titles_group_toggle_button'),
                 icon: Icon(
                   ref.watch(groupTitlesProvider)
@@ -281,6 +309,8 @@ class _ClassicTitleList extends ConsumerStatefulWidget {
     required this.detailPlayFocusNode,
     required this.selectionMode,
     required this.batchSelectedKeys,
+    required this.unwatchedOnly,
+    required this.onSetUnwatchedOnly,
     required this.onEnterSelectionMode,
     required this.onExitSelectionMode,
     required this.onToggleBatchSelection,
@@ -294,6 +324,8 @@ class _ClassicTitleList extends ConsumerStatefulWidget {
   final FocusNode detailPlayFocusNode;
   final bool selectionMode;
   final Set<String> batchSelectedKeys;
+  final bool unwatchedOnly;
+  final ValueChanged<bool> onSetUnwatchedOnly;
   final void Function({String? initialKey}) onEnterSelectionMode;
   final VoidCallback onExitSelectionMode;
   final ValueChanged<String> onToggleBatchSelection;
@@ -318,7 +350,6 @@ class _ClassicTitleListState extends ConsumerState<_ClassicTitleList> {
   TitleSortOrder _sort = TitleSortOrder.recordedNewest;
   String? _channelKey;
   String? _genre;
-  bool _unwatchedOnly = false;
   String? _nasneHostFilter;
   final Set<String> _expandedGroups = {};
 
@@ -336,9 +367,9 @@ class _ClassicTitleListState extends ConsumerState<_ClassicTitleList> {
       _searchDescription = true;
       _channelKey = null;
       _genre = null;
-      _unwatchedOnly = false;
       _nasneHostFilter = null;
     });
+    widget.onSetUnwatchedOnly(false);
   }
 
   @override
@@ -455,7 +486,7 @@ class _ClassicTitleListState extends ConsumerState<_ClassicTitleList> {
       searchDescription: _searchDescription,
       channelKey: channelKey,
       genre: genre,
-      unwatchedOnly: _unwatchedOnly,
+      unwatchedOnly: widget.unwatchedOnly,
     );
     final hasAnyFilter = filter.isActive || nasneHostFilter != null;
     final filteredCount = hasAnyFilter
@@ -470,15 +501,22 @@ class _ClassicTitleListState extends ConsumerState<_ClassicTitleList> {
       children: [
         if (countsLabel != null)
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+            padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
             child: Align(
               alignment: Alignment.centerLeft,
-              child: Text(countsLabel, style: appCountTextStyle()),
+              child: Text(
+                countsLabel,
+                style: appCountTextStyle(
+                  Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
             ),
           ),
         if (failedLabels.isNotEmpty)
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
             child: Align(
               alignment: Alignment.centerLeft,
               child: Text(
@@ -489,140 +527,204 @@ class _ClassicTitleListState extends ConsumerState<_ClassicTitleList> {
               ),
             ),
           ),
+        // Row 1: Compact keyword field + stacked 2-row search scope toggles on right
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-          child: FireTvTextInputField(
-            controller: _searchController,
-            prefixIcon: Icons.search,
-            hintText: 'タイトル・番組詳細で検索',
-            dialogTitle: 'タイトル・番組詳細で検索',
-            showClearButton: true,
-            onChanged: (value) => setState(() => _query = value),
+          padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Expanded(
+                child: FireTvTextInputField(
+                  controller: _searchController,
+                  prefixIcon: Icons.search,
+                  hintText: 'タイトル・番組詳細で検索',
+                  dialogTitle: 'タイトル・番組詳細で検索',
+                  showClearButton: true,
+                  onChanged: (value) => setState(() => _query = value),
+                ),
+              ),
+              const SizedBox(width: 6),
+              SizedBox(
+                width: 82,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _ClassicCompactScopeToggle(
+                      key: const ValueKey('titles_search_scope_title'),
+                      label: 'タイトル',
+                      selected: _searchTitle,
+                      onPressed: () {
+                        if (_searchTitle && !_searchDescription) return;
+                        setState(() => _searchTitle = !_searchTitle);
+                      },
+                    ),
+                    const SizedBox(height: 3),
+                    _ClassicCompactScopeToggle(
+                      key: const ValueKey('titles_search_scope_description'),
+                      label: '番組詳細',
+                      selected: _searchDescription,
+                      onPressed: () {
+                        if (_searchDescription && !_searchTitle) return;
+                        setState(
+                          () => _searchDescription = !_searchDescription,
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
         ),
+        // Row 2: Sort + Channel + Genre (+ nasne when multi-nasne) in 1 slim row
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: Wrap(
-              spacing: 8,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Text(
-                  '検索対象:',
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
-                ),
-                FilterChip(
-                  key: const ValueKey('titles_search_scope_title'),
-                  label: const Text('タイトル'),
-                  visualDensity: VisualDensity.compact,
-                  selected: _searchTitle,
-                  onSelected: (value) {
-                    if (!value && !_searchDescription) return;
-                    setState(() => _searchTitle = value);
-                  },
-                ),
-                FilterChip(
-                  key: const ValueKey('titles_search_scope_description'),
-                  label: const Text('番組詳細'),
-                  visualDensity: VisualDensity.compact,
-                  selected: _searchDescription,
-                  onSelected: (value) {
-                    if (!value && !_searchTitle) return;
-                    setState(() => _searchDescription = value);
-                  },
-                ),
-              ],
-            ),
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: Wrap(
-              spacing: 12,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                if (isMultiNasne)
-                  DropdownButton<String?>(
+          padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+          child: Row(
+            children: [
+              if (isMultiNasne) ...[
+                Expanded(
+                  flex: 3,
+                  child: _ClassicCompactDropdown<String?>(
                     value: nasneHostFilter,
                     items: [
                       const DropdownMenuItem<String?>(
                         value: null,
-                        child: Text('全 nasne'),
+                        child: Text('全 nasne', overflow: TextOverflow.ellipsis),
                       ),
                       for (final r in activeRegs)
                         DropdownMenuItem<String?>(
                           value: r.host,
-                          child: Text(nasneDisplayLabel(r)),
+                          child: Text(
+                            nasneDisplayLabel(r),
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         ),
                     ],
                     onChanged: (value) =>
                         setState(() => _nasneHostFilter = value),
                   ),
-                DropdownButton<TitleSortOrder>(
+                ),
+                const SizedBox(width: 6),
+              ],
+              Expanded(
+                flex: 3,
+                child: _ClassicCompactDropdown<TitleSortOrder>(
                   value: _sort,
                   items: [
                     for (final order in TitleSortOrder.values)
-                      DropdownMenuItem(value: order, child: Text(order.label)),
+                      DropdownMenuItem<TitleSortOrder>(
+                        value: order,
+                        child: Text(
+                          order.label,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
                   ],
                   onChanged: (value) {
                     if (value != null) setState(() => _sort = value);
                   },
                 ),
-                DropdownButton<String?>(
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                flex: 4,
+                child: _ClassicCompactDropdown<String?>(
                   value: channelKey,
                   items: [
-                    const DropdownMenuItem(value: null, child: Text('全チャンネル')),
+                    const DropdownMenuItem<String?>(
+                      value: null,
+                      child: Text(
+                        '全チャンネル',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
                     for (final choice in channelChoices)
-                      DropdownMenuItem(value: choice, child: Text(choice)),
+                      DropdownMenuItem<String?>(
+                        value: choice,
+                        child: Text(choice, overflow: TextOverflow.ellipsis),
+                      ),
                   ],
                   onChanged: (value) => setState(() => _channelKey = value),
                 ),
-                DropdownButton<String?>(
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                flex: 3,
+                child: _ClassicCompactDropdown<String?>(
                   value: genre,
                   items: [
-                    const DropdownMenuItem(value: null, child: Text('全ジャンル')),
+                    const DropdownMenuItem<String?>(
+                      value: null,
+                      child: Text('全ジャンル', overflow: TextOverflow.ellipsis),
+                    ),
                     for (final choice in genreChoices)
-                      DropdownMenuItem(value: choice, child: Text(choice)),
+                      DropdownMenuItem<String?>(
+                        value: choice,
+                        child: Text(choice, overflow: TextOverflow.ellipsis),
+                      ),
                   ],
                   onChanged: (value) => setState(() => _genre = value),
                 ),
-                FilterChip(
-                  label: const Text('未視聴のみ'),
-                  selected: _unwatchedOnly,
-                  onSelected: (value) => setState(() => _unwatchedOnly = value),
-                ),
-                if (hasAnyFilter) ...[
+              ),
+            ],
+          ),
+        ),
+        if (hasAnyFilter || stillLoading)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+            child: Row(
+              children: [
+                if (stillLoading) ...[
+                  const SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      filteredCount != null
+                          ? '読み込み中… 条件に合うのは現在 $filteredCount 件'
+                          : '読み込み中… ${allTitles.length} 件を表示',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: appCountTextStyle(
+                        Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                  ),
+                ] else if (filteredCount != null) ...[
+                  Expanded(
+                    child: Text(
+                      '条件に合うのは $filteredCount 件',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: appCountTextStyle(
+                        Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                  ),
+                ] else
+                  const Spacer(),
+                if (hasAnyFilter)
                   TextButton(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
+                      minimumSize: const Size(0, 26),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      textStyle: const TextStyle(fontSize: 12),
+                    ),
                     onPressed: _clearFilters,
                     child: const Text('条件をクリア'),
                   ),
-                  if (filteredCount != null && !stillLoading)
-                    Text('条件に合うのは $filteredCount 件', style: appCountTextStyle()),
-                ],
-                if (stillLoading) ...[
-                  const SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-                  Text(
-                    filteredCount != null
-                        ? '読み込み中… 条件に合うのは現在 $filteredCount 件'
-                        : '読み込み中… ${allTitles.length} 件を表示',
-                    style: appCountTextStyle(),
-                  ),
-                ],
               ],
             ),
           ),
-        ),
         Expanded(
           child: loadFailed
               ? Padding(
@@ -782,6 +884,121 @@ class _ClassicTitleListState extends ConsumerState<_ClassicTitleList> {
       }
     }
 
+    Future<void> openFolderSelectionMenu(TitleGroup group, bool expanded) async {
+      final deletableKeys = <String>[
+        for (final child in group.titles)
+          if (canBatchDeleteRecordedTitle(child))
+            ownedItemKey(ownerByTitle[child] ?? reg, child.id),
+      ];
+      final selectedCount = deletableKeys
+          .where(widget.batchSelectedKeys.contains)
+          .length;
+      final allSelected =
+          deletableKeys.isNotEmpty && selectedCount == deletableKeys.length;
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => Focus(
+          skipTraversal: true,
+          canRequestFocus: false,
+          onKeyEvent: swallowActivateRepeatKeyEvent,
+          child: SimpleDialog(
+            title: Text(
+              group.label,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 16),
+            ),
+            children: [
+              if (deletableKeys.isNotEmpty && !allSelected)
+                SimpleDialogOption(
+                  onPressed: () {
+                    Navigator.of(dialogContext).pop();
+                    final next = Set<String>.from(widget.batchSelectedKeys)
+                      ..addAll(deletableKeys);
+                    widget.onSetBatchSelection(next);
+                  },
+                  child: Row(
+                    children: [
+                      const Icon(Icons.library_add_check_outlined),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          'このフォルダ内を一括選択（${deletableKeys.length}件）',
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              if (selectedCount > 0)
+                SimpleDialogOption(
+                  onPressed: () {
+                    Navigator.of(dialogContext).pop();
+                    final next = Set<String>.from(widget.batchSelectedKeys)
+                      ..removeAll(deletableKeys);
+                    widget.onSetBatchSelection(next);
+                  },
+                  child: Row(
+                    children: [
+                      const Icon(Icons.deselect_outlined),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          'このフォルダ内の選択を解除（$selectedCount件）',
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              if (deletableKeys.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 4, 24, 8),
+                  child: Text(
+                    '保護中・録画中のため選択できる番組がありません',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: Theme.of(dialogContext).disabledColor,
+                    ),
+                  ),
+                ),
+              SimpleDialogOption(
+                onPressed: () {
+                  Navigator.of(dialogContext).pop();
+                  setState(() {
+                    if (!_expandedGroups.add(group.key)) {
+                      _expandedGroups.remove(group.key);
+                    }
+                  });
+                },
+                child: Row(
+                  children: [
+                    Icon(
+                      expanded
+                          ? Icons.folder_open_outlined
+                          : Icons.folder_outlined,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(expanded ? 'フォルダを閉じる' : 'フォルダを開く'),
+                    ),
+                  ],
+                ),
+              ),
+              SimpleDialogOption(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Row(
+                  children: [
+                    Icon(Icons.close),
+                    SizedBox(width: 12),
+                    Expanded(child: Text('キャンセル')),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
     return LayoutBuilder(
       builder: (context, constraints) {
         final twoPane = constraints.maxWidth >= twoPaneBreakpoint;
@@ -800,6 +1017,7 @@ class _ClassicTitleListState extends ConsumerState<_ClassicTitleList> {
                     key: ValueKey('group:${group.key}'),
                     group: group,
                     expanded: expanded,
+                    enableRemoteLongPress: widget.selectionMode,
                     onTap: () {
                       setState(() {
                         if (!_expandedGroups.add(group.key)) {
@@ -807,6 +1025,11 @@ class _ClassicTitleListState extends ConsumerState<_ClassicTitleList> {
                         }
                       });
                     },
+                    onLongPress: widget.selectionMode
+                        ? () => unawaited(
+                            openFolderSelectionMenu(group, expanded),
+                          )
+                        : null,
                   );
                 case _ClassicItemTitleEntry(:final title, :final indented):
                   final t = title;
@@ -1113,7 +1336,7 @@ class _ClassicTitleItemRowState extends State<_ClassicTitleItemRow> {
                 width: 72,
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                  crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
                     _ClassicThumbBox(reg: widget.owner, title: t),
                     if (hasChannelMetaUnderThumb) ...[
@@ -1123,7 +1346,7 @@ class _ClassicTitleItemRowState extends State<_ClassicTitleItemRow> {
                         height: 16,
                         child: FittedBox(
                           fit: BoxFit.scaleDown,
-                          alignment: Alignment.centerLeft,
+                          alignment: Alignment.center,
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             crossAxisAlignment: CrossAxisAlignment.center,
@@ -1329,11 +1552,15 @@ class _ClassicTitleGroupRow extends StatefulWidget {
     required this.group,
     required this.expanded,
     required this.onTap,
+    this.onLongPress,
+    this.enableRemoteLongPress = false,
   });
 
   final TitleGroup group;
   final bool expanded;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
+  final bool enableRemoteLongPress;
 
   @override
   State<_ClassicTitleGroupRow> createState() => _ClassicTitleGroupRowState();
@@ -1368,6 +1595,7 @@ class _ClassicTitleGroupRowState extends State<_ClassicTitleGroupRow> {
         : const Color(0xFFF7F5EC);
 
     return TorneRemoteCardFocus(
+      enableRemoteLongPress: widget.enableRemoteLongPress,
       onFocusChange: (v) {
         if (_focused != v) setState(() => _focused = v);
       },
@@ -1375,6 +1603,7 @@ class _ClassicTitleGroupRowState extends State<_ClassicTitleGroupRow> {
         if (_hovered != v) setState(() => _hovered = v);
       },
       onTap: widget.onTap,
+      onLongPress: widget.onLongPress,
       child: Container(
         decoration: BoxDecoration(
           color: _hovered
@@ -1467,6 +1696,131 @@ class _ClassicTitleGroupRowState extends State<_ClassicTitleGroupRow> {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ClassicCompactScopeToggle extends StatefulWidget {
+  const _ClassicCompactScopeToggle({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onPressed,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onPressed;
+
+  @override
+  State<_ClassicCompactScopeToggle> createState() =>
+      _ClassicCompactScopeToggleState();
+}
+
+class _ClassicCompactScopeToggleState extends State<_ClassicCompactScopeToggle> {
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final focusColor = isDark ? Colors.amberAccent : Colors.amber;
+    final bg = widget.selected ? cs.primaryContainer : Colors.transparent;
+    final fg = widget.selected ? cs.onPrimaryContainer : cs.onSurfaceVariant;
+    final borderColor = _focused
+        ? focusColor
+        : (widget.selected ? cs.primary : cs.outlineVariant);
+
+    return Material(
+      color: bg,
+      borderRadius: BorderRadius.circular(5),
+      child: InkWell(
+        onTap: widget.onPressed,
+        onFocusChange: (v) {
+          if (_focused != v) setState(() => _focused = v);
+        },
+        borderRadius: BorderRadius.circular(5),
+        child: Container(
+          height: 20,
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(horizontal: 3),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(5),
+            border: Border.all(
+              color: borderColor,
+              width: _focused ? 1.8 : 1.0,
+            ),
+          ),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (widget.selected) ...[
+                  Icon(Icons.check, size: 11, color: fg),
+                  const SizedBox(width: 1.5),
+                ],
+                Text(
+                  widget.label,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    height: 1.0,
+                    fontWeight: widget.selected
+                        ? FontWeight.w600
+                        : FontWeight.w500,
+                    color: fg,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ClassicCompactDropdown<T> extends StatelessWidget {
+  const _ClassicCompactDropdown({
+    required this.value,
+    required this.items,
+    required this.onChanged,
+  });
+
+  final T value;
+  final List<DropdownMenuItem<T>> items;
+  final ValueChanged<T?> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    return Container(
+      height: 30,
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: cs.outlineVariant, width: 1),
+      ),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<T>(
+          value: value,
+          isExpanded: true,
+          isDense: true,
+          iconSize: 16,
+          style: theme.textTheme.bodySmall?.copyWith(
+            fontSize: 11.5,
+            color: cs.onSurface,
+          ),
+          items: items,
+          onChanged: onChanged,
         ),
       ),
     );

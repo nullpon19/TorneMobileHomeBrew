@@ -13,11 +13,14 @@
 ///    modelled as create-then-delete of the original reservation.
 library;
 
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app/bs_epg_providers.dart';
 import '../app/providers.dart';
+import '../app/recurring_schedule.dart';
 import '../app/state.dart';
 import '../core/core.dart';
 import 'app_typography.dart';
@@ -124,6 +127,9 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
   ProviderSubscription<int>? _defaultQualitySub;
   late bool _priority;
   String _destinationId = recordDestinationInternal;
+  bool _destinationTouched = false;
+  ProviderSubscription<Map<String, String>>? _destinationMemorySub;
+  ScheduleRecurrence _recurrence = ScheduleRecurrence.once;
   // edit fields
   final _condition = TextEditingController();
   final _destination = TextEditingController();
@@ -162,6 +168,29 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
         },
       );
       _priority = false;
+      _destinationId = initialRecordDestination(
+        ref.read(recordDestinationMemoryProvider),
+        widget.reg,
+      );
+      _destinationMemorySub = ref.listenManual<Map<String, String>>(
+        recordDestinationMemoryProvider,
+        (prev, next) {
+          if (_destinationTouched || !mounted) return;
+          final regs =
+              ref.read(registrationsProvider).value ??
+              const <RegisteredNasne>[];
+          final active = _targetHost != null
+              ? regs.firstWhere(
+                  (r) => r.host == _targetHost,
+                  orElse: () => widget.reg,
+                )
+              : widget.reg;
+          final remembered = initialRecordDestination(next, active);
+          if (_destinationId != remembered) {
+            setState(() => _destinationId = remembered);
+          }
+        },
+      );
       final prefill = widget.prefill;
       if (prefill != null) {
         // EPG prefill (plan 28): service, start and duration come
@@ -184,6 +213,7 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
   @override
   void dispose() {
     _defaultQualitySub?.close();
+    _destinationMemorySub?.close();
     _durationMinutes.dispose();
     _condition.dispose();
     _destination.dispose();
@@ -280,7 +310,21 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
                   child: Text(nasneDisplayLabel(r)),
                 ),
             ],
-            onChanged: (value) => setState(() => _targetHost = value),
+            onChanged: (value) => setState(() {
+              _targetHost = value;
+              if (!_destinationTouched) {
+                final nextTarget = value != null
+                    ? regs.firstWhere(
+                        (r) => r.host == value,
+                        orElse: () => widget.reg,
+                      )
+                    : widget.reg;
+                _destinationId = initialRecordDestination(
+                  ref.read(recordDestinationMemoryProvider),
+                  nextTarget,
+                );
+              }
+            }),
           ),
           const SizedBox(height: 12),
         ],
@@ -385,9 +429,14 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
         ),
         const SizedBox(height: 16),
         _qualityField(),
+        if (widget.mode == ScheduleFormMode.create &&
+            widget.prefill != null) ...[
+          const SizedBox(height: 16),
+          _recurrenceField(),
+        ],
         if (externalAvailable) ...[
           const SizedBox(height: 16),
-          _destinationField(),
+          _destinationField(targetReg),
         ],
         SwitchListTile(
           title: const Text('優先フラグ'),
@@ -448,11 +497,40 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
     );
   }
 
-  Widget _destinationField() {
+  Widget _recurrenceField() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        DropdownButtonFormField<ScheduleRecurrence>(
+          key: ValueKey('schedule-recurrence-${_recurrence.name}'),
+          initialValue: _recurrence,
+          decoration: const InputDecoration(labelText: '繰り返し'),
+          items: [
+            for (final choice in ScheduleRecurrence.values)
+              DropdownMenuItem(
+                value: choice,
+                child: Text(recurrenceLabel(choice)),
+              ),
+          ],
+          onChanged: (v) => setState(() => _recurrence = v ?? _recurrence),
+        ),
+        if (_recurrence != ScheduleRecurrence.once) ...[
+          const SizedBox(height: 6),
+          Text(
+            'nasne 本体の繰り返し録画として登録され、放送終了後に次の回へ自動で繰り越されます。',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _destinationField(RegisteredNasne targetReg) {
     // Offered only while an external HDD is registered and
     // mounted; without one the form stays internal-only, as
     // before (see externalDestinationAvailable).
     return DropdownButtonFormField<String>(
+      key: ValueKey('schedule-destination-${targetReg.host}-$_destinationId'),
       initialValue: _destinationId,
       decoration: const InputDecoration(labelText: '録画先'),
       items: [
@@ -462,7 +540,18 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
         ])
           DropdownMenuItem(value: id, child: Text(recordDestinationLabel(id))),
       ],
-      onChanged: (v) => setState(() => _destinationId = v ?? _destinationId),
+      onChanged: (v) {
+        final next = v ?? _destinationId;
+        setState(() {
+          _destinationTouched = true;
+          _destinationId = next;
+        });
+        unawaited(
+          ref
+              .read(recordDestinationMemoryProvider.notifier)
+              .remember(targetReg, next),
+        );
+      },
     );
   }
 
@@ -522,6 +611,14 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
     final start = instantFromJstWall(
       DateTime(_date.year, _date.month, _date.day, _time.hour, _time.minute),
     );
+    final isPrefillSameChannel =
+        widget.prefill != null &&
+        scheduleChannelKey(widget.prefill!.channel) ==
+            scheduleChannelKey(channel);
+    final effectiveRecurrence =
+        widget.mode == ScheduleFormMode.create && isPrefillSameChannel
+        ? _recurrence
+        : ScheduleRecurrence.once;
     NewRecordSchedule buildCandidate(RegisteredNasne target) =>
         NewRecordSchedule(
           start: start,
@@ -533,13 +630,9 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
           ),
           networkId: channel.networkId,
           // Never associate an EPG event with a different selected channel.
-          eventId:
-              widget.prefill != null &&
-                  scheduleChannelKey(widget.prefill!.channel) ==
-                      scheduleChannelKey(channel)
-              ? widget.prefill!.eventId
-              : 0,
+          eventId: isPrefillSameChannel ? widget.prefill!.eventId : 0,
           desiredQualityMode: _quality,
+          conditionId: recurrenceConditionId(effectiveRecurrence, start),
           priorityFlag: _priority ? 1 : 0,
           recordDestinationId: effectiveRecordDestination(
             _destinationId,
@@ -621,6 +714,7 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
           preferredReg: widget.reg,
         );
 
+        var forcedConflictPriority = false;
         if (target == null) {
           final otherChannels = <Channel>[
             if (_selectedBand != terrestrialBroadcastingType)
@@ -638,16 +732,28 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
             ...otherChannels,
           ]);
           if (proceed != true || !mounted) return;
+          forcedConflictPriority = true;
           target = reachableRegs.any((r) => r.host == widget.reg.host)
               ? widget.reg
               : reachableRegs.first;
         }
 
         try {
+          var toCreate = buildCandidate(target);
+          if (forcedConflictPriority) {
+            toCreate = toCreate.copyWith(priorityFlag: 1);
+          }
           await ref
               .read(deviceServicesProvider(target))
               .schedules
-              .createSchedule(buildCandidate(target));
+              .createSchedule(toCreate);
+          if (_externalAvailableFor(target)) {
+            unawaited(
+              ref
+                  .read(recordDestinationMemoryProvider.notifier)
+                  .remember(target, toCreate.recordDestinationId),
+            );
+          }
         } catch (e) {
           if (!mounted) return;
           showSnack(context, userMessageForError(e));
@@ -662,6 +768,7 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
 
       final candidate = buildCandidate(explicitTargetReg);
       final services = ref.read(deviceServicesProvider(explicitTargetReg));
+      var toCreate = candidate;
       var created = false;
       try {
         var conflicts = await services.schedules.checkConflicts(candidate);
@@ -692,9 +799,20 @@ class _ScheduleFormPageState extends ConsumerState<ScheduleFormPage> {
             ...otherChannels,
           ]);
           if (proceed != true || !mounted) return;
+          // Device refuses overlapping creates with Fault 830 unless
+          // priorityFlag is 1 when creating over existing reservations.
+          toCreate = candidate.copyWith(priorityFlag: 1);
         }
-        await services.schedules.createSchedule(candidate);
+        await services.schedules.createSchedule(toCreate);
         created = true;
+        if (widget.mode == ScheduleFormMode.create &&
+            _externalAvailableFor(explicitTargetReg)) {
+          unawaited(
+            ref
+                .read(recordDestinationMemoryProvider.notifier)
+                .remember(explicitTargetReg, toCreate.recordDestinationId),
+          );
+        }
         if (widget.mode == ScheduleFormMode.timeChange && original != null) {
           await services.schedules.deleteSchedule(original.id);
         }

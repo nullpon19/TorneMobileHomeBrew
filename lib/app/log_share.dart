@@ -49,6 +49,18 @@ Future<List<File>> collectDebugLogFiles(Directory storeDirectory) async {
   return files;
 }
 
+/// Picks the single newest debug log out of [files] (oldest first).
+/// Always-on `playback_events.log` does not shadow a real `tmhb-debug-*.log`,
+/// and is returned only when no timestamped debug log exists.
+File? latestDebugLogFile(List<File> files) {
+  if (files.isEmpty) return null;
+  final debugLogs = [
+    for (final file in files)
+      if (file.path.split('/').last.startsWith('tmhb-debug-')) file,
+  ];
+  return (debugLogs.isEmpty ? files : debugLogs).last;
+}
+
 /// Copies [files] into `<stagingParent>/tmhb_log_share/` and
 /// returns the copies, in the same order.
 ///
@@ -112,12 +124,20 @@ class DebugLogSharer {
   final MethodChannel _channel;
   final bool _supported;
 
-  /// Shares the current log files. [origin] is the tapped
-  /// widget's rect in global coordinates: iPad presents the
-  /// share sheet as a popover and crashes without an anchor, so
-  /// the UI passes its tile's rect; Android ignores it.
-  Future<DebugLogShareOutcome> share({Rect? origin}) async {
-    final files = await collectDebugLogFiles(_storeDirectory);
+  /// Shares the current log files. When [latestOnly] is true, shares only the
+  /// newest debug log (see [latestDebugLogFile]) instead of every retained log.
+  /// [origin] is the tapped widget's rect in global coordinates: iPad presents
+  /// the share sheet as a popover and crashes without an anchor, so the UI
+  /// passes its tile's rect; Android ignores it.
+  Future<DebugLogShareOutcome> share({
+    Rect? origin,
+    bool latestOnly = false,
+  }) async {
+    var files = await collectDebugLogFiles(_storeDirectory);
+    if (latestOnly) {
+      final latest = latestDebugLogFile(files);
+      files = latest == null ? const [] : [latest];
+    }
     if (files.isEmpty) return DebugLogShareOutcome.noLogs;
     if (!_supported) return DebugLogShareOutcome.unsupported;
     final staged = await stageDebugLogFiles(files, await _stagingDirectory());

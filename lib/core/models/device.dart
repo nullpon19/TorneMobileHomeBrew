@@ -1,6 +1,8 @@
 /// Device / registration / information models (plan 12.5).
 library;
 
+import 'dart:convert';
+
 import '../json_util.dart';
 import '../token.dart';
 
@@ -350,4 +352,82 @@ class ClientInfo {
       lastAccessDate: optString(json, 'lastAccessDate'),
     );
   }
+}
+
+/// The longest viewer-chosen display name kept for a device.
+const int nasneDisplayNameMaxLength = 64;
+
+/// Stable per-device storage key for viewer preferences keyed by nasne
+/// (HDD destination memory, custom display names). Prefers the UDN when
+/// present so an IP change does not lose the association.
+String nasneDisplayNameKey(RegisteredNasne reg) {
+  final udn = reg.udn.trim();
+  return udn.isNotEmpty ? udn : reg.host;
+}
+
+/// Normalises a viewer-entered display name: trimmed and length-capped;
+/// empty means "no custom name".
+String normalizeNasneDisplayName(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.length <= nasneDisplayNameMaxLength) return trimmed;
+  return trimmed.substring(0, nasneDisplayNameMaxLength).trim();
+}
+
+/// Parses the stored display-names JSON map. Any unreadable payload degrades
+/// cleanly to an empty map without affecting registrations.
+Map<String, String> parseNasneDisplayNames(String? raw) {
+  if (raw == null || raw.trim().isEmpty) return const {};
+  try {
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return const {};
+    return Map.unmodifiable({
+      for (final entry in decoded.entries)
+        if (entry.key.toString().isNotEmpty &&
+            normalizeNasneDisplayName(entry.value.toString()).isNotEmpty)
+          entry.key.toString(): normalizeNasneDisplayName(
+            entry.value.toString(),
+          ),
+    });
+  } catch (_) {
+    return const {};
+  }
+}
+
+String encodeNasneDisplayNames(Map<String, String> names) => jsonEncode({
+  for (final entry in names.entries)
+    if (normalizeNasneDisplayName(entry.value).isNotEmpty)
+      entry.key: normalizeNasneDisplayName(entry.value),
+});
+
+/// The viewer-facing name for [reg]: custom display name if set, else the
+/// device's own friendly name, falling back to `'nasne'`.
+String resolveNasneDisplayName(
+  RegisteredNasne reg,
+  Map<String, String> displayNames,
+) {
+  final custom = displayNames[nasneDisplayNameKey(reg)]?.trim() ?? '';
+  if (custom.isNotEmpty) return custom;
+  final friendly = reg.friendlyName.trim();
+  return friendly.isNotEmpty ? friendly : 'nasne';
+}
+
+/// Filters [registrations] by display name, device friendly name, or host
+/// address (case-insensitive). Empty query returns [registrations] unchanged.
+List<RegisteredNasne> filterRegistrations(
+  List<RegisteredNasne> registrations,
+  Map<String, String> displayNames,
+  String query,
+) {
+  final needle = query.trim().toLowerCase();
+  if (needle.isEmpty) return registrations;
+  return [
+    for (final reg in registrations)
+      if (resolveNasneDisplayName(
+            reg,
+            displayNames,
+          ).toLowerCase().contains(needle) ||
+          reg.friendlyName.toLowerCase().contains(needle) ||
+          reg.host.toLowerCase().contains(needle))
+        reg,
+  ];
 }

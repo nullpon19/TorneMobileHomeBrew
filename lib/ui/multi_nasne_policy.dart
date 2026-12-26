@@ -309,6 +309,27 @@ int totalFreeBytesForHdds(List<HddDetail>? details) {
   return best;
 }
 
+/// Computes the free bytes of the specific recording destination drive
+/// (`'HDD'` -> internal `id == 0`, `'USBHDD'` -> external `id != 0`), falling
+/// back to [totalFreeBytesForHdds] when unavailable.
+int freeBytesForDestination(
+  List<HddDetail>? details,
+  String destinationId,
+) {
+  if (details == null || details.isEmpty) return -1;
+  final wantExternal = destinationId == 'USBHDD';
+  for (final detail in details) {
+    final info = detail.info;
+    if (info == null || !detail.entry.mounted || !detail.entry.registered) {
+      continue;
+    }
+    if (wantExternal ? detail.entry.id != 0 : detail.entry.id == 0) {
+      return info.freeBytes;
+    }
+  }
+  return totalFreeBytesForHdds(details);
+}
+
 /// Selects the optimal nasne for a new reservation in auto mode:
 /// picks conflict-free units first, choosing the one with the largest free
 /// HDD space (tie-breaking on [preferredReg], then registration order).

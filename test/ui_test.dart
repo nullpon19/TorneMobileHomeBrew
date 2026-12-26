@@ -369,10 +369,25 @@ class FakeTitles implements TitleCatalogService {
   }
 
   @override
+  Future<void> setTitleNewFlag(
+    RecordedTitle title, {
+    required bool isNew,
+  }) async {
+    final i = items.indexWhere((t) => t.id == title.id);
+    if (i >= 0) items[i] = items[i].withNewFlag(isNew);
+  }
+
+  @override
   Future<Uint8List?> fetchThumbnail(String id) async {
     final bytes = thumbnails[id];
     return bytes == null ? null : Uint8List.fromList(bytes);
   }
+
+  @override
+  Future<List<Duration>> fetchThumbnailMap(String id) async => const [];
+
+  @override
+  Future<Uint8List?> fetchThumbnailEntry(String id, int entry) async => null;
 
   /// Resume positions reported by a closing player (plan 102).
   final List<(String, Duration)> resumePositions = [];
@@ -955,8 +970,10 @@ void main() {
     expect(find.text('ニュース番組'), findsOneWidget);
     expect(find.text('アニメ番組'), findsOneWidget);
 
-    // The unwatched-only chip keeps only the new-flagged title.
-    await tester.tap(find.text('未視聴のみ'));
+    // The unwatched-only AppBar button keeps only the new-flagged title.
+    await tester.tap(
+      find.byKey(const ValueKey('titles_unwatched_toggle_button')),
+    );
     await tester.pumpAndSettle();
     expect(find.text('ニュース番組'), findsNothing);
     expect(find.text('アニメ番組'), findsOneWidget);
@@ -1423,7 +1440,7 @@ void main() {
     await tester.tap(find.text('モバイル付きタイトル'));
     await tester.pumpAndSettle();
 
-    expect(find.byType(SegmentedButton<bool>), findsOneWidget);
+    expect(find.byType(SegmentedButton<PlaybackQuality>), findsOneWidget);
 
     // Defaults to original quality (DR) until switched on the detail screen.
     await tester.tap(find.text('再生'));
@@ -1625,7 +1642,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('ライブ番組A'), findsWidgets);
-    expect(find.byType(SegmentedButton<bool>), findsOneWidget);
+    expect(find.byType(SegmentedButton<PlaybackQuality>), findsOneWidget);
 
     // Defaults to original quality (dr) until switched.
     await tester.tap(find.text('視聴'));

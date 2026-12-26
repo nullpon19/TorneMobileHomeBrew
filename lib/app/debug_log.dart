@@ -32,6 +32,10 @@ class DebugSettings {
       DiagCategory.epg,
       DiagCategory.discovery,
       DiagCategory.ui,
+      DiagCategory.reservation,
+      DiagCategory.tailscale,
+      DiagCategory.autoRecord,
+      DiagCategory.seekPreview,
     },
   });
 
@@ -44,20 +48,51 @@ class DebugSettings {
         categories: categories ?? this.categories,
       );
 
-  /// Serializes the category set for the key-value store.
+  /// Categories that existed before the known-set record was introduced.
+  /// Any newer category absent from the stored known set defaults on.
+  static const legacyKnownCategories = {
+    DiagCategory.ake,
+    DiagCategory.playback,
+    DiagCategory.network,
+    DiagCategory.epg,
+    DiagCategory.discovery,
+    DiagCategory.ui,
+  };
+
+  /// Serializes the enabled category set for the key-value store.
   String encodeCategories() => categories.map((c) => c.name).join(',');
 
-  /// Parses a stored category set; null or empty means the
-  /// default (all categories).
-  static Set<DiagCategory> decodeCategories(String? raw) {
-    if (raw == null || raw.isEmpty) return const DebugSettings().categories;
+  /// Serializes every category this build knows so future updates can tell
+  /// newly added categories (default on) from explicitly disabled ones.
+  static String encodeKnownCategories() =>
+      DiagCategory.values.map((c) => c.name).join(',');
+
+  static Set<DiagCategory> _parseCategories(String? raw) {
     final parsed = <DiagCategory>{};
+    if (raw == null || raw.isEmpty) return parsed;
     for (final name in raw.split(',')) {
       for (final category in DiagCategory.values) {
         if (category.name == name.trim()) parsed.add(category);
       }
     }
     return parsed;
+  }
+
+  /// Parses a stored enabled set against the stored known set.
+  /// Categories absent from [knownRaw] are newly added and default on;
+  /// categories in the known set but absent from [raw] stay off.
+  static Set<DiagCategory> decodeCategories(String? raw, {String? knownRaw}) {
+    if (raw == null && knownRaw == null) {
+      return const DebugSettings().categories;
+    }
+    final enabled = _parseCategories(raw);
+    final known = knownRaw == null
+        ? legacyKnownCategories
+        : _parseCategories(knownRaw);
+    for (final category in DiagCategory.values) {
+      if (!known.contains(category)) enabled.add(category);
+    }
+    return enabled;
   }
 }
 
@@ -69,6 +104,10 @@ String diagCategoryLabel(DiagCategory category) => switch (category) {
   DiagCategory.epg => '番組表',
   DiagCategory.discovery => '機器の発見',
   DiagCategory.ui => 'UI',
+  DiagCategory.reservation => '録画予約',
+  DiagCategory.tailscale => 'Tailscale',
+  DiagCategory.autoRecord => 'おまかせ録画',
+  DiagCategory.seekPreview => 'シークバーのサムネイルプレビュー',
 };
 
 /// Appends diagnostics lines to timestamped files under

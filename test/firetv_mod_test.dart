@@ -328,9 +328,9 @@ void main() {
           ),
         ),
       );
-      // Let startup + 6.5s connect polling finish.
+      // Let startup + 14s connect polling finish.
       await tester.pump();
-      for (var i = 0; i < 24; i++) {
+      for (var i = 0; i < 50; i++) {
         await tester.pump(const Duration(milliseconds: 300));
       }
 
@@ -618,6 +618,56 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('nasne に接続しました'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'auto-closes Tailscale dialog and releases gate when VPN/reachability recovers in background',
+      (tester) async {
+        final helper = _FakeFireTvHelper(
+          reachable: false,
+          vpnActive: false,
+          tailscaleInstalled: true,
+          connectSucceeds: false,
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              registrationStoreProvider.overrideWithValue(
+                InMemoryRegistrationStore(const [reg]),
+              ),
+              fireTvHelperProvider.overrideWithValue(helper),
+            ],
+            child: const MaterialApp(
+              home: TailscaleGuard(
+                probeTimeout: Duration(milliseconds: 20),
+                postVpnProbeTimeout: Duration(milliseconds: 50),
+                pollInterval: Duration(milliseconds: 20),
+                autoConnectMaxWait: Duration(milliseconds: 60),
+                postVpnReachableMaxWait: Duration(milliseconds: 100),
+                dialogAutoRecoverInterval: Duration(milliseconds: 100),
+                child: Scaffold(body: Text('home-mounted')),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+
+        expect(find.text('Tailscale が起動していません'), findsOneWidget);
+        expect(find.text('home-mounted'), findsNothing);
+
+        // Background Tailscale finishes connecting while dialog is open.
+        helper.vpnActive = true;
+        helper.reachable = true;
+        await tester.pump(const Duration(milliseconds: 120));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Tailscale が起動していません'), findsNothing);
+        expect(find.text('home-mounted'), findsOneWidget);
       },
     );
   });
@@ -5924,7 +5974,12 @@ void main() {
           scrollable: find.byType(Scrollable).first,
         );
         await tester.pumpAndSettle();
-        await tester.tap(find.text('3倍'));
+        await tester.tap(
+          find.descendant(
+            of: find.byType(SegmentedButton<int>),
+            matching: find.text('3倍'),
+          ),
+        );
         await tester.pumpAndSettle();
         expect(await kvStore.read('firetv_default_recording_quality'), '230');
 

@@ -10,6 +10,8 @@
 /// an external HDD is registered and mounted.
 library;
 
+import 'dart:convert';
+
 import '../core/core.dart';
 
 /// `recordDestinationID` of the internal HDD.
@@ -48,3 +50,41 @@ String recordDestinationLabel(String destinationId) => switch (destinationId) {
   recordDestinationExternal => '外付け',
   _ => '内蔵',
 };
+
+/// True when [value] is one of the two valid recording destination ids.
+bool isRecordDestinationId(String? value) =>
+    value == recordDestinationInternal || value == recordDestinationExternal;
+
+/// Starting destination for [reg] from remembered per-device choices.
+/// Falls back to internal HDD when nothing valid is remembered.
+String initialRecordDestination(
+  Map<String, String> memory,
+  RegisteredNasne reg,
+) {
+  final remembered = memory[nasneDisplayNameKey(reg)];
+  return isRecordDestinationId(remembered)
+      ? remembered!
+      : recordDestinationInternal;
+}
+
+/// Parses the stored per-device destination memory JSON map.
+/// Corrupt or unreadable input degrades safely to an empty map.
+Map<String, String> parseRecordDestinationMemory(String? raw) {
+  if (raw == null || raw.trim().isEmpty) return const {};
+  try {
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return const {};
+    return Map.unmodifiable({
+      for (final entry in decoded.entries)
+        if (entry.key.toString().isNotEmpty &&
+            isRecordDestinationId(entry.value?.toString()))
+          entry.key.toString(): entry.value.toString(),
+    });
+  } catch (_) {
+    return const {};
+  }
+}
+
+/// Serializes per-device destination memory to JSON.
+String encodeRecordDestinationMemory(Map<String, String> memory) =>
+    jsonEncode(memory);

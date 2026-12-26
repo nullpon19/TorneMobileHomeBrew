@@ -42,14 +42,31 @@ enum AppIconChoice {
   /// Bundled preview asset shown in the settings tile & picker.
   final String previewAsset;
 
-  /// Restores a stored [id]; unrecognized or missing values fall
-  /// back to [AppIconChoice.katte].
-  static AppIconChoice fromId(String? id) => switch (id) {
+  /// Parses a known [id], or returns null when unrecognized or missing.
+  static AppIconChoice? tryFromId(String? id) => switch (id) {
+    'katte' => AppIconChoice.katte,
     'new' => AppIconChoice.newIcon,
     'illustration' => AppIconChoice.illustration,
     'legacy' => AppIconChoice.legacy,
-    _ => AppIconChoice.katte,
+    _ => null,
   };
+
+  /// Restores a stored [id]; unrecognized or missing values fall
+  /// back to [AppIconChoice.katte].
+  static AppIconChoice fromId(String? id) =>
+      tryFromId(id) ?? AppIconChoice.katte;
+}
+
+/// The launcher-icon state reported by the platform.
+class AppIconPlatformState {
+  const AppIconPlatformState(this.enabledChoices);
+
+  /// Choices whose launcher entry is effectively enabled.
+  final List<AppIconChoice> enabledChoices;
+
+  /// Whether exactly [choice] is enabled and nothing else is.
+  bool isExactly(AppIconChoice choice) =>
+      enabledChoices.length == 1 && enabledChoices.single == choice;
 }
 
 /// Applies an [AppIconChoice] to the platform's launcher icon.
@@ -59,8 +76,15 @@ abstract interface class AppIconSwitcher {
   /// return `false`).
   bool get isSupported;
 
+  /// Whether startup can inspect the platform's actual enabled aliases
+  /// and repair a mismatch (Android phone/tablet only; iOS and TV are false).
+  bool get supportsStartupReconcile;
+
   /// Applies [choice] and returns whether the platform accepted it.
   Future<bool> apply(AppIconChoice choice);
+
+  /// The platform's actual enabled launcher choices, or null when unavailable.
+  Future<AppIconPlatformState?> currentState();
 }
 
 /// [AppIconSwitcher] backed by the `com.markun.tmhb/app_icon`
@@ -86,6 +110,9 @@ class MethodChannelAppIconSwitcher implements AppIconSwitcher {
   bool get isSupported => (_isAndroid && !isAndroidTv) || _isIOS;
 
   @override
+  bool get supportsStartupReconcile => _isAndroid && !isAndroidTv;
+
+  @override
   Future<bool> apply(AppIconChoice choice) async {
     if (!isSupported) return false;
     try {
@@ -94,6 +121,22 @@ class MethodChannelAppIconSwitcher implements AppIconSwitcher {
       return false;
     } on PlatformException {
       return false;
+    }
+  }
+
+  @override
+  Future<AppIconPlatformState?> currentState() async {
+    if (!supportsStartupReconcile) return null;
+    try {
+      final raw = await _channel.invokeMethod<List<dynamic>>('getIconState');
+      if (raw == null) return null;
+      return AppIconPlatformState([
+        for (final id in raw.whereType<String>()) ?AppIconChoice.tryFromId(id),
+      ]);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
     }
   }
 }

@@ -93,55 +93,179 @@ List<int> _ids(List<EpgSearchHit> hits) => [
 
 void main() {
   group('searchEpgProgrammes', () {
+    final beforeAll = _t0.subtract(const Duration(minutes: 1));
+
     test('matches the title', () {
-      expect(_ids(searchEpgProgrammes(guides: [_guide()], query: 'ニュース')), [1]);
+      expect(
+        _ids(
+          searchEpgProgrammes(
+            guides: [_guide()],
+            now: beforeAll,
+            query: 'ニュース',
+          ),
+        ),
+        [1],
+      );
     });
 
     test('matches description, cast and short text', () {
-      expect(_ids(searchEpgProgrammes(guides: [_guide()], query: '物語')), [2]);
-      expect(_ids(searchEpgProgrammes(guides: [_guide()], query: '山田')), [2]);
-      expect(_ids(searchEpgProgrammes(guides: [_guide()], query: '名作')), [4]);
-    });
-
-    test('matches the channel name', () {
-      expect(_ids(searchEpgProgrammes(guides: [_guide()], query: '映画チャンネル')), [
-        4,
-      ]);
-    });
-
-    test('is case-insensitive', () {
-      expect(_ids(searchEpgProgrammes(guides: [_guide()], query: 'news')), [3]);
-      expect(_ids(searchEpgProgrammes(guides: [_guide()], query: 'NEWS')), [3]);
-    });
-
-    test('returns hits in start order across channels', () {
-      expect(_ids(searchEpgProgrammes(guides: [_guide()], query: '海')), [4, 2]);
-    });
-
-    test('genre filter alone, and combined with a keyword', () {
-      expect(_ids(searchEpgProgrammes(guides: [_guide()], genreLevel1: 0)), [
-        1,
-      ]);
       expect(
         _ids(
-          searchEpgProgrammes(guides: [_guide()], query: '海', genreLevel1: 3),
+          searchEpgProgrammes(
+            guides: [_guide()],
+            now: beforeAll,
+            query: '物語',
+          ),
         ),
         [2],
       );
       expect(
         _ids(
-          searchEpgProgrammes(guides: [_guide()], query: '海', genreLevel1: 6),
+          searchEpgProgrammes(
+            guides: [_guide()],
+            now: beforeAll,
+            query: '山田',
+          ),
+        ),
+        [2],
+      );
+      expect(
+        _ids(
+          searchEpgProgrammes(
+            guides: [_guide()],
+            now: beforeAll,
+            query: '名作',
+          ),
+        ),
+        [4],
+      );
+    });
+
+    test('matches the channel name', () {
+      expect(
+        _ids(
+          searchEpgProgrammes(
+            guides: [_guide()],
+            now: beforeAll,
+            query: '映画チャンネル',
+          ),
+        ),
+        [4],
+      );
+    });
+
+    test('is case-insensitive', () {
+      expect(
+        _ids(
+          searchEpgProgrammes(
+            guides: [_guide()],
+            now: beforeAll,
+            query: 'news',
+          ),
+        ),
+        [3],
+      );
+      expect(
+        _ids(
+          searchEpgProgrammes(
+            guides: [_guide()],
+            now: beforeAll,
+            query: 'NEWS',
+          ),
+        ),
+        [3],
+      );
+    });
+
+    test('returns hits in start order across channels', () {
+      expect(
+        _ids(
+          searchEpgProgrammes(
+            guides: [_guide()],
+            now: beforeAll,
+            query: '海',
+          ),
+        ),
+        [4, 2],
+      );
+    });
+
+    test('genre filter alone, and combined with a keyword', () {
+      expect(
+        _ids(
+          searchEpgProgrammes(
+            guides: [_guide()],
+            now: beforeAll,
+            genreLevel1: 0,
+          ),
+        ),
+        [1],
+      );
+      expect(
+        _ids(
+          searchEpgProgrammes(
+            guides: [_guide()],
+            now: beforeAll,
+            query: '海',
+            genreLevel1: 3,
+          ),
+        ),
+        [2],
+      );
+      expect(
+        _ids(
+          searchEpgProgrammes(
+            guides: [_guide()],
+            now: beforeAll,
+            query: '海',
+            genreLevel1: 6,
+          ),
         ),
         [4],
       );
     });
 
     test('empty query without a genre returns everything in order', () {
-      expect(_ids(searchEpgProgrammes(guides: [_guide()])), [1, 4, 2, 3]);
+      expect(
+        _ids(searchEpgProgrammes(guides: [_guide()], now: beforeAll)),
+        [1, 4, 2, 3],
+      );
+    });
+
+    test('excludes ended programmes while keeping currently airing ones', () {
+      // Event 1: [t0, t0+30m), Event 4: [t0+30m, t0+60m),
+      // Event 2: [t0+60m, t0+90m), Event 3: [t0+120m, t0+150m).
+      // At t0+30m exactly, event 1 has ended and is excluded while event 4 starts.
+      expect(
+        _ids(
+          searchEpgProgrammes(
+            guides: [_guide()],
+            now: _t0.add(const Duration(minutes: 30)),
+          ),
+        ),
+        [4, 2, 3],
+      );
+      // Mid-broadcast of event 4: event 4 stays included.
+      expect(
+        _ids(
+          searchEpgProgrammes(
+            guides: [_guide()],
+            now: _t0.add(const Duration(minutes: 45)),
+          ),
+        ),
+        [4, 2, 3],
+      );
     });
 
     test('no match returns an empty list', () {
-      expect(searchEpgProgrammes(guides: [_guide()], query: '存在しない'), isEmpty);
+      expect(
+        searchEpgProgrammes(
+          guides: [_guide()],
+          now: beforeAll,
+          query: '存在しない',
+        ),
+        isEmpty,
+      );
     });
   });
 
@@ -149,6 +273,7 @@ void main() {
     test('agrees with the direct search on every case', () {
       final guides = [_guide()];
       final index = EpgSearchIndex.fromGuides(guides);
+      final beforeAll = _t0.subtract(const Duration(minutes: 1));
       for (final (query, genre) in <(String, int?)>[
         ('ニュース', null),
         ('物語', null),
@@ -165,10 +290,11 @@ void main() {
         ('存在しない', null),
       ]) {
         expect(
-          _ids(index.search(query: query, genreLevel1: genre)),
+          _ids(index.search(now: beforeAll, query: query, genreLevel1: genre)),
           _ids(
             searchEpgProgrammes(
               guides: guides,
+              now: beforeAll,
               query: query,
               genreLevel1: genre,
             ),

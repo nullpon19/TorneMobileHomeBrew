@@ -141,6 +141,8 @@ class TorneSingleTitleCard extends StatefulWidget {
     this.onLongPress,
     this.onToggleCheck,
     this.indentedChild = false,
+    this.newBadgeKindOverride,
+    this.decorationOpacity = 1.0,
   });
 
   final RegisteredNasne reg;
@@ -162,6 +164,8 @@ class TorneSingleTitleCard extends StatefulWidget {
   final VoidCallback? onLongPress;
   final VoidCallback? onToggleCheck;
   final bool indentedChild;
+  final TorneNewBadgeKind? newBadgeKindOverride;
+  final double decorationOpacity;
 
   @override
   State<TorneSingleTitleCard> createState() => _TorneSingleTitleCardState();
@@ -174,23 +178,26 @@ class _TorneSingleTitleCardState extends State<TorneSingleTitleCard> {
   @override
   Widget build(BuildContext context) {
     final p = TornePalette.of(context);
+    final mq = MediaQuery.of(context);
+    final isPhonePortrait =
+        mq.size.width < 600 && mq.orientation == Orientation.portrait;
     final isCircle = widget.thumbShape == TitleThumbShape.circle;
-    final double cardLeftMargin = isCircle ? 30.0 : 10.0;
-    const double cardRightMargin = 10.0;
+    // HTML spec: in circle mode folder children share the EXACT same left edge
+    // (card X=30, thumb X=2, check X=0) as top-level cards. In rect mode only
+    // folder children indent their card to X=24 while keeping check at X=0.
+    final double cardLeftMargin = isCircle
+        ? 30.0
+        : (widget.indentedChild ? 24.0 : 10.0);
+    const double cardRightMargin = 8.0;
     final t = widget.title;
-    final newKind = resolveTitleNewBadgeKind(t);
+    final newKind = widget.newBadgeKindOverride ?? resolveTitleNewBadgeKind(t);
 
     final metaText = _buildMetaLine();
     final statusIcons = _buildStatusIcons(p);
-    final mutedForSelection =
-        widget.selectionMode && !widget.deletableInSelection;
+    final mutedForSelection = widget.selectionMode && t.recordingFlag;
 
     return Padding(
-      padding: EdgeInsets.only(
-        left: widget.indentedChild ? 6 : 0,
-        top: 6,
-        bottom: 3,
-      ),
+      padding: const EdgeInsets.only(top: 6, bottom: 3),
       child: Stack(
         clipBehavior: Clip.none,
         children: [
@@ -202,186 +209,206 @@ class _TorneSingleTitleCardState extends State<TorneSingleTitleCard> {
             child: AnimatedScale(
               scale: _pressed ? 0.994 : 1.0,
               duration: const Duration(milliseconds: 100),
-              child: Builder(
-                builder: (cardCtx) => TorneRemoteCardFocus(
-                  enableRemoteLongPress: !widget.selectionMode,
-                  onFocusChange: (v) {
-                    if (_focused != v) setState(() => _focused = v);
-                  },
-                  onPressChange: (v) {
-                    if (_pressed != v) setState(() => _pressed = v);
-                  },
-                  onTap: () {
-                    showTorneTapRing(
-                      cardCtx,
+              child: TorneRemoteCardFocus(
+                enableRemoteLongPress: true,
+                onFocusChange: (v) {
+                  if (_focused != v) setState(() => _focused = v);
+                  if (v) {
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (!mounted) return;
+                      unawaited(
+                        Scrollable.ensureVisible(
+                          context,
+                          alignment: 0.28,
+                          duration: const Duration(milliseconds: 140),
+                          curve: Curves.easeOutCubic,
+                        ),
+                      );
+                    });
+                  }
+                },
+                onPressChange: (v) {
+                  if (_pressed != v) setState(() => _pressed = v);
+                },
+                onTap: widget.onTap,
+                onLongPress: widget.onLongPress,
+                child: Opacity(
+                  opacity: mutedForSelection ? 0.56 : 1.0,
+                  child: Container(
+                    constraints: const BoxConstraints(minHeight: 50),
+                    padding: EdgeInsets.fromLTRB(
+                      isCircle ? 22 : 8,
+                      5,
+                      16,
+                      5,
+                    ),
+                    decoration: BoxDecoration(
                       borderRadius: BorderRadius.circular(6),
-                    );
-                    widget.onTap();
-                  },
-                  onLongPress: widget.onLongPress,
-                  child: Opacity(
-                    opacity: mutedForSelection ? 0.56 : 1.0,
-                    child: Container(
-                  constraints: const BoxConstraints(minHeight: 50),
-                        padding: EdgeInsets.fromLTRB(
-                          isCircle ? 22 : 8,
-                          5,
-                          newKind != TorneNewBadgeKind.none ? 16 : 12,
-                          5,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(6),
-                          gradient: p.cardSingleGradient,
-                          border: Border.all(
-                            color: _focused
-                                ? p.focusAmber
-                                : widget.selected
-                                ? const Color(0xFFEC4899)
-                                : (p.isDark
-                                      ? Colors.white.withValues(alpha: 0.09)
-                                      : Colors.white.withValues(alpha: 0.95)),
-                            width: _focused ? 2.4 : (widget.selected ? 1.8 : 1.8),
+                      gradient: p.cardSingleGradient,
+                      border: Border.all(
+                        color: _focused
+                            ? p.focusAmber
+                            : widget.selected
+                            ? const Color(0xFFEC4899)
+                            : (p.isDark
+                                  ? Colors.white.withValues(alpha: 0.09)
+                                  : Colors.white.withValues(alpha: 0.95)),
+                        width: _focused ? 2.4 : (widget.selected ? 1.8 : 1.8),
+                      ),
+                      boxShadow: [
+                        ...p.cardShadows,
+                        if (_focused)
+                          BoxShadow(
+                            color: p.focusAmber.withValues(alpha: 0.25),
+                            blurRadius: 8,
+                            spreadRadius: 2,
                           ),
-                          boxShadow: [
-                            ...p.cardShadows,
-                            if (_focused)
-                              BoxShadow(
-                                color: p.focusAmber.withValues(alpha: 0.25),
-                                blurRadius: 8,
-                                spreadRadius: 2,
-                              ),
-                          ],
-                        ),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: [
-                            if (!isCircle) ...[
-                              TorneTitleThumbAvatar(
-                                reg: widget.reg,
-                                title: t,
-                                shape: widget.thumbShape,
-                              ),
-                              const SizedBox(width: 9),
-                            ],
-                            Expanded(
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                      ],
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        if (!isCircle) ...[
+                          TorneTitleThumbAvatar(
+                            reg: widget.reg,
+                            title: t,
+                            shape: widget.thumbShape,
+                          ),
+                          const SizedBox(width: 9),
+                        ],
+                        Expanded(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
+                                crossAxisAlignment: CrossAxisAlignment.center,
                                 children: [
-                                  Row(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.center,
-                                    children: [
-                                      if (widget.channelLogo != null) ...[
-                                        ChannelLogoPlate(
-                                          bytes: widget.channelLogo!,
-                                          width: 26,
-                                          height: 15,
-                                          darkSurface: p.isDark,
-                                        ),
-                                        const SizedBox(width: 5),
-                                      ],
-                                      if (widget.channelNumber != null) ...[
-                                        Text(
-                                          widget.channelNumber!,
-                                          style: appChannelNumberTextStyle(
-                                            TextStyle(
-                                              fontSize: 12.5,
-                                              fontWeight: FontWeight.w600,
-                                              color: p.textPrimary,
-                                              height: 1.1,
-                                            ),
-                                          ),
-                                        ),
-                                        const SizedBox(width: 5),
-                                      ],
-                                      Expanded(
-                                        child: BroadcastTitleLine(
-                                          rawTitle: t.title,
-                                          maxLines: 1,
-                                          darkSurface: p.isDark,
-                                          highlightQuery: widget.searchTitle
-                                              ? widget.searchQuery
-                                              : null,
-                                          style: appProgramTitleTextStyle(
-                                            TextStyle(
-                                              fontSize: 13,
-                                              color: p.textPrimary,
-                                              height: 1.24,
-                                            ),
-                                          ),
+                                  if (widget.channelLogo != null) ...[
+                                    ChannelLogoPlate(
+                                      bytes: widget.channelLogo!,
+                                      width: 26,
+                                      height: 15,
+                                      darkSurface: p.isDark,
+                                    ),
+                                    const SizedBox(width: 5),
+                                  ],
+                                  if (widget.channelNumber != null) ...[
+                                    Text(
+                                      widget.channelNumber!,
+                                      style: appChannelNumberTextStyle(
+                                        TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: p.textPrimary,
+                                          height: 1.1,
                                         ),
                                       ),
-                                      if (statusIcons != null) ...[
-                                        const SizedBox(width: 6),
-                                        statusIcons,
-                                      ],
-                                    ],
-                                  ),
-                                  const SizedBox(height: 3),
-                                  // Continuous full-width etched divider
-                                  Container(
-                                    height: 1,
-                                    color: p.isDark
-                                        ? Colors.white.withValues(alpha: 0.08)
-                                        : Colors.black.withValues(alpha: 0.12),
-                                  ),
-                                  Container(
-                                    height: 1,
-                                    color: p.isDark
-                                        ? Colors.black.withValues(alpha: 0.28)
-                                        : Colors.white.withValues(alpha: 0.85),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    metaText,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: appDateTimeTextStyle(
-                                      TextStyle(
-                                        fontSize: 11.5,
-                                        color: p.textSecondary,
+                                    ),
+                                    const SizedBox(width: 5),
+                                  ],
+                                  Expanded(
+                                    child: BroadcastTitleLine(
+                                      rawTitle: t.title,
+                                      maxLines: 1,
+                                      darkSurface: p.isDark,
+                                      highlightQuery: widget.searchTitle
+                                          ? widget.searchQuery
+                                          : null,
+                                      torneRedHighlight: true,
+                                      style: appProgramTitleTextStyle(
+                                        TextStyle(
+                                          fontSize: 13,
+                                          color: p.textPrimary,
+                                          height: 1.24,
+                                        ),
                                       ),
                                     ),
                                   ),
-                                  if (widget.detailSnippet != null) ...[
-                                    const SizedBox(height: 2),
-                                    Text.rich(
-                                      TextSpan(
-                                        children: buildHighlightedTextSpans(
-                                          widget.detailSnippet!,
-                                          widget.searchQuery,
-                                          baseStyle: appDetailBodyTextStyle(
-                                            TextStyle(
-                                              fontSize: 11,
-                                              color: p.textMuted,
-                                            ),
-                                          ),
-                                          highlightBg: Colors.transparent,
-                                          highlightFg: const Color(0xFFD92B38),
-                                          boldMatch: true,
-                                        ),
-                                      ),
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
+                                  if (!isPhonePortrait &&
+                                      statusIcons != null) ...[
+                                    const SizedBox(width: 6),
+                                    statusIcons,
                                   ],
                                 ],
                               ),
-                            ),
-                          ],
+                              const SizedBox(height: 3),
+                              // Continuous full-width etched divider
+                              Container(
+                                height: 1,
+                                color: p.isDark
+                                    ? Colors.white.withValues(alpha: 0.08)
+                                    : Colors.black.withValues(alpha: 0.12),
+                              ),
+                              Container(
+                                height: 1,
+                                color: p.isDark
+                                    ? Colors.black.withValues(alpha: 0.28)
+                                    : Colors.white.withValues(alpha: 0.85),
+                              ),
+                              const SizedBox(height: 2),
+                              Row(
+                                crossAxisAlignment: CrossAxisAlignment.center,
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      metaText,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: appDateTimeTextStyle(
+                                        TextStyle(
+                                          fontSize: 11.5,
+                                          color: p.textSecondary,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  if (isPhonePortrait &&
+                                      statusIcons != null) ...[
+                                    const SizedBox(width: 6),
+                                    statusIcons,
+                                  ],
+                                ],
+                              ),
+                              if (widget.detailSnippet != null) ...[
+                                const SizedBox(height: 2),
+                                Text.rich(
+                                  TextSpan(
+                                    children: buildHighlightedTextSpans(
+                                      widget.detailSnippet!,
+                                      widget.searchQuery,
+                                      baseStyle: appDetailBodyTextStyle(
+                                        TextStyle(
+                                          fontSize: 11,
+                                          color: p.textMuted,
+                                        ),
+                                      ),
+                                      highlightBg: Colors.transparent,
+                                      highlightFg: p.isDark
+                                          ? const Color(0xFFF87171)
+                                          : const Color(0xFFDC2626),
+                                      boldMatch: true,
+                                    ),
+                                  ),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ],
+                            ],
+                          ),
                         ),
-                      ),
+                      ],
                     ),
                   ),
                 ),
               ),
             ),
+          ),
 
-          // Protruding circular thumbnail overlapping card left edge
+          // Protruding circular thumbnail overlapping card left edge (X=2)
           if (isCircle)
             Positioned(
-              left: 4,
+              left: 2,
               top: 0,
               bottom: 0,
               child: Center(
@@ -395,10 +422,10 @@ class _TorneSingleTitleCardState extends State<TorneSingleTitleCard> {
               ),
             ),
 
-          // Top-left concave circular selection check button
+          // Top-left concave circular selection check button (pixel-exact X=0)
           if (widget.showCheckCircle)
             Positioned(
-              left: isCircle ? 0 : 0,
+              left: 0,
               top: -4,
               child: ExcludeFocus(
                 child: Opacity(
@@ -420,7 +447,12 @@ class _TorneSingleTitleCardState extends State<TorneSingleTitleCard> {
               right: 0,
               top: 0,
               bottom: 0,
-              child: Center(child: TorneNewBadge(kind: newKind)),
+              child: Center(
+                child: Opacity(
+                  opacity: widget.decorationOpacity.clamp(0.0, 1.0),
+                  child: TorneNewBadge(kind: newKind),
+                ),
+              ),
             ),
         ],
       ),
@@ -429,14 +461,23 @@ class _TorneSingleTitleCardState extends State<TorneSingleTitleCard> {
 
   String _buildMetaLine() {
     final t = widget.title;
-    final parts = <String>[
-      if (t.scheduledStart != null)
-        formatDateTimeWithWeekdayJst(t.scheduledStart!),
-      if (t.scheduledDurationSeconds != null)
-        '(${formatDurationSeconds(t.scheduledDurationSeconds!)})',
-      if (widget.selectionMode && !widget.deletableInSelection)
-        t.recordingFlag ? '· 録画中（選択不可）' : '· 保護中（選択不可）',
-    ];
+    final parts = <String>[];
+    if (t.scheduledStart != null) {
+      final start = t.scheduledStart!;
+      final head =
+          '${formatDateJst(start)}(${formatWeekdayJst(start)}) '
+          '${formatTimeJst(start)}';
+      if (t.scheduledDurationSeconds != null &&
+          t.scheduledDurationSeconds! > 0) {
+        final end = start.add(Duration(seconds: t.scheduledDurationSeconds!));
+        parts.add('$head-${formatTimeJst(end)}');
+      } else {
+        parts.add(head);
+      }
+    }
+    if (widget.selectionMode && !widget.deletableInSelection) {
+      parts.add(t.recordingFlag ? '· 録画中（選択不可）' : '· 保護中（選択不可）');
+    }
     return parts.join(' ');
   }
 
@@ -451,7 +492,7 @@ class _TorneSingleTitleCardState extends State<TorneSingleTitleCard> {
         TorneCopyIcon(copyLeft: t.copyCountRemaining!, color: icoColor),
     ];
     if (items.isEmpty) return null;
-    return Row(
+    final row = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         for (var i = 0; i < items.length; i++) ...[
@@ -459,6 +500,11 @@ class _TorneSingleTitleCardState extends State<TorneSingleTitleCard> {
           items[i],
         ],
       ],
+    );
+    if (widget.decorationOpacity >= 0.999) return row;
+    return Opacity(
+      opacity: widget.decorationOpacity.clamp(0.0, 1.0),
+      child: row,
     );
   }
 }
@@ -474,6 +520,9 @@ class TorneFolderTitleCard extends StatefulWidget {
     required this.checked,
     required this.showCheckCircle,
     required this.onTap,
+    this.thumbShape = TitleThumbShape.circle,
+    this.selectionMode = false,
+    this.newBadgeKindOverride,
     this.onLongPress,
     this.onToggleCheck,
     required this.childrenBuilder,
@@ -483,10 +532,13 @@ class TorneFolderTitleCard extends StatefulWidget {
   final bool expanded;
   final bool checked;
   final bool showCheckCircle;
+  final TitleThumbShape thumbShape;
+  final bool selectionMode;
+  final TorneNewBadgeKind? newBadgeKindOverride;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
   final VoidCallback? onToggleCheck;
-  final List<Widget> Function() childrenBuilder;
+  final List<Widget> Function(double decorationOpacity) childrenBuilder;
 
   @override
   State<TorneFolderTitleCard> createState() => _TorneFolderTitleCardState();
@@ -559,7 +611,9 @@ class _TorneFolderTitleCardState extends State<TorneFolderTitleCard>
       dateRange = null;
     }
 
-    final newKind = resolveFolderNewBadgeKind(g.titles);
+    final newKind =
+        widget.newBadgeKindOverride ?? resolveFolderNewBadgeKind(g.titles);
+    final isCircle = widget.thumbShape == TitleThumbShape.circle;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -570,23 +624,44 @@ class _TorneFolderTitleCardState extends State<TorneFolderTitleCard>
           child: Stack(
             clipBehavior: Clip.none,
             children: [
-              // Top-left protruding folder tab
+              // Top-left protruding folder tab (flush to card inner left edge,
+              // borderless 4px visible height, subtle top shadow + top inner highlight).
               Positioned(
-                top: -6,
-                left: 18,
-                child: Container(
-                  width: 64,
-                  height: 7,
-                  decoration: BoxDecoration(
-                    gradient: p.folderTabGradient,
-                    borderRadius: const BorderRadius.only(
-                      topLeft: Radius.circular(4),
-                      topRight: Radius.circular(9),
+                top: -4.0,
+                left: 9.5,
+                child: IgnorePointer(
+                  child: Container(
+                    width: 64,
+                    height: 6.0,
+                    decoration: BoxDecoration(
+                      gradient: p.folderTabGradient,
+                      borderRadius: const BorderRadius.only(
+                        topLeft: Radius.circular(9),
+                        topRight: Radius.circular(9),
+                      ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(
+                            alpha: p.isDark ? 0.45 : 0.35,
+                          ),
+                          offset: const Offset(0, -0.5),
+                          blurRadius: 3.0,
+                        ),
+                      ],
                     ),
-                    border: Border(
-                      top: BorderSide(color: p.cardFolderBorder, width: 1.5),
-                      left: BorderSide(color: p.cardFolderBorder, width: 1.5),
-                      right: BorderSide(color: p.cardFolderBorder, width: 1.5),
+                    foregroundDecoration: BoxDecoration(
+                      borderRadius: const BorderRadius.only(
+                        topLeft: Radius.circular(9),
+                        topRight: Radius.circular(9),
+                      ),
+                      border: Border(
+                        top: BorderSide(
+                          color: Colors.white.withValues(
+                            alpha: p.isDark ? 0.16 : 0.65,
+                          ),
+                          width: 1.0,
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -596,127 +671,143 @@ class _TorneFolderTitleCardState extends State<TorneFolderTitleCard>
                 child: AnimatedScale(
                   scale: _pressed ? 0.994 : 1.0,
                   duration: const Duration(milliseconds: 100),
-                  child: Builder(
-                    builder: (cardCtx) => TorneRemoteCardFocus(
-                      onFocusChange: (v) {
-                        if (_focused != v) setState(() => _focused = v);
-                      },
-                      onPressChange: (v) {
-                        if (_pressed != v) setState(() => _pressed = v);
-                      },
-                      onTap: () {
-                        showTorneTapRing(
-                          cardCtx,
-                          borderRadius: BorderRadius.circular(6),
-                        );
-                        widget.onTap();
-                      },
-                      onLongPress: widget.onLongPress,
-                      child: Container(
-                    constraints: const BoxConstraints(minHeight: 50),
-                          padding: EdgeInsets.fromLTRB(
-                            18,
-                            6,
-                            newKind != TorneNewBadgeKind.none ? 18 : 14,
-                            6,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(6),
-                            gradient: p.cardFolderGradient,
-                            border: Border.all(
-                              color: _focused
-                                  ? p.focusAmber
-                                  : p.cardFolderBorder,
-                              width: _focused ? 2.4 : 1.5,
+                  child: TorneRemoteCardFocus(
+                    enableRemoteLongPress: true,
+                    onFocusChange: (v) {
+                      if (_focused != v) setState(() => _focused = v);
+                      if (v) {
+                        WidgetsBinding.instance.addPostFrameCallback((_) {
+                          if (!mounted) return;
+                          unawaited(
+                            Scrollable.ensureVisible(
+                              context,
+                              alignment: 0.28,
+                              duration: const Duration(milliseconds: 140),
+                              curve: Curves.easeOutCubic,
                             ),
-                            boxShadow: p.cardFolderShadows,
+                          );
+                        });
+                      }
+                    },
+                    onPressChange: (v) {
+                      if (_pressed != v) setState(() => _pressed = v);
+                    },
+                    onTap: widget.onTap,
+                    onLongPress: widget.onLongPress,
+                    child: Container(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(6),
+                        gradient: p.cardFolderGradient,
+                        border: Border.all(
+                          color: _focused ? p.focusAmber : p.cardFolderBorder,
+                          width: _focused ? 2.4 : 1.5,
+                        ),
+                        boxShadow: p.cardFolderShadows,
+                      ),
+                      child: Container(
+                        constraints: const BoxConstraints(minHeight: 50),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(4.5),
+                          border: Border.all(
+                            color: p.isDark
+                                ? Colors.white.withValues(alpha: 0.08)
+                                : Colors.white.withValues(alpha: 0.92),
+                            width: 2.0,
                           ),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      g.label,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: appProgramTitleTextStyle(
-                                        TextStyle(
-                                          fontSize: 13.5,
-                                          color: p.textPrimary,
-                                          height: 1.24,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  if (g.allProtected) ...[
-                                    const SizedBox(width: 6),
-                                    TorneLockIcon(
-                                      color: p.isDark
-                                          ? p.textMuted
-                                          : const Color(0xFF9A9C9F),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                              const SizedBox(height: 3),
-                              Container(
-                                height: 1,
-                                color: p.isDark
-                                    ? Colors.white.withValues(alpha: 0.08)
-                                    : Colors.black.withValues(alpha: 0.12),
-                              ),
-                              Container(
-                                height: 1,
-                                color: p.isDark
-                                    ? Colors.black.withValues(alpha: 0.28)
-                                    : Colors.white.withValues(alpha: 0.85),
-                              ),
-                              const SizedBox(height: 2),
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      dateRange ?? '',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: appDateTimeTextStyle(
-                                        TextStyle(
-                                          fontSize: 11.5,
-                                          color: p.textSecondary,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    '全 ${g.titles.length} 本',
-                                    style: appCountTextStyle(
+                        ),
+                        padding: const EdgeInsets.fromLTRB(
+                          16,
+                          5,
+                          16,
+                          5,
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    g.label,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: appProgramTitleTextStyle(
                                       TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w500,
-                                        color: p.textFolderCount,
+                                        fontSize: 13.5,
+                                        color: p.textPrimary,
+                                        height: 1.24,
                                       ),
                                     ),
                                   ),
+                                ),
+                                if (g.allProtected) ...[
+                                  const SizedBox(width: 6),
+                                  TorneLockIcon(
+                                    color: p.isDark
+                                        ? p.textMuted
+                                        : const Color(0xFF9A9C9F),
+                                  ),
                                 ],
-                              ),
-                            ],
-                          ),
+                              ],
+                            ),
+                            const SizedBox(height: 3),
+                            Container(
+                              height: 1,
+                              color: p.isDark
+                                  ? Colors.white.withValues(alpha: 0.08)
+                                  : Colors.black.withValues(alpha: 0.12),
+                            ),
+                            Container(
+                              height: 1,
+                              color: p.isDark
+                                  ? Colors.black.withValues(alpha: 0.28)
+                                  : Colors.white.withValues(alpha: 0.85),
+                            ),
+                            const SizedBox(height: 2),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    dateRange ?? '',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: appDateTimeTextStyle(
+                                      TextStyle(
+                                        fontSize: 11.5,
+                                        color: p.textSecondary,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  '全${g.titles.length}本',
+                                  style: appCountTextStyle(
+                                    TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w500,
+                                      color: p.textFolderCount,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
                         ),
                       ),
                     ),
                   ),
                 ),
+              ),
               if (widget.showCheckCircle)
                 Positioned(
-                  left: 2,
+                  left: 0,
                   top: -4,
                   child: ExcludeFocus(
                     child: TorneCircleCheck(
                       checked: widget.checked,
+                      highlighted: _focused && widget.selectionMode,
                       onTap: widget.onToggleCheck ?? widget.onTap,
                     ),
                   ),
@@ -737,8 +828,15 @@ class _TorneFolderTitleCardState extends State<TorneFolderTitleCard>
           child: (widget.expanded || !_expandController.isDismissed)
               ? AnimatedBuilder(
                   animation: _expandController,
-                  builder: (_, child) {
+                  builder: (_, _) {
                     final t = _expandCurve.value;
+                    final decOpacity = _expandController.value >= 0.999
+                        ? 1.0
+                        : ((_expandController.value - 0.68) / 0.32).clamp(
+                            0.0,
+                            1.0,
+                          );
+                    final rawChildren = widget.childrenBuilder(decOpacity);
                     final matrix = Matrix4.identity()
                       ..translateByDouble(0.0, -14.0 * (1.0 - t), 0.0, 1.0)
                       ..scaleByDouble(0.92 + 0.08 * t, 1.0, 1.0, 1.0);
@@ -747,17 +845,17 @@ class _TorneFolderTitleCardState extends State<TorneFolderTitleCard>
                       children: [
                         // Vertical gold spine linking child items
                         Positioned(
-                          left: 30,
+                          left: isCircle ? 19 : 12,
                           top: 0,
                           bottom: 10,
-                          width: 13,
+                          width: isCircle ? 13 : 6,
                           child: FadeTransition(
                             opacity: _spineFade,
                             child: Container(
                               decoration: BoxDecoration(
                                 gradient: p.folderSpineGradient,
-                                borderRadius: const BorderRadius.vertical(
-                                  bottom: Radius.circular(6),
+                                borderRadius: BorderRadius.vertical(
+                                  bottom: Radius.circular(isCircle ? 6 : 3),
                                 ),
                                 boxShadow: const [
                                   BoxShadow(
@@ -775,17 +873,36 @@ class _TorneFolderTitleCardState extends State<TorneFolderTitleCard>
                           child: Transform(
                             alignment: Alignment.topLeft,
                             transform: matrix,
-                            child: child,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                for (var idx = 0;
+                                    idx < rawChildren.length;
+                                    idx++)
+                                  idx == 0
+                                      ? rawChildren[idx]
+                                      : Align(
+                                          alignment: Alignment.topCenter,
+                                          heightFactor: (0.28 + 0.72 * t).clamp(
+                                            0.28,
+                                            1.0,
+                                          ),
+                                          child: Transform.translate(
+                                            offset: Offset(
+                                              0,
+                                              -16.0 * (1.0 - t),
+                                            ),
+                                            child: rawChildren[idx],
+                                          ),
+                                        ),
+                              ],
+                            ),
                           ),
                         ),
                       ],
                     );
                   },
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: widget.childrenBuilder(),
-                  ),
                 )
               : const SizedBox(width: double.infinity),
         ),
@@ -798,6 +915,7 @@ class _TorneFolderTitleCardState extends State<TorneFolderTitleCard>
 Future<void> showTorneTitleFilterDialog({
   required BuildContext context,
   required List<String> channelChoices,
+  Map<String, String> channelDisplayLabels = const {},
   required List<String> genreChoices,
   required List<RegisteredNasne> activeRegs,
   required String? initialChannelKey,
@@ -829,9 +947,11 @@ Future<void> showTorneTitleFilterDialog({
     barrierLabel: '検索条件設定を閉じる',
     barrierColor: const Color(0x7A000000),
     transitionDuration: const Duration(milliseconds: 180),
-    pageBuilder: (dialogCtx, _, _) {
+    pageBuilder: (dialogCtx, anim, _) {
       return _TorneTitleFilterModal(
+        animation: anim,
         channelChoices: channelChoices,
+        channelDisplayLabels: channelDisplayLabels,
         genreChoices: genreChoices,
         activeRegs: activeRegs,
         initialChannelKey: initialChannelKey,
@@ -848,20 +968,16 @@ Future<void> showTorneTitleFilterDialog({
     },
     transitionBuilder: (_, anim, _, child) {
       final curved = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
-      return FadeTransition(
-        opacity: curved,
-        child: ScaleTransition(
-          scale: Tween<double>(begin: 0.95, end: 1.0).animate(curved),
-          child: child,
-        ),
-      );
+      return FadeTransition(opacity: curved, child: child);
     },
   );
 }
 
 class _TorneTitleFilterModal extends StatefulWidget {
   const _TorneTitleFilterModal({
+    required this.animation,
     required this.channelChoices,
+    required this.channelDisplayLabels,
     required this.genreChoices,
     required this.activeRegs,
     required this.initialChannelKey,
@@ -876,7 +992,9 @@ class _TorneTitleFilterModal extends StatefulWidget {
     required this.onUpdate,
   });
 
+  final Animation<double> animation;
   final List<String> channelChoices;
+  final Map<String, String> channelDisplayLabels;
   final List<String> genreChoices;
   final List<RegisteredNasne> activeRegs;
   final String? initialChannelKey;
@@ -967,34 +1085,44 @@ class _TorneTitleFilterModalState extends State<_TorneTitleFilterModal> {
     final mq = MediaQuery.of(context);
     final multiNasne = widget.activeRegs.length > 1;
 
+    final cardScale = Tween<double>(begin: 0.95, end: 1.0).animate(
+      CurvedAnimation(parent: widget.animation, curve: Curves.easeOutCubic),
+    );
+
     return Material(
       type: MaterialType.transparency,
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () => Navigator.of(context).pop(),
+      child: FocusScope(
+        autofocus: true,
+        onKeyEvent: swallowActivateRepeatKeyEvent,
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => Navigator.of(context).pop(),
+              ),
             ),
-          ),
-          Positioned(
-            left: 16,
-            bottom: mq.padding.bottom + 22,
-            child: TorneCloseFab(
-              tooltip: '検索条件設定を閉じる',
-              onPressed: () => Navigator.of(context).pop(),
+            Positioned(
+              left: 16,
+              bottom: mq.padding.bottom + 22,
+              child: TorneCloseFab(
+                tooltip: '検索条件設定を閉じる',
+                onPressed: () => Navigator.of(context).pop(),
+              ),
             ),
-          ),
-          Center(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
-              child: TorneDoubleRimDialog(
-                maxWidth: 300,
-                maxHeight: mq.size.height * 0.82,
-                padding: const EdgeInsets.fromLTRB(10, 11, 10, 10),
-                child: FocusScope(
-                  autofocus: true,
-                  child: SingleChildScrollView(
+            Center(
+              child: ScaleTransition(
+                scale: cardScale,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 24,
+                  ),
+                  child: TorneDoubleRimDialog(
+                    maxWidth: 300,
+                    maxHeight: mq.size.height * 0.82,
+                    padding: const EdgeInsets.fromLTRB(10, 11, 10, 10),
+                    child: SingleChildScrollView(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1021,6 +1149,7 @@ class _TorneTitleFilterModalState extends State<_TorneTitleFilterModal> {
                               final picked = await showTorneGoldDropdown<String>(
                                 context: context,
                                 anchorContext: btnCtx,
+                                anchorOverButton: true,
                                 items: [
                                   const TorneDropdownItem(
                                     value: '',
@@ -1061,13 +1190,18 @@ class _TorneTitleFilterModalState extends State<_TorneTitleFilterModal> {
                               final picked = await showTorneGoldDropdown<String>(
                                 context: context,
                                 anchorContext: btnCtx,
+                                anchorOverButton: true,
                                 items: [
                                   const TorneDropdownItem(
                                     value: '',
                                     label: '(指定なし)',
                                   ),
                                   for (final c in widget.channelChoices)
-                                    TorneDropdownItem(value: c, label: c),
+                                    TorneDropdownItem(
+                                      value: c,
+                                      label:
+                                          widget.channelDisplayLabels[c] ?? c,
+                                    ),
                                 ],
                                 currentValue: _channelKey ?? '',
                               );
@@ -1079,7 +1213,10 @@ class _TorneTitleFilterModalState extends State<_TorneTitleFilterModal> {
                               _emit();
                             },
                             child: Text(
-                              _channelKey ?? 'チャンネル',
+                              _channelKey != null
+                                  ? (widget.channelDisplayLabels[_channelKey!] ??
+                                        _channelKey!)
+                                  : 'チャンネル',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: appGothicTextStyle(
@@ -1263,6 +1400,7 @@ class _TorneTitleFilterModalState extends State<_TorneTitleFilterModal> {
           ),
         ],
       ),
+      ),
     );
   }
 
@@ -1291,35 +1429,128 @@ class _TorneTitleFilterModalState extends State<_TorneTitleFilterModal> {
     required bool checked,
     required VoidCallback onTap,
   }) {
-    return GestureDetector(
+    return _TorneFilterCheckRow(
       key: key,
-      behavior: HitTestBehavior.opaque,
+      label: label,
+      checked: checked,
       onTap: onTap,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _etchedDivider(p),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
-            child: Row(
-              children: [
-                TorneSquareCheck(checked: checked),
-                const SizedBox(width: 11),
-                Expanded(
-                  child: Text(
-                    label,
-                    style: appGothicTextStyle(
-                      TextStyle(
-                        fontSize: 12.5,
-                        color: p.textPrimary,
+      divider: _etchedDivider(p),
+    );
+  }
+}
+
+class _TorneFilterCheckRow extends StatefulWidget {
+  const _TorneFilterCheckRow({
+    super.key,
+    required this.label,
+    required this.checked,
+    required this.onTap,
+    required this.divider,
+  });
+
+  final String label;
+  final bool checked;
+  final VoidCallback onTap;
+  final Widget divider;
+
+  @override
+  State<_TorneFilterCheckRow> createState() => _TorneFilterCheckRowState();
+}
+
+class _TorneFilterCheckRowState extends State<_TorneFilterCheckRow> {
+  final GlobalKey _checkKey = GlobalKey();
+  bool _focused = false;
+  bool _hovered = false;
+
+  void _activate() {
+    final checkCtx = _checkKey.currentContext;
+    if (checkCtx != null) {
+      showTorneTapRing(checkCtx, borderRadius: BorderRadius.circular(6));
+    }
+    widget.onTap();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = TornePalette.of(context);
+    return FocusableActionDetector(
+      onShowFocusHighlight: (v) {
+        if (_focused != v) setState(() => _focused = v);
+      },
+      onShowHoverHighlight: (v) {
+        if (_hovered != v) setState(() => _hovered = v);
+      },
+      shortcuts: const <ShortcutActivator, Intent>{
+        SingleActivator(
+          LogicalKeyboardKey.select,
+          includeRepeats: false,
+        ): ActivateIntent(),
+        SingleActivator(
+          LogicalKeyboardKey.enter,
+          includeRepeats: false,
+        ): ActivateIntent(),
+        SingleActivator(
+          LogicalKeyboardKey.numpadEnter,
+          includeRepeats: false,
+        ): ActivateIntent(),
+        SingleActivator(
+          LogicalKeyboardKey.gameButtonA,
+          includeRepeats: false,
+        ): ActivateIntent(),
+      },
+      actions: <Type, Action<Intent>>{
+        ActivateIntent: CallbackAction<ActivateIntent>(
+          onInvoke: (_) {
+            _activate();
+            return null;
+          },
+        ),
+      },
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _activate,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              widget.divider,
+              Container(
+                margin: const EdgeInsets.symmetric(vertical: 1),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(5),
+                  color: _hovered
+                      ? p.dropdownRowHover.withValues(alpha: 0.45)
+                      : Colors.transparent,
+                  border: _focused
+                      ? Border.all(color: p.focusAmber, width: 2.0)
+                      : null,
+                ),
+                child: Row(
+                  children: [
+                    KeyedSubtree(
+                      key: _checkKey,
+                      child: TorneSquareCheck(checked: widget.checked),
+                    ),
+                    const SizedBox(width: 11),
+                    Expanded(
+                      child: Text(
+                        widget.label,
+                        style: appGothicTextStyle(
+                          TextStyle(
+                            fontSize: 12.5,
+                            color: p.textPrimary,
+                          ),
+                        ),
                       ),
                     ),
-                  ),
+                  ],
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }

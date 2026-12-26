@@ -8,6 +8,8 @@ library;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../core/models/channel.dart';
+import '../core/models/epg.dart';
 import 'app_typography.dart';
 
 enum EpgInlineBadgeKind {
@@ -107,6 +109,158 @@ ParsedBroadcastTitle parseBroadcastTitleBadges(String rawTitle) {
   );
 }
 
+/// Determines whether [event] is a paid (scrambled) broadcast programme.
+///
+/// Priority:
+/// 1. Explicit `[無]` title mark -> free (`false`)
+/// 2. Explicit `[料]` or `[PPV]` title mark -> paid (`true`)
+/// 3. Per-programme ARIB EIT `free_CA_mode` (`event.freeCaMode`)
+/// 4. Channel-level `freeCAMode` fallback (used for legacy cached events)
+bool isPaidBroadcastEvent(
+  EpgEvent event, {
+  Channel? channel,
+  ParsedBroadcastTitle? parsed,
+}) {
+  final effectiveParsed =
+      parsed ??
+      (event.title != null ? parseBroadcastTitleBadges(event.title!) : null);
+  final attrs = effectiveParsed?.attributeBadges ?? const <String>[];
+  if (attrs.contains('無')) return false;
+  if (attrs.contains('料') || attrs.contains('PPV')) return true;
+  if (event.freeCaMode != null) return event.freeCaMode!;
+  if (channel != null) return channel.freeCaMode;
+  return false;
+}
+
+/// Compact olive-gold `[¥]` badge rendered before paid broadcast titles.
+class EpgPaidBroadcastBadge extends StatelessWidget {
+  const EpgPaidBroadcastBadge({
+    super.key,
+    this.inverted = false,
+    this.mutedPast = false,
+    this.compact = false,
+    this.badgeScale = 1.0,
+  });
+
+  final bool inverted;
+  final bool mutedPast;
+  final bool compact;
+  final double badgeScale;
+
+  @override
+  Widget build(BuildContext context) {
+    final size = (compact ? 11.5 : 13.0) * badgeScale;
+    final Gradient bgGradient = mutedPast
+        ? const LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xFFC8C8C4), Color(0xFFAEAEA8)],
+          )
+        : const LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            stops: [0.0, 0.45, 1.0],
+            colors: [Color(0xFFDFDA9A), Color(0xFFB8B07C), Color(0xFF8F8357)],
+          );
+    final borderColor = inverted
+        ? Colors.white.withValues(alpha: 0.85)
+        : mutedPast
+        ? const Color(0xFFB2B2AE)
+        : const Color(0xFFA29669);
+    return Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        gradient: bgGradient,
+        borderRadius: BorderRadius.circular(2.2 * badgeScale),
+        border: Border.all(color: borderColor, width: 0.7),
+      ),
+      child: Text(
+        '¥',
+        maxLines: 1,
+        style: appGothicTextStyle(
+          TextStyle(
+            color: Colors.white,
+            fontSize: (compact ? 8.5 : 9.8) * badgeScale,
+            fontWeight: FontWeight.w800,
+            height: 1.0,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Flush-top square (1:1) minute box (`00`..`59`) rendered with tightly-filled
+/// horizontally condensed `LogoTypeGothic` digits.
+class EpgMinuteBox extends StatelessWidget {
+  const EpgMinuteBox({
+    super.key,
+    required this.minuteText,
+    required this.backgroundColor,
+    this.badgeScale = 1.0,
+    this.maxHeight,
+    this.scaleX = 0.62,
+  });
+
+  final String minuteText;
+  final Color backgroundColor;
+  final double badgeScale;
+  final double? maxHeight;
+  final double scaleX;
+
+  static double defaultSize(double badgeScale) =>
+      (15.5 * badgeScale).clamp(12.5, 21.0);
+
+  static double defaultWidth(double badgeScale) => defaultSize(badgeScale);
+
+  static double defaultHeight(double badgeScale) => defaultSize(badgeScale);
+
+  @override
+  Widget build(BuildContext context) {
+    final size = defaultSize(badgeScale);
+    final height = maxHeight != null && maxHeight! < size
+        ? maxHeight!.clamp(8.5, size)
+        : size;
+    // Size digits tightly to fill the square vertically with minimal padding.
+    final fontSize = (height * 1.08).clamp(8.5, 23.0);
+    return SizedBox(
+      width: size,
+      height: height,
+      child: ColoredBox(
+        color: backgroundColor,
+        child: ClipRect(
+          child: OverflowBox(
+            maxWidth: double.infinity,
+            maxHeight: double.infinity,
+            alignment: Alignment.center,
+            child: Transform.scale(
+              scaleX: scaleX,
+              scaleY: 1.08,
+              child: Text(
+                minuteText,
+                maxLines: 1,
+                softWrap: false,
+                textScaler: TextScaler.noScaling,
+                style: TextStyle(
+                  fontFamily: appTitleFontFamily,
+                  fontFamilyFallback: appTitleFontFallback,
+                  fontSize: fontSize,
+                  fontWeight: FontWeight.w400,
+                  color: Colors.white,
+                  height: 1.0,
+                  letterSpacing: -0.6,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class EpgAttributeMiniBadge extends StatelessWidget {
   const EpgAttributeMiniBadge({
     super.key,
@@ -115,6 +269,7 @@ class EpgAttributeMiniBadge extends StatelessWidget {
     this.isDark = false,
     this.badgeScale = 1.0,
     this.torneAccent = false,
+    this.mutedPast = false,
   });
 
   final String label;
@@ -122,9 +277,59 @@ class EpgAttributeMiniBadge extends StatelessWidget {
   final bool isDark;
   final double badgeScale;
   final bool torneAccent;
+  final bool mutedPast;
 
   @override
   Widget build(BuildContext context) {
+    if (torneAccent) {
+      final Color fgColor;
+      final Color borderColor;
+      if (inverted) {
+        fgColor = Colors.white;
+        borderColor = Colors.white.withValues(alpha: 0.92);
+      } else if (mutedPast) {
+        fgColor = isDark ? const Color(0xFF7B818E) : const Color(0xFFA6A8AE);
+        borderColor = fgColor.withValues(alpha: 0.85);
+      } else {
+        fgColor = isDark ? const Color(0xFFF5A23E) : const Color(0xFFED8F27);
+        borderColor = fgColor;
+      }
+      final boxSize = (12.4 * badgeScale).clamp(9.5, 17.5);
+      final runeCount = label.runes.length;
+      final isSquare = runeCount <= 2;
+      final textWidget = Text(
+        label,
+        maxLines: 1,
+        softWrap: false,
+        textScaler: TextScaler.noScaling,
+        style: appGothicTextStyle(
+          TextStyle(
+            color: fgColor,
+            fontSize: (runeCount == 1 ? boxSize * 0.74 : boxSize * 0.66),
+            fontWeight: FontWeight.w700,
+            height: 1.0,
+          ),
+        ),
+      );
+      return Container(
+        width: isSquare ? boxSize : null,
+        height: boxSize,
+        constraints: isSquare ? null : BoxConstraints(minWidth: boxSize),
+        padding: isSquare
+            ? EdgeInsets.zero
+            : EdgeInsets.symmetric(horizontal: 1.5 * badgeScale),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: Colors.transparent,
+          borderRadius: BorderRadius.zero,
+          border: Border.all(color: borderColor, width: 1.0),
+        ),
+        child: runeCount == 2
+            ? Transform.scale(scaleX: 0.68, child: textWidget)
+            : textWidget,
+      );
+    }
+
     final Color fgColor;
     final Color borderColor;
     final Color bgColor;
@@ -181,15 +386,56 @@ class EpgInlineTitleBadge extends StatelessWidget {
     this.inverted = false,
     this.compact = false,
     this.badgeScale = 1.0,
+    this.outlineOrangeStyle = false,
+    this.mutedPast = false,
+    this.isDark = false,
   });
 
   final EpgInlineBadgeKind kind;
   final bool inverted;
   final bool compact;
   final double badgeScale;
+  final bool outlineOrangeStyle;
+  final bool mutedPast;
+  final bool isDark;
 
   @override
   Widget build(BuildContext context) {
+    if (outlineOrangeStyle) {
+      final Color fgColor = inverted
+          ? Colors.white
+          : mutedPast
+          ? (isDark ? const Color(0xFF7B818E) : const Color(0xFFA6A8AE))
+          : (isDark ? const Color(0xFFF5A23E) : const Color(0xFFED8F27));
+      final boxSize = ((compact ? 10.6 : 12.4) * badgeScale).clamp(8.5, 17.5);
+      return Container(
+        width: boxSize,
+        height: boxSize,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: Colors.transparent,
+          borderRadius: BorderRadius.zero,
+          border: Border.all(
+            color: inverted ? Colors.white.withValues(alpha: 0.92) : fgColor,
+            width: 1.0,
+          ),
+        ),
+        child: Text(
+          kind.label,
+          maxLines: 1,
+          softWrap: false,
+          textScaler: TextScaler.noScaling,
+          style: appGothicTextStyle(
+            TextStyle(
+              color: fgColor,
+              fontSize: boxSize * 0.74,
+              fontWeight: FontWeight.w700,
+              height: 1.0,
+            ),
+          ),
+        ),
+      );
+    }
     final Color accent = switch (kind) {
       EpgInlineBadgeKind.shin => const Color(0xFFE65100),
       EpgInlineBadgeKind.shu => const Color(0xFF1565C0),
@@ -275,7 +521,11 @@ class EpgFormattedTitleText extends StatelessWidget {
     this.compact = false,
     this.badgeScale = 1.0,
     this.highlightQuery,
+    this.torneRedHighlight = false,
     this.useProgramTitleFont = true,
+    this.isPaid = false,
+    this.outlineOrangeBadges = false,
+    this.mutedPast = false,
   });
 
   final ParsedBroadcastTitle parsed;
@@ -286,7 +536,11 @@ class EpgFormattedTitleText extends StatelessWidget {
   final bool compact;
   final double badgeScale;
   final String? highlightQuery;
+  final bool torneRedHighlight;
   final bool useProgramTitleFont;
+  final bool isPaid;
+  final bool outlineOrangeBadges;
+  final bool mutedPast;
 
   @override
   Widget build(BuildContext context) {
@@ -294,7 +548,7 @@ class EpgFormattedTitleText extends StatelessWidget {
         ? appProgramTitleTextStyle(style)
         : style;
     final hasQuery = (highlightQuery?.trim().isNotEmpty ?? false);
-    if (parsed.inlineBadges.isEmpty && !hasQuery) {
+    if (!isPaid && parsed.inlineBadges.isEmpty && !hasQuery) {
       return Text(
         parsed.cleanTitle,
         style: effectiveStyle,
@@ -304,14 +558,31 @@ class EpgFormattedTitleText extends StatelessWidget {
       );
     }
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final highlightBg = isDark
-        ? const Color(0xFFFFD54F).withValues(alpha: 0.38)
-        : const Color(0xFFFFF176);
-    final highlightFg = isDark ? Colors.white : Colors.black;
+    final highlightBg = torneRedHighlight
+        ? Colors.transparent
+        : (isDark
+              ? const Color(0xFFFFD54F).withValues(alpha: 0.38)
+              : const Color(0xFFFFF176));
+    final highlightFg = torneRedHighlight
+        ? (isDark ? const Color(0xFFF87171) : const Color(0xFFDC2626))
+        : (isDark ? Colors.white : Colors.black);
     return Text.rich(
       TextSpan(
         style: effectiveStyle,
         children: [
+          if (isPaid)
+            WidgetSpan(
+              alignment: PlaceholderAlignment.middle,
+              child: Padding(
+                padding: EdgeInsets.only(right: 2.5 * badgeScale),
+                child: EpgPaidBroadcastBadge(
+                  inverted: inverted,
+                  mutedPast: mutedPast,
+                  compact: compact,
+                  badgeScale: badgeScale,
+                ),
+              ),
+            ),
           for (final kind in parsed.inlineBadges)
             WidgetSpan(
               alignment: PlaceholderAlignment.middle,
@@ -322,6 +593,9 @@ class EpgFormattedTitleText extends StatelessWidget {
                   inverted: inverted,
                   compact: compact,
                   badgeScale: badgeScale,
+                  outlineOrangeStyle: outlineOrangeBadges,
+                  mutedPast: mutedPast,
+                  isDark: isDark,
                 ),
               ),
             ),
@@ -332,7 +606,7 @@ class EpgFormattedTitleText extends StatelessWidget {
               baseStyle: effectiveStyle,
               highlightBg: highlightBg,
               highlightFg: highlightFg,
-              boldMatch: !useProgramTitleFont,
+              boldMatch: torneRedHighlight || !useProgramTitleFont,
             )
           else
             TextSpan(text: parsed.cleanTitle),
@@ -362,7 +636,11 @@ class BroadcastTitleLine extends StatelessWidget {
     this.badgeScale = 1.05,
     this.maxAttributeBadges = 5,
     this.highlightQuery,
+    this.torneRedHighlight = false,
     this.useProgramTitleFont = true,
+    this.isPaid = false,
+    this.outlineOrangeBadges = false,
+    this.mutedPast = false,
   });
 
   final String rawTitle;
@@ -375,7 +653,11 @@ class BroadcastTitleLine extends StatelessWidget {
   final double badgeScale;
   final int maxAttributeBadges;
   final String? highlightQuery;
+  final bool torneRedHighlight;
   final bool useProgramTitleFont;
+  final bool isPaid;
+  final bool outlineOrangeBadges;
+  final bool mutedPast;
 
   @override
   Widget build(BuildContext context) {
@@ -393,7 +675,11 @@ class BroadcastTitleLine extends StatelessWidget {
         inverted: inverted,
         badgeScale: inlineScale,
         highlightQuery: highlightQuery,
+        torneRedHighlight: torneRedHighlight,
         useProgramTitleFont: useProgramTitleFont,
+        isPaid: isPaid,
+        outlineOrangeBadges: outlineOrangeBadges,
+        mutedPast: mutedPast,
       );
     }
     return Row(
@@ -414,7 +700,11 @@ class BroadcastTitleLine extends StatelessWidget {
             inverted: inverted,
             badgeScale: inlineScale,
             highlightQuery: highlightQuery,
+            torneRedHighlight: torneRedHighlight,
             useProgramTitleFont: useProgramTitleFont,
+            isPaid: isPaid,
+            outlineOrangeBadges: outlineOrangeBadges,
+            mutedPast: mutedPast,
           ),
         ),
         const SizedBox(width: 6),
@@ -431,6 +721,8 @@ class BroadcastTitleLine extends StatelessWidget {
                   inverted: inverted,
                   isDark: darkSurface,
                   badgeScale: badgeScale,
+                  torneAccent: outlineOrangeBadges,
+                  mutedPast: mutedPast,
                 ),
             ],
           ),
@@ -451,6 +743,7 @@ class BroadcastTitleHeading extends StatelessWidget {
     this.darkSurface = false,
     this.badgeScale = 1.15,
     this.useProgramTitleFont = true,
+    this.isPaid = false,
   });
 
   final String rawTitle;
@@ -459,6 +752,7 @@ class BroadcastTitleHeading extends StatelessWidget {
   final bool darkSurface;
   final double badgeScale;
   final bool useProgramTitleFont;
+  final bool isPaid;
 
   @override
   Widget build(BuildContext context) {
@@ -473,6 +767,7 @@ class BroadcastTitleHeading extends StatelessWidget {
           maxLines: maxLines,
           badgeScale: (badgeScale * 1.08).clamp(1.0, 1.4),
           useProgramTitleFont: useProgramTitleFont,
+          isPaid: isPaid,
         ),
         if (parsed.attributeBadges.isNotEmpty) ...[
           const SizedBox(height: 5),

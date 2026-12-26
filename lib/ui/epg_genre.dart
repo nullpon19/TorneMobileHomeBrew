@@ -40,6 +40,10 @@ String? epgGenreLabel(int? genreLevel1) => switch (genreLevel1) {
   _ => null,
 };
 
+/// Slash-separated genre label variant (`ニュース/報道`, `アニメ/特撮`, etc.).
+String? torneEpgGenreLabel(int? genreLevel1) =>
+    epgGenreLabel(genreLevel1)?.replaceAll('・', '/');
+
 /// Every level-1 value that has a label, in ARIB order: the
 /// full set a viewer can pick from (the settings screen's
 /// hidden-genre list, plan 95).

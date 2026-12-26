@@ -17,12 +17,16 @@ import 'package:material_ui/material_ui.dart' show ThemeMode;
 
 import '../core/core.dart';
 import '../ui/app_typography.dart';
+import '../ui/auto_record_policy.dart';
 import '../ui/live_chase_policy.dart';
 import '../ui/player_cache_policy.dart';
+import '../ui/player_deinterlace_policy.dart';
+import '../ui/schedule_destination.dart';
 import '../ui/subtitle_style_policy.dart';
 import 'ake_socket.dart';
 import 'app_icon.dart';
 import 'arib_sound.dart';
+import 'auto_record_checker.dart';
 import 'debug_log.dart';
 import 'desktop_window.dart';
 import 'external_browser.dart';
@@ -283,6 +287,81 @@ final playbackQualityProvider = NotifierProvider<PlaybackQualityNotifier, bool>(
   PlaybackQualityNotifier.new,
 );
 
+/// Explicit playback quality preference (`DR` / `3倍` / `モバイル`), migrating
+/// seamlessly from the legacy `firetv_default_use_mobile` boolean key.
+class PlaybackQualityChoiceNotifier extends Notifier<PlaybackQuality> {
+  static const _key = 'playback_quality';
+  static const _legacyKey = 'firetv_default_use_mobile';
+  bool _dirty = false;
+
+  @override
+  PlaybackQuality build() {
+    _dirty = false;
+    final store = ref.watch(keyValueStoreProvider);
+    Future.microtask(() async {
+      final raw = await store.read(_key);
+      if (!ref.mounted || _dirty) return;
+      final explicit = parsePlaybackQuality(raw);
+      if (explicit != null) {
+        if (state != explicit) state = explicit;
+        return;
+      }
+      final legacyRaw = await store.read(_legacyKey);
+      if (!ref.mounted || _dirty) return;
+      final migrated = playbackQualityFromLegacyUseMobile(legacyRaw);
+      if (migrated != null && state != migrated) {
+        state = migrated;
+      }
+    });
+    return PlaybackQuality.dr;
+  }
+
+  Future<void> set(PlaybackQuality quality) async {
+    _dirty = true;
+    state = quality;
+    final store = ref.read(keyValueStoreProvider);
+    await store.write(_key, quality.value);
+    final useMobile = quality == PlaybackQuality.mobile;
+    await store.write(_legacyKey, '$useMobile');
+    ref.read(playbackQualityProvider.notifier).set(useMobile);
+  }
+}
+
+final playbackQualityChoiceProvider =
+    NotifierProvider<PlaybackQualityChoiceNotifier, PlaybackQuality>(
+      PlaybackQualityChoiceNotifier.new,
+    );
+
+/// Persisted deinterlace preference (`off` / `auto` / `on`, default `auto`).
+class DeinterlaceModeNotifier extends Notifier<DeinterlaceMode> {
+  static const _key = 'video_deinterlace_mode';
+  bool _dirty = false;
+
+  @override
+  DeinterlaceMode build() {
+    _dirty = false;
+    final store = ref.watch(keyValueStoreProvider);
+    Future.microtask(() async {
+      final raw = await store.read(_key);
+      if (!ref.mounted || _dirty || raw == null) return;
+      final parsed = parseDeinterlaceMode(raw);
+      if (state != parsed) state = parsed;
+    });
+    return DeinterlaceMode.auto;
+  }
+
+  Future<void> set(DeinterlaceMode mode) async {
+    _dirty = true;
+    state = mode;
+    await ref.read(keyValueStoreProvider).write(_key, mode.name);
+  }
+}
+
+final deinterlaceModeProvider =
+    NotifierProvider<DeinterlaceModeNotifier, DeinterlaceMode>(
+      DeinterlaceModeNotifier.new,
+    );
+
 /// The app store directory (file stores and the debug log
 /// destination, plan 28; location rule in plan 47).
 /// The bootstrap overrides this with the real directory; null in
@@ -457,7 +536,15 @@ final chaseRecordingRetentionPolicyProvider =
       ChaseRecordingRetentionPolicy
     >(ChaseRecordingRetentionPolicyNotifier.new);
 
-/// Persisted video hardware/software decoding mode (default auto).
+/// Persisted video hardware/software decoding mode.
+///
+/// A stored choice always wins. When nothing is stored yet on a TV device:
+/// - Existing installs (which already have registered nasne entries) keep
+///   the legacy `auto` (hardware-preferred) mode and persist it so updates
+///   never silently switch a working 4K Max setup to software decoding.
+/// - Fresh TV installs (no registered nasne yet) start from `software`
+///   (plan 193) and persist it so the viewer can later switch to hardware
+///   in Settings if desired.
 class VideoHwdecModeNotifier extends Notifier<VideoHwdecMode> {
   static const _key = 'firetv_video_hwdec_mode';
   bool _dirty = false;
@@ -466,15 +553,30 @@ class VideoHwdecModeNotifier extends Notifier<VideoHwdecMode> {
   VideoHwdecMode build() {
     _dirty = false;
     final store = ref.watch(keyValueStoreProvider);
+    final regStore = ref.watch(registrationStoreProvider);
+    final isTv = ref.watch(isAndroidTvProvider);
     Future.microtask(() async {
       final raw = await store.read(_key);
-      if (!ref.mounted || _dirty || raw == null) return;
-      for (final mode in VideoHwdecMode.values) {
-        if (mode.name == raw && state != mode) {
-          state = mode;
-          return;
+      if (!ref.mounted || _dirty) return;
+      if (raw != null) {
+        for (final mode in VideoHwdecMode.values) {
+          if (mode.name == raw && state != mode) {
+            state = mode;
+            return;
+          }
         }
+        return;
       }
+      if (!isTv) return;
+      final existingRegs = await regStore.loadAll();
+      if (!ref.mounted || _dirty) return;
+      final resolved = existingRegs.isNotEmpty
+          ? VideoHwdecMode.auto
+          : defaultVideoHwdecMode(isTv: true);
+      if (state != resolved) {
+        state = resolved;
+      }
+      await store.write(_key, resolved.name);
     });
     return VideoHwdecMode.auto;
   }
@@ -691,7 +793,7 @@ class TitleSearchHistoryEntry {
 /// Persisted keyword search history for Recorded Titles (with pin/lock support).
 class TitleSearchHistoryNotifier extends Notifier<List<TitleSearchHistoryEntry>> {
   static const _key = 'torne_title_search_history';
-  static const int maxEntries = 15;
+  static const int maxEntries = 20;
   bool _dirty = false;
 
   @override
@@ -760,12 +862,152 @@ class TitleSearchHistoryNotifier extends Notifier<List<TitleSearchHistoryEntry>>
     ];
     await _persist(next);
   }
+
+  /// Removes all unlocked entries while keeping locked/pinned entries intact.
+  /// Returns the number of entries removed.
+  Future<int> clearUnlocked() async {
+    final before = state.length;
+    final kept = [for (final e in state) if (e.locked) e];
+    final removed = before - kept.length;
+    if (removed == 0) return 0;
+    _dirty = true;
+    await _persist(kept);
+    return removed;
+  }
 }
 
 final titleSearchHistoryProvider =
     NotifierProvider<TitleSearchHistoryNotifier, List<TitleSearchHistoryEntry>>(
       TitleSearchHistoryNotifier.new,
     );
+
+/// Persisted set of recorded-title keys (`host::id`) that have already been
+/// seen once on the titles list. Enables faithful first-view-only red NEW ->
+/// 2nd+ view cyan-purple NEW transitions while still unwatched (`newFlag`).
+class SeenNewTitlesNotifier extends Notifier<Set<String>> {
+  static const _key = 'torne_seen_new_titles_v1';
+  static const int _maxIds = 3000;
+  bool _loaded = false;
+  bool _dirty = false;
+
+  bool get isLoaded => _loaded;
+
+  @override
+  Set<String> build() {
+    _loaded = false;
+    _dirty = false;
+    final store = ref.watch(keyValueStoreProvider);
+    Future.microtask(() async {
+      final raw = await store.read(_key);
+      if (!ref.mounted) return;
+      _loaded = true;
+      if (_dirty || raw == null || raw.isEmpty) return;
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          final parsed = <String>{
+            for (final item in decoded)
+              if (item is String && item.isNotEmpty) item,
+          };
+          if (ref.mounted && !_dirty) {
+            state = Set.unmodifiable(parsed);
+          }
+        }
+      } catch (_) {}
+    });
+    return const <String>{};
+  }
+
+  Future<void> markSeen(Iterable<String> keys) async {
+    final toAdd = <String>[
+      for (final k in keys)
+        if (k.isNotEmpty && !state.contains(k)) k,
+    ];
+    if (toAdd.isEmpty) return;
+    _dirty = true;
+    final merged = <String>[...state, ...toAdd];
+    final trimmed = merged.length > _maxIds
+        ? merged.sublist(merged.length - _maxIds)
+        : merged;
+    state = Set.unmodifiable(trimmed.toSet());
+    await ref.read(keyValueStoreProvider).write(_key, jsonEncode(trimmed));
+  }
+}
+
+final seenNewTitlesProvider =
+    NotifierProvider<SeenNewTitlesNotifier, Set<String>>(
+      SeenNewTitlesNotifier.new,
+    );
+
+/// Persisted filter state for the t○rne-style Recorded Titles view so search
+/// keywords and filter conditions survive tab switches and restarts until reset.
+class TorneTitleFilterState {
+  const TorneTitleFilterState({
+    this.query = '',
+    this.searchTitle = true,
+    this.searchDescription = true,
+    this.channelKey,
+    this.genre,
+    this.weekday,
+    this.unwatchedOnly = false,
+    this.lockedOnly = false,
+    this.nasneHostFilter,
+  });
+
+  static const storageKey = 'torne_title_filter_prefs_v1';
+
+  final String query;
+  final bool searchTitle;
+  final bool searchDescription;
+  final String? channelKey;
+  final String? genre;
+  final int? weekday;
+  final bool unwatchedOnly;
+  final bool lockedOnly;
+  final String? nasneHostFilter;
+
+  String encodeJson() => jsonEncode(<String, Object?>{
+    'query': query,
+    'searchTitle': searchTitle,
+    'searchDescription': searchDescription,
+    'channelKey': channelKey,
+    'genre': genre,
+    'weekday': weekday,
+    'unwatchedOnly': unwatchedOnly,
+    'lockedOnly': lockedOnly,
+    'nasneHostFilter': nasneHostFilter,
+  });
+
+  static TorneTitleFilterState? tryDecodeJson(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final q = decoded['query'];
+      final st = decoded['searchTitle'];
+      final sd = decoded['searchDescription'];
+      final ch = decoded['channelKey'];
+      final gn = decoded['genre'];
+      final wd = decoded['weekday'];
+      final uw = decoded['unwatchedOnly'];
+      final lk = decoded['lockedOnly'];
+      final nh = decoded['nasneHostFilter'];
+      return TorneTitleFilterState(
+        query: q is String ? q : '',
+        searchTitle: st is bool ? st : true,
+        searchDescription: sd is bool ? sd : true,
+        channelKey: ch is String && ch.isNotEmpty ? ch : null,
+        genre: gn is String && gn.isNotEmpty ? gn : null,
+        weekday: wd is int && wd >= 1 && wd <= 7 ? wd : null,
+        unwatchedOnly: uw is bool ? uw : false,
+        lockedOnly: lk is bool ? lk : false,
+        nasneHostFilter: nh is String && nh.isNotEmpty ? nh : null,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}
 
 /// Visual style for scheduled/reserved programme tiles in the EPG grid.
 enum EpgReservedStyle { fill, border }
@@ -1099,11 +1341,58 @@ class JikkyoSettingsNotifier extends Notifier<JikkyoSettings> {
   }
 
   Future<void> setOpacity(int opacityPercent) {
-    if (!jikkyoOpacityOptions.contains(opacityPercent)) {
+    if (opacityPercent < 0 || opacityPercent > 100) {
       return Future.value();
     }
     return _update(state.copyWith(opacityPercent: opacityPercent));
   }
+
+  Future<void> setFontSizePercent(int percent) {
+    if (percent < jikkyoFontSizePercentMin ||
+        percent > jikkyoFontSizePercentMax) {
+      return Future.value();
+    }
+    return _update(state.copyWith(fontSizePercent: percent));
+  }
+
+  Future<void> setSpeedPercent(int percent) {
+    if (percent < jikkyoSpeedPercentMin || percent > jikkyoSpeedPercentMax) {
+      return Future.value();
+    }
+    return _update(state.copyWith(speedPercent: percent));
+  }
+
+  Future<void> setBaseColorValue(int value) =>
+      _update(state.copyWith(baseColorValue: 0xFF000000 | (value & 0xFFFFFF)));
+
+  Future<void> setOutlineColorValue(int value) => _update(
+    state.copyWith(outlineColorValue: 0xFF000000 | (value & 0xFFFFFF)),
+  );
+
+  Future<void> setOutlineWidthTenths(int tenths) {
+    if (tenths < jikkyoOutlineWidthAuto ||
+        tenths > jikkyoOutlineWidthTenthsMax) {
+      return Future.value();
+    }
+    return _update(state.copyWith(outlineWidthTenths: tenths));
+  }
+
+  Future<void> setMaxPerSecond(int count) {
+    if (count < 0 || count > jikkyoMaxPerSecondMax) {
+      return Future.value();
+    }
+    return _update(state.copyWith(maxPerSecond: count));
+  }
+
+  Future<void> setUsePosterSize(bool enabled) =>
+      _update(state.copyWith(usePosterSize: enabled));
+
+  Future<void> setUsePosterPosition(bool enabled) =>
+      _update(state.copyWith(usePosterPosition: enabled));
+
+  /// Resets display settings only while preserving timing, NG words,
+  /// fixed-comment filter, and channel mappings.
+  Future<void> resetDisplay() => _update(state.resetDisplay());
 
   Future<void> setTextSize(JikkyoTextSizePreset size) =>
       _update(state.copyWith(textSize: size));
@@ -1112,7 +1401,7 @@ class JikkyoSettingsNotifier extends Notifier<JikkyoSettings> {
       _update(state.copyWith(speed: speed));
 
   Future<void> setMaxConcurrent(int count) {
-    if (!jikkyoMaxConcurrentOptions.contains(count)) {
+    if (count < jikkyoMaxConcurrentMin || count > jikkyoMaxConcurrentMax) {
       return Future.value();
     }
     return _update(state.copyWith(maxConcurrentComments: count));
@@ -1695,6 +1984,7 @@ final playerMutedProvider = NotifierProvider<PlayerMutedNotifier, bool>(
 class DebugSettingsNotifier extends Notifier<DebugSettings> {
   static const _masterKey = 'debug_mode_enabled';
   static const _categoriesKey = 'debug_categories';
+  static const _knownCategoriesKey = 'debug_categories_known';
   bool _dirty = false;
 
   @override
@@ -1706,10 +1996,24 @@ class DebugSettingsNotifier extends Notifier<DebugSettings> {
       if (!ref.mounted || _dirty) return;
       final categories = await store.read(_categoriesKey);
       if (!ref.mounted || _dirty) return;
+      final knownCategories = await store.read(_knownCategoriesKey);
+      if (!ref.mounted || _dirty) return;
       state = DebugSettings(
         master: master == 'true',
-        categories: DebugSettings.decodeCategories(categories),
+        categories: DebugSettings.decodeCategories(
+          categories,
+          knownRaw: knownCategories,
+        ),
       );
+      // Persist the migration so newly added switches default on once
+      // while later explicit offs stay off across restarts.
+      if (knownCategories != DebugSettings.encodeKnownCategories()) {
+        await store.write(_categoriesKey, state.encodeCategories());
+        await store.write(
+          _knownCategoriesKey,
+          DebugSettings.encodeKnownCategories(),
+        );
+      }
     });
     return const DebugSettings();
   }
@@ -1729,9 +2033,12 @@ class DebugSettingsNotifier extends Notifier<DebugSettings> {
       next.remove(category);
     }
     state = state.copyWith(categories: next);
-    await ref
-        .read(keyValueStoreProvider)
-        .write(_categoriesKey, state.encodeCategories());
+    final store = ref.read(keyValueStoreProvider);
+    await store.write(_categoriesKey, state.encodeCategories());
+    await store.write(
+      _knownCategoriesKey,
+      DebugSettings.encodeKnownCategories(),
+    );
   }
 }
 
@@ -1819,28 +2126,143 @@ final appIconSwitcherProvider = Provider<AppIconSwitcher>((ref) {
 });
 
 /// Selected launcher icon persisted under [storageKey].
+///
+/// The recorded choice is confirmed only after the platform accepts a switch,
+/// so a rejected switch (e.g. under LiveContainer) keeps the previous choice.
+/// On Android phone/tablet, startup inspects enabled aliases and repairs any
+/// mismatch against the stored choice.
 class AppIconChoiceNotifier extends Notifier<AppIconChoice> {
   static const storageKey = 'app_icon_choice';
-  bool _dirty = false;
+
+  Future<void> _queue = Future<void>.value();
+  Object? _restoreStore;
+
+  DiagLog get _diag => ref.read(diagLogProvider);
+
+  Future<T> _enqueue<T>(Future<T> Function() operation) {
+    final result = _queue.then((_) => operation());
+    _queue = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return result;
+  }
 
   @override
   AppIconChoice build() {
-    _dirty = false;
     final store = ref.watch(keyValueStoreProvider);
-    Future.microtask(() async {
-      final raw = await store.read(storageKey);
-      if (!ref.mounted || _dirty) return;
-      state = AppIconChoice.fromId(raw);
-    });
+    if (!identical(_restoreStore, store)) {
+      _restoreStore = store;
+      unawaited(_enqueue(() => _restoreAndReconcile(store)));
+    }
     return AppIconChoice.katte;
   }
 
-  /// Persists [choice] and requests the platform switcher to apply it.
-  Future<bool> set(AppIconChoice choice) async {
-    _dirty = true;
-    state = choice;
-    await ref.read(keyValueStoreProvider).write(storageKey, choice.id);
-    return ref.read(appIconSwitcherProvider).apply(choice);
+  Future<void> _restoreAndReconcile(KeyValueStore store) async {
+    final raw = await store.read(storageKey);
+    if (!ref.mounted) return;
+    final stored = AppIconChoice.fromId(raw);
+    final switcher = ref.read(appIconSwitcherProvider);
+    if (!switcher.supportsStartupReconcile) {
+      state = stored;
+      return;
+    }
+
+    _diag(
+      DiagCategory.ui,
+      'app icon reconcile: stored=${stored.id} '
+      'raw=${raw == null ? 'absent' : 'present'}',
+    );
+    final platform = await switcher.currentState();
+    if (!ref.mounted) return;
+    if (platform == null) {
+      state = stored;
+      _diag(
+        DiagCategory.ui,
+        'app icon reconcile: platform state unknown; '
+        'keeping stored=${stored.id}',
+      );
+      return;
+    }
+
+    final enabled = platform.enabledChoices;
+    final enabledText = enabled.isEmpty
+        ? 'none'
+        : enabled.map((choice) => choice.id).join(',');
+    if (platform.isExactly(stored)) {
+      state = stored;
+      _diag(DiagCategory.ui, 'app icon reconcile: ok enabled=$enabledText');
+      return;
+    }
+
+    _diag(
+      DiagCategory.ui,
+      'app icon reconcile: mismatch enabled=$enabledText '
+      'stored=${stored.id}; repairing',
+    );
+    final repaired = await switcher.apply(stored);
+    if (!ref.mounted) return;
+    if (repaired) {
+      state = stored;
+      await store.write(storageKey, stored.id);
+      _diag(DiagCategory.ui, 'app icon reconcile: repaired to ${stored.id}');
+      return;
+    }
+
+    if (enabled.length == 1) {
+      final actual = enabled.single;
+      state = actual;
+      await store.write(storageKey, actual.id);
+      _diag(
+        DiagCategory.ui,
+        'app icon reconcile: repair failed; synced to '
+        'actual=${actual.id}',
+      );
+      return;
+    }
+
+    state = stored;
+    _diag(
+      DiagCategory.ui,
+      'app icon reconcile: repair failed with '
+      'enabled=$enabledText; keeping stored=${stored.id}',
+    );
+  }
+
+  /// Applies [choice] through the platform switcher and confirms it in state
+  /// and storage only when accepted; on failure, the previous choice remains.
+  Future<bool> set(AppIconChoice choice) {
+    return _enqueue(() async {
+      final previous = state;
+      final store = ref.read(keyValueStoreProvider);
+      final switcher = ref.read(appIconSwitcherProvider);
+      _diag(
+        DiagCategory.ui,
+        'app icon switch: start ${previous.id} -> ${choice.id} '
+        'supported=${switcher.isSupported}',
+      );
+      if (!switcher.isSupported) {
+        state = choice;
+        await store.write(storageKey, choice.id);
+        _diag(
+          DiagCategory.ui,
+          'app icon switch: recorded ${choice.id} on an unsupported platform',
+        );
+        return false;
+      }
+
+      final applied = await switcher.apply(choice);
+      if (!ref.mounted) return applied;
+      if (applied) {
+        state = choice;
+        await store.write(storageKey, choice.id);
+        _diag(DiagCategory.ui, 'app icon switch: success ${choice.id}');
+        return true;
+      }
+
+      _diag(
+        DiagCategory.ui,
+        'app icon switch: failed ${choice.id}; keeping ${previous.id}',
+      );
+      return false;
+    });
   }
 }
 
@@ -1965,6 +2387,15 @@ final tailscaleInstalledProvider = FutureProvider<bool>((ref) async {
   return helper.isTailscaleInstalled();
 });
 
+/// Whether Tailscale appears installed on Android (mobile/TV) or iOS.
+/// Used by the Settings "Tailscale を開く" tile (iOS always renders the tile
+/// because `canOpenURL` can read false under sideload hosts).
+final tailscaleAppInstalledProvider = FutureProvider<bool>((ref) async {
+  final helper = ref.watch(fireTvHelperProvider);
+  if (!helper.isAndroid && !helper.isIOS) return false;
+  return helper.isTailscaleInstalled();
+});
+
 /// Signal counter incremented when the user manually launches Tailscale from
 /// outside [TailscaleGuard] (e.g. the rail icon button), so returning to the app
 /// waits for nasne reachability and resets stale connections.
@@ -2077,7 +2508,11 @@ DeviceServices assembleDeviceServices(
   return DeviceServices(
     deviceInfo: WebApiDeviceInfoService(plain),
     settings: WebApiSettingsService(authed),
-    schedules: SoapScheduleService(soap: soap, controlUrl: xsrs),
+    schedules: SoapScheduleService(
+      soap: soap,
+      controlUrl: xsrs,
+      diagLog: diagLog,
+    ),
     titles: SoapTitleCatalogService(
       soap: soap,
       xsrsControlUrl: xsrs,
@@ -2115,3 +2550,131 @@ final deviceServicesProvider = Provider.family<DeviceServices, RegisteredNasne>(
     diagLog: ref.watch(diagLogProvider),
   ),
 );
+
+/// Per-device remembered recording destination ('HDD' / 'USBHDD') (plan 191).
+class RecordDestinationMemoryNotifier extends Notifier<Map<String, String>> {
+  static const _key = 'record_destinations';
+  bool _dirty = false;
+
+  @override
+  Map<String, String> build() {
+    _dirty = false;
+    final store = ref.watch(keyValueStoreProvider);
+    Future.microtask(() async {
+      final raw = await store.read(_key);
+      if (!ref.mounted || _dirty) return;
+      final restored = parseRecordDestinationMemory(raw);
+      if (restored.isNotEmpty) state = restored;
+    });
+    return const {};
+  }
+
+  Future<void> remember(RegisteredNasne reg, String destinationId) async {
+    if (!isRecordDestinationId(destinationId)) return;
+    final key = nasneDisplayNameKey(reg);
+    if (state[key] == destinationId) return;
+    final next = {...state, key: destinationId};
+    _dirty = true;
+    state = Map.unmodifiable(next);
+    await ref
+        .read(keyValueStoreProvider)
+        .write(_key, encodeRecordDestinationMemory(next));
+  }
+}
+
+final recordDestinationMemoryProvider =
+    NotifierProvider<RecordDestinationMemoryNotifier, Map<String, String>>(
+      RecordDestinationMemoryNotifier.new,
+    );
+
+/// State of おまかせ録画 rules; preserves corrupt stored values until explicit save.
+class AutoRecordRulesState {
+  const AutoRecordRulesState({required this.rules, this.corrupt = false});
+
+  final List<AutoRecordRule> rules;
+  final bool corrupt;
+}
+
+class AutoRecordRulesNotifier extends Notifier<AutoRecordRulesState> {
+  static const _key = 'auto_record_rules';
+  bool _dirty = false;
+
+  @override
+  AutoRecordRulesState build() {
+    _dirty = false;
+    final store = ref.watch(keyValueStoreProvider);
+    Future.microtask(() async {
+      final raw = await store.read(_key);
+      if (!ref.mounted || _dirty) return;
+      final parsed = tryParseAutoRecordRules(raw);
+      if (parsed == null) {
+        state = const AutoRecordRulesState(rules: [], corrupt: true);
+      } else if (parsed.isNotEmpty) {
+        state = AutoRecordRulesState(rules: parsed);
+      }
+    });
+    return const AutoRecordRulesState(rules: []);
+  }
+
+  Future<void> save(List<AutoRecordRule> rules) async {
+    _dirty = true;
+    state = AutoRecordRulesState(rules: List.unmodifiable(rules));
+    await ref
+        .read(keyValueStoreProvider)
+        .write(_key, encodeAutoRecordRules(rules));
+    ref.read(diagLogProvider)(
+      DiagCategory.autoRecord,
+      'rules saved: count=${rules.length}',
+    );
+  }
+}
+
+final autoRecordRulesProvider =
+    NotifierProvider<AutoRecordRulesNotifier, AutoRecordRulesState>(
+      AutoRecordRulesNotifier.new,
+    );
+
+/// Persisted consumed-once map (ruleId -> eventKey) for おまかせ録画.
+class AutoRecordConsumedNotifier extends Notifier<Map<String, String>> {
+  static const _key = 'auto_record_consumed_once';
+  bool _dirty = false;
+
+  @override
+  Map<String, String> build() {
+    _dirty = false;
+    final store = ref.watch(keyValueStoreProvider);
+    Future.microtask(() async {
+      final raw = await store.read(_key);
+      if (!ref.mounted || _dirty) return;
+      final restored = parseAutoRecordConsumed(raw);
+      if (restored.isNotEmpty) state = restored;
+    });
+    return const {};
+  }
+
+  Future<void> replaceAll(Map<String, String> consumed) async {
+    _dirty = true;
+    state = Map.unmodifiable(consumed);
+    await ref
+        .read(keyValueStoreProvider)
+        .write(_key, encodeAutoRecordConsumed(consumed));
+  }
+}
+
+final autoRecordConsumedProvider =
+    NotifierProvider<AutoRecordConsumedNotifier, Map<String, String>>(
+      AutoRecordConsumedNotifier.new,
+    );
+
+/// Session-only last result of an おまかせ録画 check run.
+class AutoRecordLastResultNotifier extends Notifier<AutoRecordRunResult?> {
+  @override
+  AutoRecordRunResult? build() => null;
+
+  void set(AutoRecordRunResult result) => state = result;
+}
+
+final autoRecordLastResultProvider =
+    NotifierProvider<AutoRecordLastResultNotifier, AutoRecordRunResult?>(
+      AutoRecordLastResultNotifier.new,
+    );

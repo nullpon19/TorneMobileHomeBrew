@@ -37,6 +37,18 @@ enum DiagCategory {
 
   /// UI-level events (e.g. a playback failure shown to the user).
   ui,
+
+  /// Recording reservation creates, retries and fault diagnostics.
+  reservation,
+
+  /// Tailscale app launch and reachability diagnostics.
+  tailscale,
+
+  /// Auto-record (おまかせ録画) rule checks and allocations.
+  autoRecord,
+
+  /// Seek-bar thumbnail preview: position map load and frame fetches.
+  seekPreview,
 }
 
 /// A category-filtered diagnostics sink handle.

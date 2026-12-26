@@ -20,23 +20,27 @@ import '../app/providers.dart';
 import '../app/state.dart';
 import '../core/core.dart';
 
-enum _TailscaleDialogAction { dismiss, retry, openTailscale }
+enum _TailscaleDialogAction { dismiss, retry, openTailscale, autoRecovered }
 
 class TailscaleGuard extends ConsumerStatefulWidget {
   const TailscaleGuard({
     super.key,
     required this.child,
     this.probeTimeout = const Duration(milliseconds: 900),
+    this.postVpnProbeTimeout = const Duration(milliseconds: 2500),
     this.pollInterval = const Duration(milliseconds: 300),
-    this.autoConnectMaxWait = const Duration(milliseconds: 6500),
-    this.postVpnReachableMaxWait = const Duration(seconds: 12),
+    this.autoConnectMaxWait = const Duration(seconds: 14),
+    this.postVpnReachableMaxWait = const Duration(seconds: 15),
+    this.dialogAutoRecoverInterval = const Duration(milliseconds: 1200),
   });
 
   final Widget child;
   final Duration probeTimeout;
+  final Duration postVpnProbeTimeout;
   final Duration pollInterval;
   final Duration autoConnectMaxWait;
   final Duration postVpnReachableMaxWait;
+  final Duration dialogAutoRecoverInterval;
 
   @override
   ConsumerState<TailscaleGuard> createState() => _TailscaleGuardState();
@@ -142,9 +146,12 @@ class _TailscaleGuardState extends ConsumerState<TailscaleGuard>
     FireTvHelper helper,
     List<String> hosts, {
     required Duration maxWait,
+    Duration? probeTimeoutOverride,
     bool ignoreDismissed = false,
   }) async {
     final wallClock = Stopwatch()..start();
+    final effectiveProbeTimeout =
+        probeTimeoutOverride ?? widget.postVpnProbeTimeout;
     final steps = widget.pollInterval > Duration.zero
         ? (maxWait.inMilliseconds / widget.pollInterval.inMilliseconds)
             .ceil()
@@ -154,8 +161,9 @@ class _TailscaleGuardState extends ConsumerState<TailscaleGuard>
       if (!mounted || (!ignoreDismissed && _dismissedForSession)) return false;
       final remaining = maxWait - wallClock.elapsed;
       if (remaining <= Duration.zero) return false;
-      final stepTimeout =
-          remaining < widget.probeTimeout ? remaining : widget.probeTimeout;
+      final stepTimeout = remaining < effectiveProbeTimeout
+          ? remaining
+          : effectiveProbeTimeout;
       if (await helper.isAnyNasneReachable(hosts, timeout: stepTimeout)) {
         return true;
       }
@@ -272,7 +280,7 @@ class _TailscaleGuardState extends ConsumerState<TailscaleGuard>
             ? (widget.autoConnectMaxWait.inMilliseconds /
                     widget.pollInterval.inMilliseconds)
                 .ceil()
-                .clamp(1, 40)
+                .clamp(1, 100)
             : 1;
         for (var i = 0; i < steps; i++) {
           final remainingDelay = widget.autoConnectMaxWait - connectClock.elapsed;
@@ -285,22 +293,8 @@ class _TailscaleGuardState extends ConsumerState<TailscaleGuard>
             _releaseGate();
             return;
           }
-          final probeBudget = widget.autoConnectMaxWait - connectClock.elapsed;
-          final stepTimeout = probeBudget > Duration.zero &&
-                  probeBudget < widget.probeTimeout
-              ? probeBudget
-              : widget.probeTimeout;
-          if (await helper.isAnyNasneReachable(
-            hosts,
-            timeout: stepTimeout,
-          )) {
-            _waitingForTailscaleReturn = false;
-            _lastReachable = true;
-            _releaseGate(markReachable: true);
-            resetNetworkAndInvalidateDevices(ref, regs);
-            _showSnack('Tailscale に接続しました');
-            return;
-          }
+          // Check lightweight VPN state first so we don't burn the connect
+          // budget on repeated 900ms pre-VPN TCP timeouts.
           if (await helper.isVpnActive()) {
             _updateGateStatus('Tailscale 接続済み — nasne の応答を待機中…');
             final becameReachable = await _pollUntilReachable(
@@ -320,6 +314,25 @@ class _TailscaleGuardState extends ConsumerState<TailscaleGuard>
               _releaseGate();
             }
             return;
+          }
+          // Periodically check direct reachability in case LAN came back without VPN.
+          if (i % 4 == 3) {
+            final probeBudget = widget.autoConnectMaxWait - connectClock.elapsed;
+            final stepTimeout = probeBudget > Duration.zero &&
+                    probeBudget < widget.probeTimeout
+                ? probeBudget
+                : widget.probeTimeout;
+            if (await helper.isAnyNasneReachable(
+              hosts,
+              timeout: stepTimeout,
+            )) {
+              _waitingForTailscaleReturn = false;
+              _lastReachable = true;
+              _releaseGate(markReachable: true);
+              resetNetworkAndInvalidateDevices(ref, regs);
+              _showSnack('Tailscale に接続しました');
+              return;
+            }
           }
         }
       }
@@ -349,43 +362,87 @@ class _TailscaleGuardState extends ConsumerState<TailscaleGuard>
       setState(() => _showGateActions = false);
     }
     final primaryReg = regs.first;
+    final hosts = [for (final r in regs) r.host];
     _TailscaleDialogAction? action;
+    Timer? autoRecoverTimer;
+    var probingRecover = false;
+    BuildContext? activeDialogContext;
     try {
+      if (widget.dialogAutoRecoverInterval > Duration.zero) {
+        autoRecoverTimer = Timer.periodic(
+          widget.dialogAutoRecoverInterval,
+          (_) {
+            if (probingRecover || !_dialogOpen || !mounted) return;
+            probingRecover = true;
+            unawaited(() async {
+              try {
+                final vpnUp = await helper.isVpnActive();
+                final reachable =
+                    vpnUp ||
+                    await helper.isAnyNasneReachable(
+                      hosts,
+                      timeout: widget.probeTimeout,
+                    );
+                final ctx = activeDialogContext;
+                if (reachable &&
+                    _dialogOpen &&
+                    mounted &&
+                    ctx != null &&
+                    ctx.mounted) {
+                  Navigator.of(ctx).pop(_TailscaleDialogAction.autoRecovered);
+                }
+              } finally {
+                probingRecover = false;
+              }
+            }());
+          },
+        );
+      }
       action = await showDialog<_TailscaleDialogAction>(
         context: context,
-        builder: (dialogContext) => AlertDialog(
-          title: const Text('Tailscale が起動していません'),
-          content: Text(
-            'nasne (${primaryReg.host}) に接続できませんでした。\n'
-            '外出先から利用する場合は Tailscale を起動して VPN をオンにしてください'
-            '（戻ると自動で再確認します）。',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () =>
-                  Navigator.of(dialogContext).pop(_TailscaleDialogAction.dismiss),
-              child: const Text('このまま使う'),
+        builder: (dialogContext) {
+          activeDialogContext = dialogContext;
+          return AlertDialog(
+            title: const Text('Tailscale が起動していません'),
+            content: Text(
+              'nasne (${primaryReg.host}) に接続できませんでした。\n'
+              '外出先から利用する場合は Tailscale を起動して VPN をオンにしてください'
+              '（戻ると自動で再確認します）。',
             ),
-            OutlinedButton(
-              onPressed: () =>
-                  Navigator.of(dialogContext).pop(_TailscaleDialogAction.retry),
-              child: const Text('再確認'),
-            ),
-            FilledButton(
-              autofocus: true,
-              onPressed: () => Navigator.of(dialogContext).pop(
-                _TailscaleDialogAction.openTailscale,
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(
+                  dialogContext,
+                ).pop(_TailscaleDialogAction.dismiss),
+                child: const Text('このまま使う'),
               ),
-              child: const Text('Tailscale を開く'),
-            ),
-          ],
-        ),
+              OutlinedButton(
+                onPressed: () => Navigator.of(
+                  dialogContext,
+                ).pop(_TailscaleDialogAction.retry),
+                child: const Text('再確認'),
+              ),
+              FilledButton(
+                autofocus: true,
+                onPressed: () => Navigator.of(
+                  dialogContext,
+                ).pop(_TailscaleDialogAction.openTailscale),
+                child: const Text('Tailscale を開く'),
+              ),
+            ],
+          );
+        },
       );
     } finally {
+      autoRecoverTimer?.cancel();
+      activeDialogContext = null;
       _dialogOpen = false;
     }
     if (!mounted) return;
     switch (action) {
+      case _TailscaleDialogAction.autoRecovered:
+        _dismissedForSession = false;
+        unawaited(_checkReachability(regs, force: true, fromReturn: true));
       case _TailscaleDialogAction.retry:
         _dismissedForSession = false;
         unawaited(_checkReachability(regs, force: true));

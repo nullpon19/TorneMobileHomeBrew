@@ -25,6 +25,7 @@ class Channel {
     this.tp,
     this.remoteControlKeyId,
     this.contract = false,
+    this.freeCaMode = false,
   });
 
   /// WebAPI numeric broadcasting type (terrestrial = 2, measured).
@@ -45,6 +46,7 @@ class Channel {
   final String? tp;
   final int? remoteControlKeyId;
   final bool contract;
+  final bool freeCaMode;
 
   /// The xsrs notation of the service id (`0x%04x`, plan 11.7).
   String get serviceIdHex =>
@@ -70,6 +72,7 @@ class Channel {
       tp: optString(json, 'tp'),
       remoteControlKeyId: optInt(json, 'remoteControlKeyId'),
       contract: flag(json, 'contract'),
+      freeCaMode: flag(json, 'freeCAMode'),
     );
   }
 }

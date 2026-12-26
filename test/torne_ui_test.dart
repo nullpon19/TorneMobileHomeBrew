@@ -192,10 +192,22 @@ class _FakeTitles implements TitleCatalogService {
   }) async {}
 
   @override
+  Future<void> setTitleNewFlag(
+    RecordedTitle title, {
+    required bool isNew,
+  }) async {}
+
+  @override
   Future<Uint8List?> fetchThumbnail(String id) async {
     final b = thumbnails[id];
     return b == null ? null : Uint8List.fromList(b);
   }
+
+  @override
+  Future<List<Duration>> fetchThumbnailMap(String id) async => const [];
+
+  @override
+  Future<Uint8List?> fetchThumbnailEntry(String id, int entry) async => null;
 
   @override
   Future<void> setResumePosition(String id, Duration position) async {}
@@ -798,8 +810,19 @@ void main() {
         findsOneWidget,
       );
 
-      // Reset filter via gold tab so the item reappears, then long-press to open single drawer.
+      // Tapping the gold filter tab opens the filter modal (matching HTML spec),
+      // where tapping '設定をリセット' clears filters and restores the item.
       await tester.tap(filterTab);
+      await tester.pumpAndSettle();
+      expect(find.text('検索条件設定'), findsOneWidget);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(TorneDoubleRimDialog),
+          matching: find.text('設定をリセット'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(TorneCloseFab));
       await tester.pumpAndSettle();
 
       await tester.longPress(find.text('テスト録画アイテム'));
@@ -809,6 +832,81 @@ void main() {
       expect(find.text('再生する'), findsOneWidget);
       expect(find.text('削除する'), findsOneWidget);
       expect(find.text('複数選択して一括削除…'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    '5b. torne TitlesScreen Enter-only search, 4-section history dropdown, lock pinning & persistence',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final kv = InMemoryKeyValueStore();
+      await kv.write(AppUiStyleNotifier.storageKey, 'true');
+
+      final t1 = RecordedTitle(
+        id: 'search-t1',
+        title: 'アニメ特集スペシャル',
+        channelName: 'ＮＨＫ総合１',
+        scheduledStart: DateTime.utc(2026, 12, 1, 10, 0),
+        scheduledDurationSeconds: 1800,
+      );
+      final t2 = RecordedTitle(
+        id: 'search-t2',
+        title: 'スポーツニュース',
+        channelName: 'ＮＨＫ総合１',
+        scheduledStart: DateTime.utc(2026, 12, 2, 10, 0),
+        scheduledDurationSeconds: 1800,
+      );
+
+      await tester.pumpWidget(
+        _buildShellApp(kv: kv, uiMode: UiControlMode.touch, titles: [t1, t2]),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('録画済み'));
+      await tester.pumpAndSettle();
+
+      // Typing does NOT filter before pressing Enter.
+      await tester.enterText(find.byType(TextField), 'アニメ');
+      await tester.pump();
+      expect(find.text('スポーツニュース'), findsOneWidget);
+
+      // Pressing Enter commits the query and adds it to history.
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pumpAndSettle();
+      expect(find.text('スポーツニュース'), findsNothing);
+      expect(find.textContaining('アニメ'), findsWidgets);
+
+      // Add a second search word then open [▼] history dropdown.
+      await tester.enterText(find.byType(TextField), 'スポーツ');
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey('torne_search_history_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('(指定なし)'), findsOneWidget);
+      expect(find.text('履歴を削除'), findsOneWidget);
+
+      // Protect 'アニメ' in-place (dropdown stays open), then clear unlocked.
+      final lockTooltips = find.byTooltip('履歴を保護（一括削除の対象外）');
+      expect(lockTooltips, findsNWidgets(2));
+      await tester.tap(lockTooltips.last);
+      await tester.pumpAndSettle();
+      expect(find.text('履歴を削除'), findsOneWidget);
+
+      await tester.tap(find.text('履歴を削除'));
+      await tester.pumpAndSettle();
+      // Locked entry stays, unlocked entry is gone, dropdown remains open.
+      expect(find.text('アニメ'), findsOneWidget);
+      expect(find.text('(指定なし)'), findsOneWidget);
+
+      // Selecting '(指定なし)' clears query after 130ms transition.
+      await tester.tap(find.text('(指定なし)'));
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pumpAndSettle();
+      expect(find.text('アニメ特集スペシャル'), findsOneWidget);
+      expect(find.text('スポーツニュース'), findsOneWidget);
     },
   );
 
@@ -1009,13 +1107,13 @@ void main() {
         await tester.pump(const Duration(milliseconds: 200));
 
         tester
-            .widget<InkWell>(
+            .widget<Focus>(
               find
                   .descendant(
                     of: find.byKey(
                       ValueKey('${ch.serviceId}-${ev.eventId}-${ev.start}'),
                     ),
-                    matching: find.byType(InkWell),
+                    matching: find.byType(Focus),
                   )
                   .first,
             )
@@ -1106,6 +1204,36 @@ void main() {
 
         final cardFinder = find.byType(TorneRemoteCardFocus);
         expect(cardFinder, findsWidgets);
+
+        // Search hit card omits left color bar & minute box, bolds date/time,
+        // and keeps parenthesised duration non-bold.
+        final timeRichFinder = find.descendant(
+          of: cardFinder.first,
+          matching: find.byWidgetPredicate(
+            (w) =>
+                w is Text &&
+                w.textSpan is TextSpan &&
+                (w.textSpan as TextSpan).toPlainText().contains('(00時間45分)'),
+          ),
+        );
+        expect(timeRichFinder, findsOneWidget);
+        final timeText = tester.widget<Text>(timeRichFinder);
+        final timeSpan = timeText.textSpan! as TextSpan;
+        final children = timeSpan.children!;
+        expect(
+          (children[0] as TextSpan).style?.fontWeight,
+          FontWeight.w700,
+        );
+        expect(
+          (children[1] as TextSpan).toPlainText(),
+          contains('(00時間45分)'),
+        );
+        expect(
+          (children[1] as TextSpan).style?.fontWeight,
+          isNot(FontWeight.w700),
+        );
+        expect(timeText.style?.fontWeight, FontWeight.w400);
+
         Focus.of(
           tester.element(
             find
@@ -1448,7 +1576,7 @@ void main() {
             ),
           ),
         );
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 220));
         expect(find.byType(TorneEpgRainbowFocusBox), findsOneWidget);
 
         await tester.tap(find.text('タップ'));
@@ -1458,7 +1586,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 350));
 
         await tester.tap(find.byType(TorneSquareCheck));
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 220));
         expect(checked, isTrue);
         expect(tester.takeException(), isNull);
       },
@@ -1540,11 +1668,11 @@ void main() {
           ),
           findsOneWidget,
         );
-        await tester.tap(find.text('全 2 本'));
+        await tester.tap(find.text('全2本'));
         await tester.pumpAndSettle();
         expect(find.textContaining('連続アニメ #1'), findsOneWidget);
 
-        await tester.tap(find.text('全 2 本'));
+        await tester.tap(find.text('全2本'));
         await tester.pumpAndSettle();
         expect(find.textContaining('連続アニメ #1'), findsNothing);
 
@@ -1562,6 +1690,1332 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('10. Phase 4-7 spec & Fire TV remote focus regressions', () {
+    testWidgets(
+      '10a. Folder children align left-edge with single cards in circle mode',
+      (tester) async {
+        addTearDown(() => setAppTorneTypography(false));
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final kv = InMemoryKeyValueStore();
+        await kv.write(AppUiStyleNotifier.storageKey, 'true');
+
+        final titles = [
+          RecordedTitle(
+            id: 'a1',
+            title: 'シリーズ番組 #1',
+            scheduledStart: DateTime.parse('2026-12-01T20:00:00+09:00'),
+            scheduledDurationSeconds: 1800,
+            channelName: 'テスト局',
+          ),
+          RecordedTitle(
+            id: 'a2',
+            title: 'シリーズ番組 #2',
+            scheduledStart: DateTime.parse('2026-12-02T20:00:00+09:00'),
+            scheduledDurationSeconds: 1800,
+            channelName: 'テスト局',
+          ),
+          RecordedTitle(
+            id: 'solo1',
+            title: '単独スペシャル番組',
+            scheduledStart: DateTime.parse('2026-12-05T21:00:00+09:00'),
+            scheduledDurationSeconds: 3600,
+            channelName: 'テスト局',
+          ),
+        ];
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              registrationStoreProvider.overrideWithValue(
+                InMemoryRegistrationStore(const [_testReg]),
+              ),
+              keyValueStoreProvider.overrideWithValue(kv),
+              uiControlModeProvider.overrideWithValue(UiControlMode.touch),
+              deviceServicesProvider.overrideWith(
+                (ref, r) => DeviceServices(
+                  deviceInfo: _FakeDeviceInfo(),
+                  settings: _FakeSettings(),
+                  schedules: _FakeSchedules(),
+                  titles: _FakeTitles(titles),
+                  metadata: _FakeMetadata(),
+                  live: _FakeLiveCatalog(),
+                  playback: const UnsupportedPlaybackEngine(),
+                ),
+              ),
+              channelsProvider.overrideWith((ref, r) async => const []),
+              bsChannelsProvider.overrideWith((ref, r) async => const []),
+              csChannelsProvider.overrideWith((ref, r) async => const []),
+              channelLogosProvider.overrideWith((ref, r) async => const {}),
+              bsChannelLogosProvider.overrideWith((ref, r) async => const {}),
+              csChannelLogosProvider.overrideWith((ref, r) async => const {}),
+            ],
+            child: const MaterialApp(home: TitlesScreen()),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Expand folder so child cards are laid out.
+        await tester.tap(find.text('全2本'));
+        await tester.pumpAndSettle();
+
+        final cards = find.byType(TorneSingleTitleCard);
+        expect(cards, findsNWidgets(3));
+        final firstCardLeft = tester.getTopLeft(cards.at(0)).dx;
+        final secondCardLeft = tester.getTopLeft(cards.at(1)).dx;
+        final thirdCardLeft = tester.getTopLeft(cards.at(2)).dx;
+        expect(secondCardLeft, closeTo(firstCardLeft, 0.5));
+        expect(thirdCardLeft, closeTo(firstCardLeft, 0.5));
+      },
+    );
+
+    testWidgets(
+      '10b. Fire TV filter modal checkboxes are focusable and toggle via Select key',
+      (tester) async {
+        addTearDown(() => setAppTorneTypography(false));
+        tester.view.physicalSize = const Size(1280, 720);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final kv = InMemoryKeyValueStore();
+        await kv.write(AppUiStyleNotifier.storageKey, 'true');
+
+        final titles = [
+          RecordedTitle(
+            id: 'u1',
+            title: '未視聴アニメ',
+            newFlag: true,
+            scheduledStart: DateTime.parse('2026-12-05T21:00:00+09:00'),
+            scheduledDurationSeconds: 1800,
+            channelName: 'テスト局',
+          ),
+          RecordedTitle(
+            id: 'w1',
+            title: '視聴済みニュース',
+            newFlag: false,
+            scheduledStart: DateTime.parse('2026-12-04T21:00:00+09:00'),
+            scheduledDurationSeconds: 1800,
+            channelName: 'テスト局',
+          ),
+        ];
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              registrationStoreProvider.overrideWithValue(
+                InMemoryRegistrationStore(const [_testReg]),
+              ),
+              keyValueStoreProvider.overrideWithValue(kv),
+              uiControlModeProvider.overrideWithValue(UiControlMode.tv),
+              deviceServicesProvider.overrideWith(
+                (ref, r) => DeviceServices(
+                  deviceInfo: _FakeDeviceInfo(),
+                  settings: _FakeSettings(),
+                  schedules: _FakeSchedules(),
+                  titles: _FakeTitles(titles),
+                  metadata: _FakeMetadata(),
+                  live: _FakeLiveCatalog(),
+                  playback: const UnsupportedPlaybackEngine(),
+                ),
+              ),
+              channelsProvider.overrideWith((ref, r) async => const []),
+              bsChannelsProvider.overrideWith((ref, r) async => const []),
+              csChannelsProvider.overrideWith((ref, r) async => const []),
+              channelLogosProvider.overrideWith((ref, r) async => const {}),
+              bsChannelLogosProvider.overrideWith((ref, r) async => const {}),
+              csChannelLogosProvider.overrideWith((ref, r) async => const {}),
+            ],
+            child: const MaterialApp(home: TitlesScreen()),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Open 検索条件設定 via the [...] button.
+        await tester.tap(find.byTooltip('検索条件設定'));
+        await tester.pumpAndSettle();
+        expect(find.text('検索条件設定'), findsOneWidget);
+
+        // Focus the 新着/未視聴のビデオのみ checkbox row and toggle it with Select key.
+        final unwatchedRow = find.ancestor(
+          of: find.text('新着/未視聴のビデオのみ'),
+          matching: find.byType(FocusableActionDetector),
+        );
+        expect(unwatchedRow, findsOneWidget);
+        Focus.of(
+          tester.element(
+            find.descendant(
+              of: unwatchedRow,
+              matching: find.byType(GestureDetector),
+            ),
+          ),
+        ).requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        await tester.pumpAndSettle();
+
+        // Close modal -> only 未視聴アニメ remains visible.
+        await tester.tap(find.byType(TorneCloseFab));
+        await tester.pumpAndSettle();
+        expect(find.text('未視聴アニメ'), findsOneWidget);
+        expect(find.text('視聴済みニュース'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      '10c. EPG Fire TV Menu key opens drawer and one-tap reserve shows completion dialog',
+      (tester) async {
+        addTearDown(() => setAppTorneTypography(false));
+        tester.view.physicalSize = const Size(1280, 720);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final kv = InMemoryKeyValueStore();
+        await kv.write(AppUiStyleNotifier.storageKey, 'true');
+
+        final now = DateTime.now().toUtc();
+        final guide = EpgGuide(
+          broadcastingType: terrestrialBroadcastingType,
+          services: [
+            EpgServiceGuide(
+              channel: const Channel(
+                broadcastingType: terrestrialBroadcastingType,
+                networkId: 0x7FE0,
+                transportStreamId: 0x7FE0,
+                serviceId: 1024,
+                serviceType: 1,
+                serviceName: 'テスト局',
+                channelNumber: 11,
+              ),
+              events: [
+                EpgEvent(
+                  eventId: 777,
+                  start: now.add(const Duration(hours: 1)),
+                  duration: const Duration(minutes: 45),
+                  title: '未来の特番テスト',
+                ),
+              ],
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              registrationStoreProvider.overrideWithValue(
+                InMemoryRegistrationStore(const [_testReg]),
+              ),
+              keyValueStoreProvider.overrideWithValue(kv),
+              uiControlModeProvider.overrideWithValue(UiControlMode.tv),
+              epgGuideProvider.overrideWith((ref, r) async => guide),
+              channelLogosProvider.overrideWith((ref, r) async => const {}),
+              csChannelsProvider.overrideWith((ref, r) async => const []),
+              schedulesProvider.overrideWith((ref, r) async => const []),
+              deviceServicesProvider.overrideWith(
+                (ref, r) => DeviceServices(
+                  deviceInfo: _FakeDeviceInfo(),
+                  settings: _FakeSettings(),
+                  schedules: _FakeSchedules(),
+                  titles: _FakeTitles(const []),
+                  metadata: _FakeMetadata(),
+                  live: _FakeLiveCatalog(),
+                  playback: const UnsupportedPlaybackEngine(),
+                ),
+              ),
+            ],
+            child: const MaterialApp(home: EpgScreen()),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // Focus the EPG tile and press Fire TV Menu (contextMenu) key.
+        final tileFocus = find
+            .ancestor(
+              of: find.text('未来の特番テスト'),
+              matching: find.byType(Focus),
+            )
+            .first;
+        tester.widget<Focus>(tileFocus).focusNode!.requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.contextMenu);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+
+        expect(find.text('番組情報を見る'), findsOneWidget);
+        expect(find.text('選局する'), findsOneWidget);
+        expect(find.text('録画予約する'), findsOneWidget);
+
+        // One-tap instant reserve from right drawer -> sky-blue completion dialog.
+        await tester.tap(find.text('録画予約する'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('録画予約の完了'), findsOneWidget);
+        expect(find.text('以下の番組を録画予約しました。'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      '10d. EPG reserve modal shows 内蔵HDD/外付けHDD + per-drive free GB + focusable 優先録画, and detail shows 選局する',
+      (tester) async {
+        addTearDown(() => setAppTorneTypography(false));
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final kv = InMemoryKeyValueStore();
+        await kv.write(AppUiStyleNotifier.storageKey, 'true');
+
+        final now = DateTime.now().toUtc();
+        final guide = EpgGuide(
+          broadcastingType: terrestrialBroadcastingType,
+          services: [
+            EpgServiceGuide(
+              channel: const Channel(
+                broadcastingType: terrestrialBroadcastingType,
+                networkId: 0x7FE0,
+                transportStreamId: 0x7FE0,
+                serviceId: 1024,
+                serviceType: 1,
+                serviceName: 'テスト局',
+                channelNumber: 11,
+              ),
+              events: [
+                EpgEvent(
+                  eventId: 888,
+                  start: now.add(const Duration(hours: 1)),
+                  duration: const Duration(minutes: 60),
+                  title: 'ドライブ容量検証番組',
+                  genreLevel1: 3,
+                ),
+              ],
+            ),
+          ],
+        );
+
+        const gb = 1024 * 1024 * 1024;
+        final hddDetails = [
+          const HddDetail(
+            HddEntry(id: 0, internal: true, mounted: true, registered: true),
+            HddInfo(
+              id: 0,
+              internal: true,
+              format: 'xfs',
+              name: '内蔵HDD',
+              usedBytes: 100 * gb,
+              freeBytes: 120 * gb,
+              totalBytes: 220 * gb,
+            ),
+          ),
+          const HddDetail(
+            HddEntry(id: 1, internal: false, mounted: true, registered: true),
+            HddInfo(
+              id: 1,
+              internal: false,
+              format: 'xfs',
+              name: 'USB外付け',
+              usedBytes: 50 * gb,
+              freeBytes: 350 * gb,
+              totalBytes: 400 * gb,
+            ),
+          ),
+        ];
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              registrationStoreProvider.overrideWithValue(
+                InMemoryRegistrationStore(const [_testReg]),
+              ),
+              keyValueStoreProvider.overrideWithValue(kv),
+              uiControlModeProvider.overrideWithValue(UiControlMode.touch),
+              epgGuideProvider.overrideWith((ref, r) async => guide),
+              channelLogosProvider.overrideWith((ref, r) async => const {}),
+              csChannelsProvider.overrideWith((ref, r) async => const []),
+              schedulesProvider.overrideWith((ref, r) async => const []),
+              hddDetailsProvider.overrideWith((ref, r) async => hddDetails),
+              deviceServicesProvider.overrideWith(
+                (ref, r) => DeviceServices(
+                  deviceInfo: _FakeDeviceInfo(),
+                  settings: _FakeSettings(),
+                  schedules: _FakeSchedules(),
+                  titles: _FakeTitles(const []),
+                  metadata: _FakeMetadata(),
+                  live: _FakeLiveCatalog(),
+                  playback: const UnsupportedPlaybackEngine(),
+                ),
+              ),
+            ],
+            child: const MaterialApp(home: EpgScreen()),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // Tap event -> opens Reservation Card modal.
+        await tester.tap(find.text('ドライブ容量検証番組'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+
+        // Drive button must show 内蔵HDD (not nasne name) and internal drive free 120.0GB.
+        expect(find.text('内蔵HDD'), findsOneWidget);
+        expect(find.textContaining('120.0GB'), findsOneWidget);
+
+        // Switch to 外付けHDD -> free capacity updates to 350.0GB.
+        await tester.tap(find.text('内蔵HDD'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.tap(find.text('外付けHDD'));
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.text('外付けHDD'), findsOneWidget);
+        expect(find.textContaining('350.0GB'), findsOneWidget);
+
+        // Priority checkbox is focusable & toggles on Select key.
+        final prioFinder = find.byKey(
+          const ValueKey('torne_reserve_priority_checkbox'),
+        );
+        expect(prioFinder, findsOneWidget);
+        Focus.of(tester.element(prioFinder)).requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        // Tap ring must anchor strictly to the 28x28 square checkbox (28+24 = 52x52),
+        // never stretching horizontally over the 優先録画 text label.
+        expect(
+          find.byWidgetPredicate(
+            (w) =>
+                w is Positioned &&
+                w.width != null &&
+                w.height != null &&
+                (w.width! - 52.0).abs() < 0.5 &&
+                (w.height! - 52.0).abs() < 0.5,
+          ),
+          findsOneWidget,
+        );
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // Close reserve card, open right drawer -> 番組情報を見る -> verify 選局する & no 試聴.
+        await tester.tap(find.byType(TorneCloseFab));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.longPress(find.text('ドライブ容量検証番組'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.tap(find.text('番組情報を見る'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text('選局する'), findsOneWidget);
+        expect(find.text('録画予約する'), findsOneWidget);
+        expect(find.text('試聴'), findsNothing);
+      },
+    );
+  });
+
+  group('11. v1.5.0+125 real-device fixes', () {
+    testWidgets(
+      '11a. Copy/status icons share identical right X whether NEW badge is present or absent',
+      (tester) async {
+        addTearDown(() => setAppTorneTypography(false));
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final kv = InMemoryKeyValueStore();
+        await kv.write(AppUiStyleNotifier.storageKey, 'true');
+
+        final titles = [
+          RecordedTitle(
+            id: 'new_item',
+            title: '新着あり番組',
+            newFlag: true,
+            copyCountRemaining: 9,
+            scheduledStart: DateTime.parse('2026-12-06T20:00:00+09:00'),
+            scheduledDurationSeconds: 1800,
+            channelName: 'テスト局',
+          ),
+          RecordedTitle(
+            id: 'old_item',
+            title: '新着なし番組',
+            newFlag: false,
+            copyCountRemaining: 9,
+            scheduledStart: DateTime.parse('2026-12-05T20:00:00+09:00'),
+            scheduledDurationSeconds: 1800,
+            channelName: 'テスト局',
+          ),
+        ];
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              registrationStoreProvider.overrideWithValue(
+                InMemoryRegistrationStore(const [_testReg]),
+              ),
+              keyValueStoreProvider.overrideWithValue(kv),
+              uiControlModeProvider.overrideWithValue(UiControlMode.touch),
+              deviceServicesProvider.overrideWith(
+                (ref, r) => DeviceServices(
+                  deviceInfo: _FakeDeviceInfo(),
+                  settings: _FakeSettings(),
+                  schedules: _FakeSchedules(),
+                  titles: _FakeTitles(titles),
+                  metadata: _FakeMetadata(),
+                  live: _FakeLiveCatalog(),
+                  playback: const UnsupportedPlaybackEngine(),
+                ),
+              ),
+              channelsProvider.overrideWith((ref, r) async => const []),
+              bsChannelsProvider.overrideWith((ref, r) async => const []),
+              csChannelsProvider.overrideWith((ref, r) async => const []),
+              channelLogosProvider.overrideWith((ref, r) async => const {}),
+              bsChannelLogosProvider.overrideWith((ref, r) async => const {}),
+              csChannelLogosProvider.overrideWith((ref, r) async => const {}),
+            ],
+            child: const MaterialApp(home: TitlesScreen()),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final copyIcons = find.byType(TorneCopyIcon);
+        expect(copyIcons, findsNWidgets(2));
+        final right0 = tester.getTopRight(copyIcons.at(0)).dx;
+        final right1 = tester.getTopRight(copyIcons.at(1)).dx;
+        expect(right1, closeTo(right0, 0.5));
+      },
+    );
+
+    testWidgets(
+      '11b. Fire TV multi-select short Select checks item (even locked) and long-press/Menu opens batch drawer',
+      (tester) async {
+        addTearDown(() => setAppTorneTypography(false));
+        tester.view.physicalSize = const Size(1280, 720);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final kv = InMemoryKeyValueStore();
+        await kv.write(AppUiStyleNotifier.storageKey, 'true');
+
+        final titles = [
+          RecordedTitle(
+            id: 'ms1',
+            title: '通常番組A',
+            protectFlag: false,
+            scheduledStart: DateTime.parse('2026-12-06T21:00:00+09:00'),
+            scheduledDurationSeconds: 1800,
+            channelName: 'テスト局',
+          ),
+          RecordedTitle(
+            id: 'ms2',
+            title: 'ロック番組B',
+            protectFlag: true,
+            scheduledStart: DateTime.parse('2026-12-05T21:00:00+09:00'),
+            scheduledDurationSeconds: 1800,
+            channelName: 'テスト局',
+          ),
+        ];
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              registrationStoreProvider.overrideWithValue(
+                InMemoryRegistrationStore(const [_testReg]),
+              ),
+              keyValueStoreProvider.overrideWithValue(kv),
+              uiControlModeProvider.overrideWithValue(UiControlMode.tv),
+              deviceServicesProvider.overrideWith(
+                (ref, r) => DeviceServices(
+                  deviceInfo: _FakeDeviceInfo(),
+                  settings: _FakeSettings(),
+                  schedules: _FakeSchedules(),
+                  titles: _FakeTitles(titles),
+                  metadata: _FakeMetadata(),
+                  live: _FakeLiveCatalog(),
+                  playback: const UnsupportedPlaybackEngine(),
+                ),
+              ),
+              channelsProvider.overrideWith((ref, r) async => const []),
+              bsChannelsProvider.overrideWith((ref, r) async => const []),
+              csChannelsProvider.overrideWith((ref, r) async => const []),
+              channelLogosProvider.overrideWith((ref, r) async => const {}),
+              bsChannelLogosProvider.overrideWith((ref, r) async => const {}),
+              csChannelLogosProvider.overrideWith((ref, r) async => const {}),
+            ],
+            child: const MaterialApp(home: TitlesScreen()),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Enter multi-select mode via top-right 複数選択 button.
+        await tester.tap(find.byKey(const ValueKey('titles_multi_select_button')));
+        await tester.pumpAndSettle();
+
+        // Focus first card (通常番組A) and press Select -> checks 1 item.
+        final cardFocuses = find.byType(TorneRemoteCardFocus);
+        expect(cardFocuses, findsNWidgets(2));
+        Focus.of(
+          tester.element(
+            find
+                .descendant(
+                  of: cardFocuses.at(0),
+                  matching: find.byType(GestureDetector),
+                )
+                .first,
+          ),
+        ).requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        await tester.pumpAndSettle();
+        expect(find.text('選択中 1件・操作メニュー ›'), findsOneWidget);
+
+        // Focus locked card (ロック番組B) and press Select -> also checks cleanly.
+        Focus.of(
+          tester.element(
+            find
+                .descendant(
+                  of: cardFocuses.at(1),
+                  matching: find.byType(GestureDetector),
+                )
+                .first,
+          ),
+        ).requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        await tester.pumpAndSettle();
+        expect(find.text('選択中 2件・操作メニュー ›'), findsOneWidget);
+
+        // Long-press Select in multi-select mode opens the batch action drawer.
+        await _sendSelectHoldPastThreshold(tester);
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.text('選択中 2件'), findsOneWidget);
+        expect(find.text('連続再生する'), findsOneWidget);
+        expect(find.text('削除する (1件)'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      '11c. Fire TV initial focus, multi-step Back (Titles 3-step & EPG 2-step), and zero unmount on tab switch',
+      (tester) async {
+        addTearDown(() => setAppTorneTypography(false));
+        tester.view.physicalSize = const Size(1280, 720);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final kv = InMemoryKeyValueStore();
+        await kv.write(AppUiStyleNotifier.storageKey, 'true');
+
+        final titles = [
+          RecordedTitle(
+            id: 'nav_t1',
+            title: '先頭フォーカス確認番組',
+            scheduledStart: DateTime.parse('2026-12-06T20:00:00+09:00'),
+            scheduledDurationSeconds: 1800,
+            channelName: 'テスト局',
+          ),
+        ];
+
+        final now = DateTime.now().toUtc();
+        final guide = EpgGuide(
+          broadcastingType: terrestrialBroadcastingType,
+          services: [
+            EpgServiceGuide(
+              channel: const Channel(
+                broadcastingType: terrestrialBroadcastingType,
+                networkId: 0x7FE0,
+                transportStreamId: 0x7FE0,
+                serviceId: 1024,
+                serviceType: 1,
+                serviceName: 'テスト局',
+                channelNumber: 11,
+              ),
+              events: [
+                EpgEvent(
+                  eventId: 501,
+                  start: now.subtract(const Duration(minutes: 10)),
+                  duration: const Duration(minutes: 60),
+                  title: '現在放送中EPG番組',
+                ),
+              ],
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              registrationStoreProvider.overrideWithValue(
+                InMemoryRegistrationStore(const [_testReg]),
+              ),
+              keyValueStoreProvider.overrideWithValue(kv),
+              uiControlModeProvider.overrideWithValue(UiControlMode.tv),
+              startupPrefetchEnabledProvider.overrideWithValue(false),
+              epgGuideProvider.overrideWith((ref, r) async => guide),
+              csChannelsProvider.overrideWith((ref, r) async => const []),
+              schedulesProvider.overrideWith((ref, r) async => const []),
+              deviceServicesProvider.overrideWith(
+                (ref, r) => DeviceServices(
+                  deviceInfo: _FakeDeviceInfo(),
+                  settings: _FakeSettings(),
+                  schedules: _FakeSchedules(),
+                  titles: _FakeTitles(titles),
+                  metadata: _FakeMetadata(),
+                  live: _FakeLiveCatalog(),
+                  playback: const UnsupportedPlaybackEngine(),
+                ),
+              ),
+              channelsProvider.overrideWith((ref, r) async => const []),
+              bsChannelsProvider.overrideWith((ref, r) async => const []),
+              channelLogosProvider.overrideWith((ref, r) async => const {}),
+              bsChannelLogosProvider.overrideWith((ref, r) async => const {}),
+              csChannelLogosProvider.overrideWith((ref, r) async => const {}),
+            ],
+            child: const MaterialApp(home: TmhbApp()),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1. Open 録画済み from left NavigationRail -> focuses first list item!
+        await tester.tap(find.text('録画済み'));
+        await tester.pumpAndSettle();
+        final titlesStateBefore = tester.state(find.byType(TitlesScreen));
+        final firstCardFocus = Focus.of(
+          tester.element(
+            find
+                .descendant(
+                  of: find.byType(TorneRemoteCardFocus).first,
+                  matching: find.byType(GestureDetector),
+                )
+                .first,
+          ),
+        );
+        expect(firstCardFocus.hasFocus, isTrue);
+
+        // Back #1 -> Keyword input (and Right traverses toward 検索条件設定).
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(firstCardFocus.hasFocus, isFalse);
+        final primaryAfterBack1 = FocusManager.instance.primaryFocus;
+        expect(primaryAfterBack1, isNotNull);
+
+        // Back #2 -> Sort tab ('放送日新').
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        final sortTabFocus = Focus.of(
+          tester.element(find.text('放送日新')),
+        );
+        expect(sortTabFocus.hasFocus, isTrue);
+
+        // Right from Sort tab -> 複数選択 button.
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await tester.pumpAndSettle();
+        expect(
+          Focus.of(
+            tester.element(
+              find.byKey(const ValueKey('titles_multi_select_button')),
+            ),
+          ).hasFocus,
+          isTrue,
+        );
+
+        // Back #3 -> Left NavigationRail!
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        final railNode = Focus.of(
+          tester.element(find.byType(NavigationRail)),
+        );
+        expect(railNode.hasFocus, isTrue);
+
+        // 2. Open 番組表 -> focuses visible top-left EPG tile!
+        await tester.tap(find.text('番組表'));
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 80));
+        }
+        final epgTileFocus = find
+            .ancestor(
+              of: find.text('現在放送中EPG番組'),
+              matching: find.byType(Focus),
+            )
+            .first;
+        expect(tester.widget<Focus>(epgTileFocus).focusNode!.hasFocus, isTrue);
+
+        // Back #1 on EPG -> Search icon on top bar!
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(
+          Focus.of(tester.element(find.byTooltip('番組検索'))).hasFocus,
+          isTrue,
+        );
+
+        // Left from Search icon -> Band button ('地上').
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+        await tester.pumpAndSettle();
+        expect(Focus.of(tester.element(find.text('地上'))).hasFocus, isTrue);
+
+        // Back #2 on EPG -> Left NavigationRail!
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(railNode.hasFocus, isTrue);
+
+        // 3. Return to 録画済み -> TitlesScreen State was NEVER unmounted/remounted!
+        await tester.tap(find.text('録画済み'));
+        await tester.pumpAndSettle();
+        expect(
+          identical(tester.state(find.byType(TitlesScreen)), titlesStateBefore),
+          isTrue,
+        );
+      },
+    );
+  });
+
+  group('12. t○rne風 EPG live pinch rendering & channel tab shadow headroom', () {
+    testWidgets(
+      '12a. Two-finger pinch scales live mid-gesture without remounting scroll tree or blanking tiles, and header gives shadow headroom',
+      (tester) async {
+        addTearDown(() => setAppTorneTypography(false));
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final kv = InMemoryKeyValueStore();
+        await kv.write(AppUiStyleNotifier.storageKey, 'true');
+
+        final now = DateTime.now().toUtc();
+        final guide = EpgGuide(
+          broadcastingType: terrestrialBroadcastingType,
+          services: [
+            for (var i = 0; i < 5; i++)
+              EpgServiceGuide(
+                channel: Channel(
+                  broadcastingType: terrestrialBroadcastingType,
+                  networkId: 0x7FE0 + i,
+                  transportStreamId: 0x7FE0 + i,
+                  serviceId: 1024 + i * 8,
+                  serviceType: 1,
+                  serviceName: '局$i',
+                  channelNumber: (i + 1) * 10 + 1,
+                ),
+                events: [
+                  EpgEvent(
+                    eventId: 500 + i,
+                    start: now.subtract(const Duration(minutes: 20)),
+                    duration: const Duration(hours: 2),
+                    title: 'ライブピンチ検証番組$i',
+                  ),
+                ],
+              ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              registrationStoreProvider.overrideWithValue(
+                InMemoryRegistrationStore(const [_testReg]),
+              ),
+              keyValueStoreProvider.overrideWithValue(kv),
+              uiControlModeProvider.overrideWithValue(UiControlMode.touch),
+              epgGuideProvider.overrideWith((ref, r) async => guide),
+              channelLogosProvider.overrideWith((ref, r) async => const {}),
+              csChannelsProvider.overrideWith((ref, r) async => const []),
+              schedulesProvider.overrideWith((ref, r) async => const []),
+              hddDetailsProvider.overrideWith((ref, r) async => const []),
+              deviceServicesProvider.overrideWith(
+                (ref, r) => DeviceServices(
+                  deviceInfo: _FakeDeviceInfo(),
+                  settings: _FakeSettings(),
+                  schedules: _FakeSchedules(),
+                  titles: _FakeTitles(const []),
+                  metadata: _FakeMetadata(),
+                  live: _FakeLiveCatalog(),
+                  playback: const UnsupportedPlaybackEngine(),
+                ),
+              ),
+            ],
+            child: const MaterialApp(home: EpgScreen()),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // Verify channel tab header overlay has downward shadow headroom (> 24px).
+        final tabFinder = find.byType(TorneDarkTab).first;
+        final headerClip = find
+            .ancestor(of: tabFinder, matching: find.byType(ClipRect))
+            .first;
+        expect(tester.getSize(headerClip).height, greaterThanOrEqualTo(34.0));
+
+        final hScv = find.byWidgetPredicate(
+          (w) =>
+              w is SingleChildScrollView &&
+              w.scrollDirection == Axis.horizontal,
+        );
+        final hScrollStateBefore = tester.state<ScrollableState>(
+          find.descendant(of: hScv, matching: find.byType(Scrollable)).first,
+        );
+        expect(find.text('ライブピンチ検証番組0'), findsOneWidget);
+        expect(find.text('ライブピンチ検証番組1'), findsOneWidget);
+        final beforeGap =
+            tester.getCenter(find.text('ライブピンチ検証番組1')).dx -
+            tester.getCenter(find.text('ライブピンチ検証番組0')).dx;
+
+        // Mid-pinch zoom out (before fingers are lifted): grid must stay mounted & visible.
+        final center = tester.getCenter(find.byType(EpgScreen));
+        final g1 = await tester.startGesture(center.translate(-80, -40));
+        final g2 = await tester.startGesture(center.translate(80, 40));
+        await tester.pump(const Duration(milliseconds: 20));
+        await g1.moveBy(const Offset(35, 18));
+        await g2.moveBy(const Offset(-35, -18));
+        await tester.pump(const Duration(milliseconds: 40));
+
+        final hScrollStateMid = tester.state<ScrollableState>(
+          find.descendant(of: hScv, matching: find.byType(Scrollable)).first,
+        );
+        expect(identical(hScrollStateMid, hScrollStateBefore), isTrue);
+        expect(find.text('ライブピンチ検証番組0'), findsOneWidget);
+        expect(find.text('ライブピンチ検証番組1'), findsOneWidget);
+        final shrunkGap =
+            tester.getCenter(find.text('ライブピンチ検証番組1')).dx -
+            tester.getCenter(find.text('ライブピンチ検証番組0')).dx;
+        expect(shrunkGap, lessThan(beforeGap));
+
+        // Continue pinching out past MAX -> rubber-band overscale then bounce back on release.
+        await g1.moveBy(const Offset(-95, -50));
+        await g2.moveBy(const Offset(95, 50));
+        await tester.pump(const Duration(milliseconds: 40));
+
+        expect(find.text('ライブピンチ検証番組0'), findsOneWidget);
+        expect(find.text('ライブピンチ検証番組1'), findsOneWidget);
+        final overMaxGap =
+            tester.getCenter(find.text('ライブピンチ検証番組1')).dx -
+            tester.getCenter(find.text('ライブピンチ検証番組0')).dx;
+        expect(overMaxGap, greaterThan(beforeGap));
+
+        await g1.up();
+        await g2.up();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        final settledMaxGap =
+            tester.getCenter(find.text('ライブピンチ検証番組1')).dx -
+            tester.getCenter(find.text('ライブピンチ検証番組0')).dx;
+        expect(settledMaxGap, lessThan(overMaxGap));
+        expect(settledMaxGap, greaterThan(beforeGap));
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('13. Fire TV multi-select folder expand on short Select & batch select on long-press', () {
+    testWidgets(
+      '13a. t○rne風 TitlesScreen short Select expands folder for individual check and long-press drawer offers folder select/deselect',
+      (tester) async {
+        addTearDown(() => setAppTorneTypography(false));
+        tester.view.physicalSize = const Size(1280, 720);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final kv = InMemoryKeyValueStore();
+        await kv.write(AppUiStyleNotifier.storageKey, 'true');
+
+        final titles = [
+          RecordedTitle(
+            id: 'f1',
+            title: '連続ドラマX 第1話',
+            scheduledStart: DateTime.parse('2026-12-01T21:00:00+09:00'),
+            scheduledDurationSeconds: 3600,
+            channelName: 'テスト局',
+          ),
+          RecordedTitle(
+            id: 'f2',
+            title: '連続ドラマX 第2話',
+            scheduledStart: DateTime.parse('2026-12-08T21:00:00+09:00'),
+            scheduledDurationSeconds: 3600,
+            channelName: 'テスト局',
+          ),
+        ];
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              registrationStoreProvider.overrideWithValue(
+                InMemoryRegistrationStore(const [_testReg]),
+              ),
+              keyValueStoreProvider.overrideWithValue(kv),
+              uiControlModeProvider.overrideWithValue(UiControlMode.tv),
+              deviceServicesProvider.overrideWith(
+                (ref, r) => DeviceServices(
+                  deviceInfo: _FakeDeviceInfo(),
+                  settings: _FakeSettings(),
+                  schedules: _FakeSchedules(),
+                  titles: _FakeTitles(titles),
+                  metadata: _FakeMetadata(),
+                  live: _FakeLiveCatalog(),
+                  playback: const UnsupportedPlaybackEngine(),
+                ),
+              ),
+              channelsProvider.overrideWith((ref, r) async => const []),
+              bsChannelsProvider.overrideWith((ref, r) async => const []),
+              csChannelsProvider.overrideWith((ref, r) async => const []),
+              channelLogosProvider.overrideWith((ref, r) async => const {}),
+              bsChannelLogosProvider.overrideWith((ref, r) async => const {}),
+              csChannelLogosProvider.overrideWith((ref, r) async => const {}),
+            ],
+            child: const MaterialApp(home: TitlesScreen()),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Enter multi-select mode.
+        await tester.tap(find.byKey(const ValueKey('titles_multi_select_button')));
+        await tester.pumpAndSettle();
+
+        // Folder starts collapsed: child titles are hidden.
+        final folderFinder = find.byType(TorneFolderTitleCard);
+        expect(folderFinder, findsOneWidget);
+        expect(find.text('連続ドラマX 第1話'), findsNothing);
+
+        // Short Select on collapsed folder -> expands folder (does NOT batch-select).
+        Focus.of(
+          tester.element(
+            find
+                .descendant(
+                  of: folderFinder,
+                  matching: find.byType(GestureDetector),
+                )
+                .first,
+          ),
+        ).requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        await tester.pumpAndSettle();
+        expect(find.text('連続ドラマX 第1話'), findsOneWidget);
+        expect(find.text('連続ドラマX 第2話'), findsOneWidget);
+        expect(find.textContaining('選択中'), findsNothing);
+
+        // Check a single child episode inside the expanded folder.
+        final childCards = find.byType(TorneSingleTitleCard);
+        expect(childCards, findsNWidgets(2));
+        Focus.of(
+          tester.element(
+            find
+                .descendant(
+                  of: childCards.first,
+                  matching: find.byType(GestureDetector),
+                )
+                .first,
+          ),
+        ).requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        await tester.pumpAndSettle();
+        expect(find.text('選択中 1件・操作メニュー ›'), findsOneWidget);
+
+        // Long-press / Menu on folder card -> drawer offers both select-all and deselect for this folder.
+        Focus.of(
+          tester.element(
+            find
+                .descendant(
+                  of: folderFinder,
+                  matching: find.byType(GestureDetector),
+                )
+                .first,
+          ),
+        ).requestFocus();
+        await tester.pump();
+        await _sendSelectHoldPastThreshold(tester);
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.text('このフォルダ内をすべて選択 (全2件)'), findsOneWidget);
+        expect(find.text('このフォルダ内の選択を解除'), findsOneWidget);
+
+        // Choose folder select-all -> checks both items.
+        await tester.tap(find.text('このフォルダ内をすべて選択 (全2件)'));
+        await tester.pumpAndSettle();
+        expect(find.text('選択中 2件・操作メニュー ›'), findsOneWidget);
+
+        // Long-press again -> offers deselect, clearing folder selection.
+        await _sendSelectHoldPastThreshold(tester);
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.text('このフォルダ内をすべて選択 (全2件)'), findsNothing);
+        expect(find.text('このフォルダ内の選択を解除'), findsOneWidget);
+        await tester.tap(find.text('このフォルダ内の選択を解除'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('選択中'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      '13b. Classic TitlesScreen multi-select expands folder on short Select and batch-selects/deselects via long-press dialog',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 720);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final kv = InMemoryKeyValueStore();
+        await kv.write(AppUiStyleNotifier.storageKey, 'false');
+
+        final titles = [
+          RecordedTitle(
+            id: 'c1',
+            title: 'クラシック特番 第1回',
+            scheduledStart: DateTime.parse('2026-12-01T20:00:00+09:00'),
+            scheduledDurationSeconds: 1800,
+            channelName: 'テスト局',
+          ),
+          RecordedTitle(
+            id: 'c2',
+            title: 'クラシック特番 第2回',
+            scheduledStart: DateTime.parse('2026-12-08T20:00:00+09:00'),
+            scheduledDurationSeconds: 1800,
+            channelName: 'テスト局',
+          ),
+          RecordedTitle(
+            id: 'c3',
+            title: '単発番組Z',
+            scheduledStart: DateTime.parse('2026-12-10T20:00:00+09:00'),
+            scheduledDurationSeconds: 1800,
+            channelName: 'テスト局',
+          ),
+        ];
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              registrationStoreProvider.overrideWithValue(
+                InMemoryRegistrationStore(const [_testReg]),
+              ),
+              keyValueStoreProvider.overrideWithValue(kv),
+              uiControlModeProvider.overrideWithValue(UiControlMode.tv),
+              deviceServicesProvider.overrideWith(
+                (ref, r) => DeviceServices(
+                  deviceInfo: _FakeDeviceInfo(),
+                  settings: _FakeSettings(),
+                  schedules: _FakeSchedules(),
+                  titles: _FakeTitles(titles),
+                  metadata: _FakeMetadata(),
+                  live: _FakeLiveCatalog(),
+                  playback: const UnsupportedPlaybackEngine(),
+                ),
+              ),
+              channelsProvider.overrideWith((ref, r) async => const []),
+              bsChannelsProvider.overrideWith((ref, r) async => const []),
+              csChannelsProvider.overrideWith((ref, r) async => const []),
+              channelLogosProvider.overrideWith((ref, r) async => const {}),
+              bsChannelLogosProvider.overrideWith((ref, r) async => const {}),
+              csChannelLogosProvider.overrideWith((ref, r) async => const {}),
+            ],
+            child: const MaterialApp(home: TitlesScreen()),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Enter Classic multi-select via long-press quick menu on 単発番組Z.
+        await tester.longPress(find.text('単発番組Z'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('複数選択して一括削除…'));
+        await tester.pumpAndSettle();
+        expect(find.text('選択を削除 (1)'), findsOneWidget);
+
+        // Collapsed folder: short tap expands folder for individual selection.
+        final folderRow = find.byWidgetPredicate(
+          (w) =>
+              w.key is ValueKey<String> &&
+              (w.key! as ValueKey<String>).value.startsWith('group:'),
+        );
+        expect(folderRow, findsOneWidget);
+        expect(find.text('クラシック特番 第1回'), findsNothing);
+        await tester.tap(folderRow);
+        await tester.pumpAndSettle();
+        expect(find.text('クラシック特番 第1回'), findsOneWidget);
+        // Collapse again before testing long-press batch selection on closed folder.
+        await tester.tap(folderRow);
+        await tester.pumpAndSettle();
+        expect(find.text('クラシック特番 第1回'), findsNothing);
+
+        // Long-press collapsed folder -> opens folder batch selection dialog.
+        await tester.longPress(folderRow);
+        await tester.pumpAndSettle();
+        expect(find.text('このフォルダ内を一括選択（2件）'), findsOneWidget);
+
+        await tester.tap(find.text('このフォルダ内を一括選択（2件）'));
+        await tester.pumpAndSettle();
+        expect(find.text('選択を削除 (3)'), findsOneWidget);
+
+        // Long-press again -> deselects folder items back to 1 item.
+        await tester.longPress(folderRow);
+        await tester.pumpAndSettle();
+        expect(find.text('このフォルダ内の選択を解除（2件）'), findsOneWidget);
+        await tester.tap(find.text('このフォルダ内の選択を解除（2件）'));
+        await tester.pumpAndSettle();
+        expect(find.text('選択を削除 (1)'), findsOneWidget);
+      },
+    );
+  });
+
+  group('14. Short EPG cell hiding, focus pill tooltip, rainbow outline & Classic reserved color', () {
+    testWidgets(
+      '14a. Short (<12min) EPG tiles hide text while keeping minute-box strip, and focus shows rainbow outline + pill tooltip above',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 720);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final kv = InMemoryKeyValueStore();
+        await kv.write(AppUiStyleNotifier.storageKey, 'true');
+        final now = DateTime.now();
+        final baseHour = DateTime(now.year, now.month, now.day, now.hour);
+        const ch = Channel(
+          broadcastingType: 2,
+          networkId: 32736,
+          transportStreamId: 32736,
+          serviceId: 1032,
+          serviceType: 1,
+          serviceName: 'NHK Eテレ',
+          channelNumber: 21,
+        );
+        final guide = EpgGuide(
+          broadcastingType: 2,
+          services: [
+            EpgServiceGuide(
+              channel: ch,
+              events: [
+                EpgEvent(
+                  eventId: 501,
+                  start: baseHour,
+                  duration: const Duration(minutes: 5),
+                  title: '５分ミニ番組テスト[字]',
+                ),
+                EpgEvent(
+                  eventId: 502,
+                  start: baseHour.add(const Duration(minutes: 5)),
+                  duration: const Duration(minutes: 5),
+                  title: '連続ミニ枠その２',
+                ),
+                EpgEvent(
+                  eventId: 503,
+                  start: baseHour.add(const Duration(minutes: 10)),
+                  duration: const Duration(minutes: 30),
+                  title: '通常３０分番組テスト',
+                ),
+              ],
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              keyValueStoreProvider.overrideWithValue(kv),
+              registrationStoreProvider.overrideWithValue(
+                InMemoryRegistrationStore(const [_testReg]),
+              ),
+              uiControlModeProvider.overrideWithValue(UiControlMode.tv),
+              deviceServicesProvider.overrideWith(
+                (ref, reg) => DeviceServices(
+                  deviceInfo: _FakeDeviceInfo(),
+                  settings: _FakeSettings(),
+                  schedules: _FakeSchedules(),
+                  titles: _FakeTitles(const []),
+                  metadata: _FakeMetadata(),
+                  live: _FakeLiveCatalog(),
+                  playback: const UnsupportedPlaybackEngine(),
+                ),
+              ),
+              channelsProvider.overrideWith((ref, r) async => [ch]),
+              epgGuideProvider.overrideWith((ref, r) async => guide),
+              schedulesProvider.overrideWith((ref, r) async => const []),
+              channelLogosProvider.overrideWith((ref, r) async => const {}),
+            ],
+            child: const MaterialApp(home: EpgScreen()),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+
+        // 5-min short programme text is hidden inside the cell, while 30-min programme renders normally.
+        expect(find.text('５分ミニ番組テスト'), findsNothing);
+        expect(find.textContaining('通常３０分番組テスト'), findsOneWidget);
+
+        // Focus the first short tile via FocusNode -> rainbow outline + pill tooltip appear!
+        final shortTileFocuses = find.byWidgetPredicate(
+          (w) => w is Focus && w.focusNode?.debugLabel == 'epgTile',
+        );
+        expect(shortTileFocuses, findsWidgets);
+        final firstFocusNode = tester
+            .widget<Focus>(shortTileFocuses.first)
+            .focusNode!;
+        firstFocusNode.requestFocus();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+
+        expect(find.byType(TorneEpgRainbowFocusOutline), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('torne_epg_short_tile_tooltip')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('５分ミニ番組テスト'), findsOneWidget);
+
+        // Move focus to the 30-min tile -> tooltip disappears cleanly while rainbow outline moves.
+        final thirdFocusNode = tester
+            .widget<Focus>(shortTileFocuses.at(2))
+            .focusNode!;
+        thirdFocusNode.requestFocus();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+
+        expect(
+          find.byKey(const ValueKey('torne_epg_short_tile_tooltip')),
+          findsNothing,
+        );
+        expect(find.byType(TorneEpgRainbowFocusOutline), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      '14b. Classic epgReservedFillColor is true red and Settings hides 録画予約済みの表示 in t○rne mode',
+      (tester) async {
+        expect(epgReservedFillColor, const Color(0xFFC62828));
+
+        final torneKv = InMemoryKeyValueStore();
+        await torneKv.write(AppUiStyleNotifier.storageKey, 'true');
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              keyValueStoreProvider.overrideWithValue(torneKv),
+              registrationStoreProvider.overrideWithValue(
+                InMemoryRegistrationStore(const [_testReg]),
+              ),
+            ],
+            child: const MaterialApp(home: SettingsScreen()),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('録画予約済みの表示'), findsNothing);
+
+        final classicKv = InMemoryKeyValueStore();
+        await classicKv.write(AppUiStyleNotifier.storageKey, 'false');
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              keyValueStoreProvider.overrideWithValue(classicKv),
+              registrationStoreProvider.overrideWithValue(
+                InMemoryRegistrationStore(const [_testReg]),
+              ),
+            ],
+            child: const MaterialApp(home: SettingsScreen()),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.scrollUntilVisible(
+          find.text('録画予約済みの表示'),
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        expect(find.text('録画予約済みの表示'), findsOneWidget);
       },
     );
   });

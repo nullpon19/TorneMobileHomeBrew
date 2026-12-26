@@ -18,6 +18,7 @@ import '../core/core.dart';
 import 'antenna_monitor_screen.dart';
 import 'epg_screen.dart';
 import 'home_screen.dart';
+import 'ios_liquid_glass_nav_bar.dart';
 import 'live_screen.dart';
 import 'nasne_monitor_settings_screen.dart';
 import 'schedules_screen.dart';
@@ -42,6 +43,14 @@ const double wideLayoutMinTopInset = 24;
 /// Per-tab Back-button interceptors checked before showing the root app exit
 /// confirmation dialog. Returning `true` consumes Back within that tab.
 final tabBackHandlersProvider = Provider<Map<int, bool Function()>>(
+  (ref) => <int, bool Function()>{},
+);
+
+/// Per-tab TV initial-focus handlers invoked when entering a tab from the left
+/// NavigationRail (via Select or ArrowRight). Returning `true` means the tab
+/// placed focus on its preferred initial element (e.g. first list row / top-left
+/// visible EPG tile).
+final tabInitialFocusHandlersProvider = Provider<Map<int, bool Function()>>(
   (ref) => <int, bool Function()>{},
 );
 
@@ -70,28 +79,48 @@ class AppShell extends ConsumerStatefulWidget {
   ConsumerState<AppShell> createState() => _AppShellState();
 
   static const _destinations = [
-    (icon: Icons.home_outlined, selectedIcon: Icons.home, label: 'ホーム'),
+    (
+      icon: Icons.home_outlined,
+      selectedIcon: Icons.home,
+      label: 'ホーム',
+      sfSymbol: 'house',
+      selectedSfSymbol: 'house.fill',
+    ),
     (
       icon: Icons.live_tv_outlined,
       selectedIcon: Icons.live_tv,
       label: 'TV視聴',
+      sfSymbol: 'tv',
+      selectedSfSymbol: 'tv.fill',
     ),
     (
       icon: Icons.event_note_outlined,
       selectedIcon: Icons.event_note,
       label: '予約',
+      sfSymbol: 'calendar',
+      selectedSfSymbol: 'calendar',
     ),
     (
       icon: Icons.video_library_outlined,
       selectedIcon: Icons.video_library,
       label: '録画済み',
+      sfSymbol: 'play.square.stack',
+      selectedSfSymbol: 'play.square.stack.fill',
     ),
     (
       icon: Icons.view_week_outlined,
       selectedIcon: Icons.view_week,
       label: '番組表',
+      sfSymbol: 'rectangle.split.3x1',
+      selectedSfSymbol: 'rectangle.split.3x1.fill',
     ),
-    (icon: Icons.settings_outlined, selectedIcon: Icons.settings, label: '設定'),
+    (
+      icon: Icons.settings_outlined,
+      selectedIcon: Icons.settings,
+      label: '設定',
+      sfSymbol: 'gearshape',
+      selectedSfSymbol: 'gearshape.fill',
+    ),
   ];
 
 }
@@ -276,6 +305,12 @@ class _AppShellState extends ConsumerState<AppShell>
       return true;
     }
     return false;
+  }
+
+  bool _focusRightPaneForTab(int index) {
+    final custom = ref.read(tabInitialFocusHandlersProvider)[index];
+    if (custom != null && custom()) return true;
+    return _focusRightPaneFirst();
   }
 
   bool _focusRightPaneFirst() {
@@ -468,7 +503,7 @@ class _AppShellState extends ConsumerState<AppShell>
       if (uiMode.isTv) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted) return;
-          _focusRightPaneFirst();
+          _focusRightPaneForTab(index);
         });
       }
     }
@@ -496,22 +531,12 @@ class _AppShellState extends ConsumerState<AppShell>
           initialTab: _initialTab,
           child: LayoutBuilder(
           builder: (context, constraints) {
-            final body = IndexedStack(
+            final body = _TorneStageTabStack(
               index: tab,
-              children: [
-                for (var i = 0; i < screens.length; i++)
-                  ExcludeFocus(
-                    excluding: i != tab,
-                    child: _mountedTabs.contains(i)
-                        ? _TabEntranceTransition(
-                            active: i == tab,
-                            animateOnFirstMount: i != _initialTab,
-                            torneStyle: torneStyle,
-                            child: screens[i],
-                          )
-                        : const SizedBox.shrink(),
-                  ),
-              ],
+              torneStyle: torneStyle,
+              initialTab: _initialTab,
+              mountedTabs: _mountedTabs,
+              screens: screens,
             );
             if (constraints.maxWidth >= railBreakpoint) {
               if (uiMode.isTv &&
@@ -552,9 +577,17 @@ class _AppShellState extends ConsumerState<AppShell>
                               if ((event is KeyDownEvent ||
                                       event is KeyRepeatEvent) &&
                                   event.logicalKey ==
-                                      LogicalKeyboardKey.arrowRight &&
-                                  ref.read(tabIndexProvider) == _initialTab) {
-                                _userMovedIntoInitialPane = true;
+                                      LogicalKeyboardKey.arrowRight) {
+                                final activeTab = ref.read(tabIndexProvider);
+                                if (activeTab == _initialTab) {
+                                  _userMovedIntoInitialPane = true;
+                                }
+                                final custom = ref.read(
+                                  tabInitialFocusHandlersProvider,
+                                )[activeTab];
+                                if (custom != null && custom()) {
+                                  return KeyEventResult.handled;
+                                }
                               }
                               return KeyEventResult.ignored;
                             },
@@ -641,20 +674,38 @@ class _AppShellState extends ConsumerState<AppShell>
               ),
             );
           }
+          final useIosLiquidGlass = shouldUseIosLiquidGlassBottomBar(context);
           return Scaffold(
+            extendBody: useIosLiquidGlass,
             body: body,
-            bottomNavigationBar: NavigationBar(
-              selectedIndex: tab,
-              onDestinationSelected: select,
-              destinations: [
-                for (final d in _destinations)
-                  NavigationDestination(
-                    icon: Icon(d.icon),
-                    selectedIcon: Icon(d.selectedIcon),
-                    label: d.label,
+            bottomNavigationBar: useIosLiquidGlass
+                ? IosLiquidGlassNavBar(
+                    selectedIndex: tab,
+                    torneStyle: torneStyle,
+                    onDestinationSelected: select,
+                    destinations: [
+                      for (final d in _destinations)
+                        IosLiquidGlassDestination(
+                          icon: d.icon,
+                          selectedIcon: d.selectedIcon,
+                          label: d.label,
+                          sfSymbol: d.sfSymbol,
+                          selectedSfSymbol: d.selectedSfSymbol,
+                        ),
+                    ],
+                  )
+                : NavigationBar(
+                    selectedIndex: tab,
+                    onDestinationSelected: select,
+                    destinations: [
+                      for (final d in _destinations)
+                        NavigationDestination(
+                          icon: Icon(d.icon),
+                          selectedIcon: Icon(d.selectedIcon),
+                          label: d.label,
+                        ),
+                    ],
                   ),
-              ],
-            ),
           );
         },
         ),
@@ -933,71 +984,195 @@ class _ShellStartupPrefetcherState
   }
 }
 
-class _TabEntranceTransition extends StatefulWidget {
-  const _TabEntranceTransition({
+/// 3-stage tab stack for t○rne mode:
+/// Stage 1 (`0..130ms`): outgoing tab scales up `1.0 -> 1.022` and fades out.
+/// Stage 2 (`105..245ms`): incoming tab fades in cleanly while Stage 3
+/// (`TorneHeaderDropEntrance` inside each screen) drops the header bars.
+/// In Classic mode, renders an instant standard [IndexedStack] entrance.
+class _TorneStageTabStack extends StatefulWidget {
+  const _TorneStageTabStack({
+    required this.index,
+    required this.torneStyle,
+    required this.initialTab,
+    required this.mountedTabs,
+    required this.screens,
+  });
+
+  final int index;
+  final bool torneStyle;
+  final int initialTab;
+  final Set<int> mountedTabs;
+  final List<Widget> screens;
+
+  @override
+  State<_TorneStageTabStack> createState() => _TorneStageTabStackState();
+}
+
+class _TorneStageTabStackState extends State<_TorneStageTabStack>
+    with SingleTickerProviderStateMixin {
+  int? _leavingIndex;
+  late final AnimationController _leaveController = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 135),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _leaveController.addStatusListener((status) {
+      if (status == AnimationStatus.completed && mounted) {
+        setState(() => _leavingIndex = null);
+      }
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant _TorneStageTabStack oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.index != oldWidget.index &&
+        widget.torneStyle &&
+        widget.mountedTabs.contains(oldWidget.index)) {
+      _leavingIndex = oldWidget.index;
+      unawaited(_leaveController.forward(from: 0.0));
+    } else if (!widget.torneStyle && _leavingIndex != null) {
+      _leaveController.stop();
+      _leavingIndex = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _leaveController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Always keep the EXACT SAME Stack -> Offstage -> _TorneTabStageSlot tree
+    // structure so switching tabs NEVER unmounts/remounts screen states or
+    // restarts entrance animations twice.
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        for (var i = 0; i < widget.screens.length; i++)
+          () {
+            final isCurrent = i == widget.index;
+            final isLeaving = widget.torneStyle && i == _leavingIndex;
+            final visible = isCurrent || isLeaving;
+            return Offstage(
+              key: ValueKey('tab_stage_slot_$i'),
+              offstage: !visible,
+              child: ExcludeFocus(
+                excluding: !isCurrent,
+                child: IgnorePointer(
+                  ignoring: !isCurrent,
+                  child: widget.mountedTabs.contains(i)
+                      ? _TorneTabStageSlot(
+                          active: isCurrent,
+                          leaving: isLeaving,
+                          leaveAnimation: _leaveController,
+                          animateOnFirstMount: i != widget.initialTab,
+                          torneStyle: widget.torneStyle,
+                          child: widget.screens[i],
+                        )
+                      : const SizedBox.shrink(),
+                ),
+              ),
+            );
+          }(),
+      ],
+    );
+  }
+}
+
+class _TorneTabStageSlot extends StatefulWidget {
+  const _TorneTabStageSlot({
     required this.active,
+    required this.leaving,
+    required this.leaveAnimation,
     required this.animateOnFirstMount,
     required this.torneStyle,
     required this.child,
   });
 
   final bool active;
+  final bool leaving;
+  final Animation<double> leaveAnimation;
   final bool animateOnFirstMount;
   final bool torneStyle;
   final Widget child;
 
   @override
-  State<_TabEntranceTransition> createState() => _TabEntranceTransitionState();
+  State<_TorneTabStageSlot> createState() => _TorneTabStageSlotState();
 }
 
-class _TabEntranceTransitionState extends State<_TabEntranceTransition>
+class _TorneTabStageSlotState extends State<_TorneTabStageSlot>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _controller = AnimationController(
+  late final AnimationController _enterController = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 140),
+    duration: const Duration(milliseconds: 220),
   );
-  late final CurvedAnimation _curved = CurvedAnimation(
-    parent: _controller,
-    curve: const Cubic(0.22, 1.0, 0.36, 1.0),
+  late final CurvedAnimation _enterCurved = CurvedAnimation(
+    parent: _enterController,
+    curve: const Interval(0.30, 1.0, curve: Cubic(0.22, 1.0, 0.36, 1.0)),
   );
 
   @override
   void initState() {
     super.initState();
     if (widget.active && widget.animateOnFirstMount) {
-      unawaited(_controller.forward(from: 0.0));
+      unawaited(_enterController.forward(from: 0.0));
     } else {
-      _controller.value = 1.0;
+      _enterController.value = 1.0;
     }
   }
 
   @override
-  void didUpdateWidget(covariant _TabEntranceTransition oldWidget) {
+  void didUpdateWidget(covariant _TorneTabStageSlot oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.active && !oldWidget.active) {
-      unawaited(_controller.forward(from: 0.0));
+      unawaited(_enterController.forward(from: 0.0));
+    } else if (!widget.active && !widget.leaving && _enterController.isAnimating) {
+      _enterController.value = 1.0;
     }
   }
 
   @override
   void dispose() {
-    _curved.dispose();
-    _controller.dispose();
+    _enterCurved.dispose();
+    _enterController.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final listenable = Listenable.merge([
+      _enterController,
+      widget.leaveAnimation,
+    ]);
     return AnimatedBuilder(
-      animation: _curved,
+      animation: listenable,
       builder: (_, child) {
-        final t = _curved.value;
-        final opacity = widget.torneStyle ? t : (0.45 + 0.55 * t);
-        final scale = widget.torneStyle
-            ? (1.022 - 0.022 * t)
-            : (0.985 + 0.015 * t);
+        final double opacity;
+        final double scale;
+        if (widget.leaving && widget.torneStyle) {
+          final t = Curves.easeIn.transform(widget.leaveAnimation.value);
+          opacity = (1.0 - t).clamp(0.0, 1.0);
+          scale = 1.0 + 0.022 * t;
+        } else if (widget.active) {
+          final t = widget.torneStyle
+              ? _enterCurved.value
+              : _enterController.value;
+          opacity = (widget.torneStyle ? t : (0.45 + 0.55 * t)).clamp(0.0, 1.0);
+          scale = widget.torneStyle
+              ? (1.012 - 0.012 * t)
+              : (0.985 + 0.015 * t);
+        } else {
+          opacity = 1.0;
+          scale = 1.0;
+        }
         return Opacity(
-          opacity: opacity.clamp(0.0, 1.0),
+          opacity: opacity,
           child: Transform.scale(scale: scale, child: child),
         );
       },

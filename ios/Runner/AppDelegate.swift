@@ -67,6 +67,15 @@ import UserNotifications
     {
       AppIconHub.shared.register(messenger: appIconRegistrar.messenger())
     }
+    // Native iOS 26+ Liquid Glass floating 6-tab bottom bar (Approach C).
+    if let liquidGlassRegistrar = engineBridge.pluginRegistry.registrar(
+      forPlugin: "IosLiquidGlassBarPlugin")
+    {
+      liquidGlassRegistrar.register(
+        IosLiquidGlassNavBarFactory(messenger: liquidGlassRegistrar.messenger()),
+        withId: IosLiquidGlassNavBarFactory.viewType
+      )
+    }
   }
 }
 
@@ -194,6 +203,14 @@ final class ExternalBrowserHub {
         UIApplication.shared.open(url, options: [:]) { success in
           result(success)
         }
+      case "canOpenUrl":
+        guard let urlString = call.arguments as? String,
+          let url = URL(string: urlString)
+        else {
+          result(false)
+          return
+        }
+        result(UIApplication.shared.canOpenURL(url))
       default:
         result(FlutterMethodNotImplemented)
       }
@@ -1709,5 +1726,857 @@ final class AppIconHub {
         result(FlutterMethodNotImplemented)
       }
     }
+  }
+}
+
+// MARK: - Native iOS 26+ Liquid Glass 6-Tab Floating Bar (Approach C)
+
+/// PlatformView factory bridging Apple's native iOS 26+ `UIGlassEffect`
+/// (`UIVisualEffectView` + `UICornerConfiguration.capsule()`) into Flutter
+/// while preserving all six destinations, rapid 5-tap reselect gestures,
+/// and direct horizontal finger-slide tab scrubbing with clear-glass loupe.
+final class IosLiquidGlassNavBarFactory: NSObject, FlutterPlatformViewFactory {
+  static let viewType = "com.markun.tmhb/ios_liquid_glass_nav_bar"
+
+  private let messenger: FlutterBinaryMessenger
+
+  init(messenger: FlutterBinaryMessenger) {
+    self.messenger = messenger
+    super.init()
+  }
+
+  func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol {
+    FlutterStandardMessageCodec.sharedInstance()
+  }
+
+  func create(
+    withFrame frame: CGRect,
+    viewIdentifier viewId: Int64,
+    arguments args: Any?
+  ) -> FlutterPlatformView {
+    IosLiquidGlassNavBarPlatformView(
+      frame: frame,
+      viewId: viewId,
+      arguments: args as? [String: Any] ?? [:],
+      messenger: messenger
+    )
+  }
+}
+
+private struct IosLiquidGlassTabSpec {
+  let label: String
+  let symbol: String
+  let selectedSymbol: String
+}
+
+private final class IosLiquidGlassNavBarPlatformView: NSObject, FlutterPlatformView {
+  private let hostView: IosLiquidGlassBarHostView
+  private let channel: FlutterMethodChannel
+
+  init(
+    frame: CGRect,
+    viewId: Int64,
+    arguments: [String: Any],
+    messenger: FlutterBinaryMessenger
+  ) {
+    let channel = FlutterMethodChannel(
+      name: "com.markun.tmhb/ios_liquid_glass_nav_bar_\(viewId)",
+      binaryMessenger: messenger
+    )
+    self.channel = channel
+    self.hostView = IosLiquidGlassBarHostView(frame: frame)
+    super.init()
+
+    self.hostView.onSelectIndex = { [weak channel] idx in
+      channel?.invokeMethod("onTabSelected", arguments: idx)
+    }
+    self.hostView.applyArguments(arguments, animated: false)
+
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(nil)
+        return
+      }
+      switch call.method {
+      case "updateState":
+        let args = call.arguments as? [String: Any] ?? [:]
+        self.hostView.applyArguments(args, animated: true)
+        result(true)
+      case "isNativeLiquidGlassActive":
+        result(self.hostView.isNativeLiquidGlassActive)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  deinit {
+    channel.setMethodCallHandler(nil)
+  }
+
+  func view() -> UIView {
+    hostView
+  }
+}
+
+private final class IosLiquidGlassItemCell: UIView {
+  let iconView = UIImageView()
+  let titleLabel = UILabel()
+
+  private let spec: IosLiquidGlassTabSpec
+  private let isActiveStyle: Bool
+
+  init(spec: IosLiquidGlassTabSpec, isActiveStyle: Bool) {
+    self.spec = spec
+    self.isActiveStyle = isActiveStyle
+    super.init(frame: .zero)
+    isUserInteractionEnabled = false
+    backgroundColor = .clear
+    isOpaque = false
+
+    iconView.contentMode = .scaleAspectFit
+    iconView.translatesAutoresizingMaskIntoConstraints = false
+
+    titleLabel.text = spec.label
+    titleLabel.font = .systemFont(
+      ofSize: 9.5,
+      weight: isActiveStyle ? .bold : .medium
+    )
+    titleLabel.textAlignment = .center
+    titleLabel.numberOfLines = 1
+    titleLabel.adjustsFontSizeToFitWidth = true
+    titleLabel.minimumScaleFactor = 0.72
+    titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+    addSubview(iconView)
+    addSubview(titleLabel)
+
+    NSLayoutConstraint.activate([
+      iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
+      iconView.topAnchor.constraint(equalTo: topAnchor, constant: 10.0),
+      iconView.widthAnchor.constraint(equalToConstant: 23.0),
+      iconView.heightAnchor.constraint(equalToConstant: 22.0),
+
+      titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2.0),
+      titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2.0),
+      titleLabel.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 3.0),
+      titleLabel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -5.0),
+    ])
+
+    let symbolName = isActiveStyle ? spec.selectedSymbol : spec.symbol
+    let weight: UIImage.SymbolWeight = isActiveStyle ? .semibold : .medium
+    let config = UIImage.SymbolConfiguration(pointSize: 18.0, weight: weight)
+    iconView.image = UIImage(systemName: symbolName, withConfiguration: config)
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  func applyColor(_ color: UIColor) {
+    iconView.tintColor = color
+    titleLabel.textColor = color
+  }
+}
+
+/// Weak proxy preventing CADisplayLink <-> UIView retain cycles.
+private final class IosLiquidGlassDisplayLinkProxy: NSObject {
+  weak var target: IosLiquidGlassBarHostView?
+  init(target: IosLiquidGlassBarHostView) {
+    self.target = target
+  }
+  @objc func tick(_ link: CADisplayLink) {
+    target?.stepPhysics(link)
+  }
+}
+
+private final class IosLiquidGlassBarHostView: UIView {
+  static let horizontalMargin: CGFloat = 12.0
+  static let innerHorizontalPadding: CGFloat = 5.0
+  static let capsuleHeight: CGFloat = 62.0
+  static let topClearance: CGFloat = 14.0
+  static let dragThreshold: CGFloat = 7.0
+
+  // Spring tuned to match Apple Music iOS 27 tab-bar loupe flight:
+  // brisk arrival (~200ms) with subtle fluid overshoot and clean settle (~320ms).
+  private static let springStiffness: CGFloat = 390.0
+  private static let springDamping: CGFloat = 27.0 // zeta ≈ 0.68
+
+  var onSelectIndex: ((Int) -> Void)?
+  private(set) var isNativeLiquidGlassActive: Bool = false
+
+  private let capsuleEffectView: UIVisualEffectView
+  private let restingPillView = UIView()
+  private let inactiveItemsRow = UIView()
+  private let inactiveMaskLayer = CAShapeLayer()
+  private let activeMaskContainer = UIView()
+  private let activeItemsRow = UIView()
+  private let loupeEffectView: UIVisualEffectView
+  private var inactiveCells: [IosLiquidGlassItemCell] = []
+  private var activeCells: [IosLiquidGlassItemCell] = []
+
+  private var specs: [IosLiquidGlassTabSpec] = [
+    IosLiquidGlassTabSpec(label: "ホーム", symbol: "house", selectedSymbol: "house.fill"),
+    IosLiquidGlassTabSpec(label: "TV視聴", symbol: "tv", selectedSymbol: "tv.fill"),
+    IosLiquidGlassTabSpec(label: "予約", symbol: "calendar", selectedSymbol: "calendar"),
+    IosLiquidGlassTabSpec(label: "録画済み", symbol: "play.square.stack", selectedSymbol: "play.square.stack.fill"),
+    IosLiquidGlassTabSpec(label: "番組表", symbol: "rectangle.split.3x1", selectedSymbol: "rectangle.split.3x1.fill"),
+    IosLiquidGlassTabSpec(label: "設定", symbol: "gearshape", selectedSymbol: "gearshape.fill"),
+  ]
+
+  private var selectedIndex: Int = 0
+  private var isDarkMode: Bool = false
+  private var isTorneStyle: Bool = false
+  private var bottomMargin: CGFloat = 12.0
+
+  // 120fps physics state (synchronized across pill, blue mask & clear-glass loupe)
+  private var displayLink: CADisplayLink?
+  private var lastTickTimestamp: CFTimeInterval = 0.0
+  private var pillPos: CGFloat = 0.0
+  private var pillVel: CGFloat = 0.0
+  private var targetPos: CGFloat = 0.0
+  private var loupeAmount: CGFloat = 0.0
+  private var loupeTarget: CGFloat = 0.0
+  private var loupeHoldUntil: CFTimeInterval = 0.0
+  private var pulseBump: CGFloat = 0.0
+  private var capsuleNudgeX: CGFloat = 0.0
+
+  // Direct touch / horizontal drag tracking
+  private var touchDownInCapsule: CGPoint = .zero
+  private var lastTouchXInCapsule: CGFloat = 0.0
+  private var lastTouchTimestamp: TimeInterval = 0.0
+  private var dragVelocityIndexPerSec: CGFloat = 0.0
+  private var isDragging: Bool = false
+  private var isPressing: Bool = false
+  private var pressedTabIndex: Int = 0
+  private var lastHoveredDragIndex: Int = 0
+  private var grabOffsetIndex: CGFloat = 0.0
+  private let selectionFeedback = UISelectionFeedbackGenerator()
+
+  override init(frame: CGRect) {
+    #if compiler(>=6.2)
+    if #available(iOS 26.0, *) {
+      let regularGlass = UIGlassEffect(style: .regular)
+      regularGlass.isInteractive = true
+      self.capsuleEffectView = UIVisualEffectView(effect: regularGlass)
+
+      let clearGlass = UIGlassEffect(style: .clear)
+      clearGlass.isInteractive = true
+      self.loupeEffectView = UIVisualEffectView(effect: clearGlass)
+      self.isNativeLiquidGlassActive = true
+    } else {
+      self.capsuleEffectView = UIVisualEffectView(
+        effect: UIBlurEffect(style: .systemChromeMaterial)
+      )
+      self.loupeEffectView = UIVisualEffectView(
+        effect: UIBlurEffect(style: .systemUltraThinMaterial)
+      )
+      self.isNativeLiquidGlassActive = false
+    }
+    #else
+    self.capsuleEffectView = UIVisualEffectView(
+      effect: UIBlurEffect(style: .systemChromeMaterial)
+    )
+    self.loupeEffectView = UIVisualEffectView(
+      effect: UIBlurEffect(style: .systemUltraThinMaterial)
+    )
+    self.isNativeLiquidGlassActive = false
+    #endif
+
+    super.init(frame: frame)
+
+    backgroundColor = .clear
+    isOpaque = false
+    clipsToBounds = false
+    isMultipleTouchEnabled = false
+
+    capsuleEffectView.backgroundColor = .clear
+    capsuleEffectView.isOpaque = false
+    capsuleEffectView.isUserInteractionEnabled = false
+    #if compiler(>=6.2)
+    if #available(iOS 26.0, *) {
+      capsuleEffectView.cornerConfiguration = .capsule()
+    } else {
+      capsuleEffectView.clipsToBounds = true
+    }
+    #else
+    capsuleEffectView.clipsToBounds = true
+    #endif
+
+    restingPillView.isUserInteractionEnabled = false
+    restingPillView.isOpaque = false
+    #if compiler(>=6.2)
+    if #available(iOS 26.0, *) {
+      restingPillView.cornerConfiguration = .capsule()
+    }
+    #endif
+
+    inactiveItemsRow.backgroundColor = .clear
+    inactiveItemsRow.isOpaque = false
+    inactiveItemsRow.isUserInteractionEnabled = false
+    inactiveMaskLayer.fillRule = .evenOdd
+    inactiveItemsRow.layer.mask = inactiveMaskLayer
+
+    activeMaskContainer.backgroundColor = .clear
+    activeMaskContainer.isOpaque = false
+    activeMaskContainer.isUserInteractionEnabled = false
+    activeMaskContainer.clipsToBounds = true
+    activeMaskContainer.layer.cornerCurve = .continuous
+
+    activeItemsRow.backgroundColor = .clear
+    activeItemsRow.isOpaque = false
+    activeItemsRow.isUserInteractionEnabled = false
+    activeMaskContainer.addSubview(activeItemsRow)
+
+    loupeEffectView.backgroundColor = .clear
+    loupeEffectView.isOpaque = false
+    loupeEffectView.isUserInteractionEnabled = false
+    loupeEffectView.alpha = 0.0
+    loupeEffectView.isHidden = true
+    #if compiler(>=6.2)
+    if #available(iOS 26.0, *) {
+      loupeEffectView.cornerConfiguration = .capsule()
+    } else {
+      loupeEffectView.clipsToBounds = true
+    }
+    #else
+    loupeEffectView.clipsToBounds = true
+    #endif
+
+    addSubview(capsuleEffectView)
+    capsuleEffectView.contentView.addSubview(restingPillView)
+    capsuleEffectView.contentView.addSubview(inactiveItemsRow)
+    capsuleEffectView.contentView.addSubview(activeMaskContainer)
+    // Clear-glass optical loupe sits directly above the capsule & masked items
+    // so any tap flight or finger drag optically magnifies and refracts the
+    // passing icons (lit blue through activeMaskContainer) & scrolling backdrop.
+    addSubview(loupeEffectView)
+
+    let link = CADisplayLink(
+      target: IosLiquidGlassDisplayLinkProxy(target: self),
+      selector: #selector(IosLiquidGlassDisplayLinkProxy.tick(_:))
+    )
+    link.preferredFrameRateRange = CAFrameRateRange(
+      minimum: 60,
+      maximum: 120,
+      preferred: 120
+    )
+    link.isPaused = true
+    link.add(to: .main, forMode: .common)
+    self.displayLink = link
+
+    rebuildCells()
+    updateThemeColors()
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  deinit {
+    displayLink?.invalidate()
+    displayLink = nil
+  }
+
+  override func removeFromSuperview() {
+    displayLink?.isPaused = true
+    super.removeFromSuperview()
+  }
+
+  override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+    let expanded = capsuleEffectView.frame.insetBy(dx: -4.0, dy: -6.0)
+    return expanded.contains(point) ? self : nil
+  }
+
+  private func wakePhysics() {
+    guard let link = displayLink else { return }
+    if link.isPaused {
+      lastTickTimestamp = CACurrentMediaTime()
+      link.isPaused = false
+    }
+  }
+
+  func applyArguments(_ args: [String: Any], animated: Bool) {
+    if let rawItems = args["items"] as? [[String: Any]], !rawItems.isEmpty {
+      let parsed = rawItems.compactMap { item -> IosLiquidGlassTabSpec? in
+        guard let label = item["label"] as? String else { return nil }
+        let symbol = (item["symbol"] as? String) ?? "circle"
+        let selectedSymbol = (item["selectedSymbol"] as? String) ?? symbol
+        return IosLiquidGlassTabSpec(
+          label: label,
+          symbol: symbol,
+          selectedSymbol: selectedSymbol
+        )
+      }
+      if !parsed.isEmpty && (parsed.count != specs.count || zip(parsed, specs).contains { $0.label != $1.label || $0.symbol != $1.symbol }) {
+        specs = parsed
+        rebuildCells()
+      }
+    }
+
+    if let dark = args["isDark"] as? Bool {
+      isDarkMode = dark
+    }
+    if let torne = args["torneStyle"] as? Bool {
+      isTorneStyle = torne
+    }
+    if let bm = (args["bottomMargin"] as? NSNumber)?.doubleValue {
+      bottomMargin = CGFloat(max(4.0, bm))
+    }
+
+    let nextIndex = max(
+      0,
+      min(
+        max(0, specs.count - 1),
+        (args["selectedIndex"] as? NSNumber)?.intValue ?? selectedIndex
+      )
+    )
+    let indexChanged = nextIndex != selectedIndex
+    selectedIndex = nextIndex
+
+    overrideUserInterfaceStyle = isDarkMode ? .dark : .light
+    updateThemeColors()
+    setNeedsLayout()
+
+    // Only drive a new flight when changed externally (never interrupt an
+    // ongoing native tap flight when Flutter echoes back the same index).
+    if indexChanged && !isDragging && !isPressing {
+      if animated && !UIAccessibility.isReduceMotionEnabled {
+        launchLoupeFlight(to: nextIndex, releaseVelocity: nil)
+      } else {
+        targetPos = CGFloat(nextIndex)
+        pillPos = targetPos
+        pillVel = 0.0
+        loupeAmount = 0.0
+        loupeTarget = 0.0
+        applyVisualState()
+      }
+    } else if !animated && !isDragging && !isPressing {
+      targetPos = CGFloat(nextIndex)
+      pillPos = targetPos
+      pillVel = 0.0
+      applyVisualState()
+    }
+  }
+
+  private func rebuildCells() {
+    for c in inactiveCells { c.removeFromSuperview() }
+    for c in activeCells { c.removeFromSuperview() }
+    inactiveCells = specs.map { IosLiquidGlassItemCell(spec: $0, isActiveStyle: false) }
+    activeCells = specs.map { IosLiquidGlassItemCell(spec: $0, isActiveStyle: true) }
+    for c in inactiveCells { inactiveItemsRow.addSubview(c) }
+    for c in activeCells { activeItemsRow.addSubview(c) }
+    updateThemeColors()
+    setNeedsLayout()
+  }
+
+  private func updateThemeColors() {
+    // Clean, subtle resting pill matching Apple Music iOS 27 (no heavy dark blob).
+    if isDarkMode {
+      restingPillView.backgroundColor = UIColor.white.withAlphaComponent(0.14)
+    } else {
+      restingPillView.backgroundColor = UIColor.black.withAlphaComponent(0.055)
+    }
+
+    if !isNativeLiquidGlassActive {
+      capsuleEffectView.layer.borderWidth = 0.75
+      capsuleEffectView.layer.borderColor = (isDarkMode
+        ? UIColor.white.withAlphaComponent(0.22)
+        : UIColor.white.withAlphaComponent(0.75)
+      ).cgColor
+    }
+
+    let accent: UIColor
+    if isDarkMode {
+      accent = UIColor(red: 0.45, green: 0.76, blue: 1.0, alpha: 1.0)
+    } else if isTorneStyle {
+      accent = UIColor(red: 0.0, green: 0.48, blue: 0.96, alpha: 1.0)
+    } else {
+      accent = UIColor.systemBlue
+    }
+    let inactive = isDarkMode
+      ? UIColor.white.withAlphaComponent(0.90)
+      : UIColor.label.withAlphaComponent(0.88)
+
+    for c in inactiveCells { c.applyColor(inactive) }
+    for c in activeCells { c.applyColor(accent) }
+  }
+
+  private var capsuleRect: CGRect {
+    let w = max(120.0, bounds.width - Self.horizontalMargin * 2.0)
+    let h = min(Self.capsuleHeight, max(48.0, bounds.height - bottomMargin - Self.topClearance))
+    let y = max(Self.topClearance, bounds.height - bottomMargin - h)
+    return CGRect(x: Self.horizontalMargin, y: y, width: w, height: h)
+  }
+
+  private func slotWidth(in capsuleSize: CGSize) -> CGFloat {
+    let count = max(1, specs.count)
+    let innerW = max(1.0, capsuleSize.width - Self.innerHorizontalPadding * 2.0)
+    return innerW / CGFloat(count)
+  }
+
+  private func restingPillFrameInCapsule(atIndex idx: CGFloat) -> CGRect {
+    let size = capsuleEffectView.bounds.size
+    guard size.width > 0, size.height > 0, !specs.isEmpty else { return .zero }
+    let sw = slotWidth(in: size)
+    let pillW = max(44.0, sw + 4.0)
+    let pillH = max(36.0, size.height - 8.0)
+    let centerX = Self.innerHorizontalPadding + (idx + 0.5) * sw
+    let rawX = centerX - pillW * 0.5
+    let clampedX = min(max(rawX, 3.0), max(3.0, size.width - pillW - 3.0))
+    return CGRect(x: clampedX, y: (size.height - pillH) * 0.5, width: pillW, height: pillH)
+  }
+
+  private func launchLoupeFlight(to index: Int, releaseVelocity: CGFloat?) {
+    let clamped = max(0, min(max(0, specs.count - 1), index))
+    let dist = abs(CGFloat(clamped) - pillPos)
+    targetPos = CGFloat(clamped)
+
+    if UIAccessibility.isReduceMotionEnabled {
+      pillPos = targetPos
+      pillVel = 0.0
+      loupeAmount = 0.0
+      loupeTarget = 0.0
+      pulseBump = 0.0
+      applyVisualState()
+      return
+    }
+
+    if let v = releaseVelocity {
+      pillVel = min(max(v, -28.0), 28.0)
+    } else if dist > 0.05 {
+      // Give taps a lively initial impulse toward the destination so the
+      // clear-glass droplet immediately stretches & glides like Apple Music.
+      let dir: CGFloat = targetPos > pillPos ? 1.0 : -1.0
+      let boost = min(14.0, 4.5 + dist * 2.4)
+      pillVel = pillVel * 0.35 + dir * boost
+    }
+
+    let now = CACurrentMediaTime()
+    loupeTarget = 1.0
+    if dist < 0.05 {
+      // Same-tab tap (e.g. rapid 5-tap): crisp glass droplet pop in place.
+      pulseBump = 1.0
+      loupeHoldUntil = max(loupeHoldUntil, now + 0.13)
+    } else {
+      // Tab-to-tab flight: keep clear-glass loupe blooming through arrival
+      // and overshoot before melting seamlessly back into the resting pill.
+      let holdDuration = dist > 1.5 ? 0.21 : 0.17
+      loupeHoldUntil = max(loupeHoldUntil, now + holdDuration)
+      capsuleNudgeX = (targetPos > pillPos ? 1.0 : -1.0) * min(2.2, 0.8 + dist * 0.35)
+    }
+    wakePhysics()
+  }
+
+  @objc func stepPhysics(_ link: CADisplayLink) {
+    let now = CACurrentMediaTime()
+    let rawDt = now - lastTickTimestamp
+    lastTickTimestamp = now
+    let dt = CGFloat(min(max(rawDt, 1.0 / 240.0), 1.0 / 30.0))
+
+    // 1. Update horizontal spring position when not directly held by finger
+    if !isDragging {
+      // Sub-stepped semi-implicit Euler for unconditional 120Hz/60Hz stability
+      let subSteps = 2
+      let h = dt / CGFloat(subSteps)
+      for _ in 0..<subSteps {
+        let accel = -Self.springStiffness * (pillPos - targetPos) - Self.springDamping * pillVel
+        pillVel += accel * h
+        pillPos += pillVel * h
+      }
+    }
+
+    // 2. Decide whether clear-glass loupe should stay active or begin melting
+    if !isPressing && !isDragging {
+      let distToTarget = abs(pillPos - targetPos)
+      let stillFlying = distToTarget > 0.10 || abs(pillVel) > 0.75
+      if !stillFlying && now >= loupeHoldUntil {
+        loupeTarget = 0.0
+      }
+    }
+
+    // 3. Smoothly animate loupe bloom (fast crisp pop-in, silky glass melt-out)
+    let loupeRate: CGFloat = loupeTarget > loupeAmount ? 32.0 : 12.5
+    let alphaStep = 1.0 - exp(-loupeRate * dt)
+    loupeAmount += (loupeTarget - loupeAmount) * alphaStep
+
+    // 4. Decay same-tab pulse bump & subtle capsule recoil
+    pulseBump *= exp(-16.0 * dt)
+    capsuleNudgeX *= exp(-18.0 * dt)
+
+    applyVisualState()
+
+    // 5. Pause displayLink when completely settled (0% idle CPU/GPU cost)
+    let settled =
+      !isPressing &&
+      !isDragging &&
+      loupeTarget < 0.01 &&
+      loupeAmount < 0.003 &&
+      abs(pillPos - targetPos) < 0.001 &&
+      abs(pillVel) < 0.01 &&
+      pulseBump < 0.003 &&
+      abs(capsuleNudgeX) < 0.01
+
+    if settled {
+      pillPos = targetPos
+      pillVel = 0.0
+      loupeAmount = 0.0
+      pulseBump = 0.0
+      capsuleNudgeX = 0.0
+      applyVisualState()
+      displayLink?.isPaused = true
+    }
+  }
+
+  private func applyVisualState() {
+    let capSize = capsuleEffectView.bounds.size
+    guard capSize.width > 0, capSize.height > 0 else { return }
+
+    let restingLocal = restingPillFrameInCapsule(atIndex: pillPos)
+    guard restingLocal.width > 0, restingLocal.height > 0 else { return }
+
+    let speed = isDragging ? abs(dragVelocityIndexPerSec) : abs(pillVel)
+    let velStretch = min(0.24, speed * 0.015) * max(loupeAmount, isDragging ? 1.0 : 0.0)
+    let bloom = min(1.25, loupeAmount + pulseBump * 0.14)
+
+    // Subtle horizontal recoil on the outer glass capsule during brisk jumps
+    let baseCap = capsuleRect
+    let shiftedCap = baseCap.offsetBy(dx: capsuleNudgeX, dy: 0.0)
+    if capsuleEffectView.frame != shiftedCap {
+      capsuleEffectView.frame = shiftedCap
+    }
+
+    // Resting pill melts away cleanly whenever the clear-glass loupe blooms
+    restingPillView.frame = restingLocal
+    restingPillView.alpha = max(0.0, 1.0 - loupeAmount * 1.45)
+    if !isNativeLiquidGlassActive {
+      restingPillView.layer.cornerRadius = restingLocal.height * 0.5
+    }
+
+    // Clear-glass optical loupe blooms outside the top/bottom capsule edge
+    // (~70pt tall over a 62pt capsule), matching Apple Music iOS 27 frames.
+    let loupeW = restingLocal.width * (1.0 + 0.24 * bloom + velStretch)
+    let loupeH = restingLocal.height * (1.0 + 0.30 * bloom - velStretch * 0.20)
+    let centerInCapsule = CGPoint(x: restingLocal.midX, y: restingLocal.midY)
+
+    let loupeCenterInHost = CGPoint(
+      x: capsuleEffectView.frame.minX + centerInCapsule.x,
+      y: capsuleEffectView.frame.minY + centerInCapsule.y
+    )
+    let loupeVisible = loupeAmount > 0.004
+    loupeEffectView.isHidden = !loupeVisible
+    if loupeVisible {
+      loupeEffectView.bounds = CGRect(x: 0.0, y: 0.0, width: loupeW, height: loupeH)
+      loupeEffectView.center = loupeCenterInHost
+      loupeEffectView.alpha = min(1.0, loupeAmount * 1.35)
+      if !isNativeLiquidGlassActive {
+        loupeEffectView.layer.cornerRadius = loupeH * 0.5
+      }
+    } else {
+      loupeEffectView.alpha = 0.0
+    }
+
+    // Synchronize the blue active-item clipping lens & even-odd inverse mask
+    // with the live pill/loupe geometry so icons passing inside the glass
+    // droplet light up blue seamlessly as they refract.
+    let lensW = restingLocal.width + (loupeW - restingLocal.width) * min(1.0, loupeAmount)
+    let lensH = min(capSize.height, restingLocal.height + (loupeH - restingLocal.height) * min(1.0, loupeAmount))
+    let lensRect = CGRect(
+      x: centerInCapsule.x - lensW * 0.5,
+      y: centerInCapsule.y - lensH * 0.5,
+      width: lensW,
+      height: lensH
+    )
+
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+
+    activeMaskContainer.frame = lensRect
+    activeMaskContainer.layer.cornerRadius = lensRect.height * 0.5
+    activeItemsRow.frame = CGRect(
+      x: -lensRect.minX,
+      y: -lensRect.minY,
+      width: capSize.width,
+      height: capSize.height
+    )
+
+    let cutout = UIBezierPath(rect: capsuleEffectView.contentView.bounds)
+    cutout.append(
+      UIBezierPath(roundedRect: lensRect, cornerRadius: lensRect.height * 0.5)
+    )
+    inactiveMaskLayer.frame = capsuleEffectView.contentView.bounds
+    inactiveMaskLayer.path = cutout.cgPath
+
+    CATransaction.commit()
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    let cap = capsuleRect
+    capsuleEffectView.frame = cap
+    if !isNativeLiquidGlassActive {
+      capsuleEffectView.layer.cornerRadius = cap.height * 0.5
+    }
+
+    inactiveItemsRow.frame = capsuleEffectView.contentView.bounds
+    let sw = slotWidth(in: cap.size)
+    for i in 0..<specs.count {
+      let cellFrame = CGRect(
+        x: Self.innerHorizontalPadding + CGFloat(i) * sw,
+        y: 0.0,
+        width: sw,
+        height: cap.height
+      )
+      if i < inactiveCells.count {
+        inactiveCells[i].frame = cellFrame
+      }
+      if i < activeCells.count {
+        activeCells[i].frame = cellFrame
+      }
+    }
+    applyVisualState()
+  }
+
+  // MARK: - Direct Touch, Tap Glass Flight & Horizontal Slide Scrubbing
+
+  private func indexFromCapsuleX(_ x: CGFloat) -> Int {
+    guard !specs.isEmpty else { return 0 }
+    let sw = slotWidth(in: capsuleEffectView.bounds.size)
+    guard sw > 0 else { return 0 }
+    let raw = Int(floor((x - Self.innerHorizontalPadding) / sw))
+    return max(0, min(specs.count - 1, raw))
+  }
+
+  private func continuousIndexFromCapsuleX(_ x: CGFloat) -> CGFloat {
+    guard specs.count > 1 else { return 0.0 }
+    let sw = slotWidth(in: capsuleEffectView.bounds.size)
+    guard sw > 0 else { return 0.0 }
+    return (x - Self.innerHorizontalPadding - sw * 0.5) / sw
+  }
+
+  private static func rubberBand(_ raw: CGFloat, maxIndex: Int) -> CGFloat {
+    let maxF = CGFloat(max(0, maxIndex))
+    if raw < 0.0 {
+      let over = -raw
+      return -((over * 0.70 * 0.32) / (0.70 + 0.32 * over))
+    }
+    if raw > maxF {
+      let over = raw - maxF
+      return maxF + ((over * 0.70 * 0.32) / (0.70 + 0.32 * over))
+    }
+    return raw
+  }
+
+  private static func projectMomentum(_ current: CGFloat, velocity: CGFloat) -> CGFloat {
+    let decel: CGFloat = 0.990
+    let delta = (velocity / 1000.0) * decel / (1.0 - decel)
+    return current + min(max(delta, -1.5), 1.5)
+  }
+
+  override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+    guard let touch = touches.first, !specs.isEmpty else { return }
+    let pt = touch.location(in: capsuleEffectView)
+    touchDownInCapsule = pt
+    lastTouchXInCapsule = pt.x
+    lastTouchTimestamp = touch.timestamp
+    dragVelocityIndexPerSec = 0.0
+    isDragging = false
+    isPressing = true
+
+    pressedTabIndex = indexFromCapsuleX(pt.x)
+    lastHoveredDragIndex = pressedTabIndex
+    let fingerIdx = continuousIndexFromCapsuleX(pt.x)
+    let dist = abs(fingerIdx - pillPos)
+    grabOffsetIndex = dist <= 0.65 ? (pillPos - fingerIdx) : 0.0
+
+    selectionFeedback.prepare()
+
+    // Bloom the clear-glass loupe immediately on touch-down so every tap &
+    // hold starts from live glass rather than a dull gray circle.
+    if !UIAccessibility.isReduceMotionEnabled {
+      loupeTarget = 1.0
+      wakePhysics()
+    }
+  }
+
+  override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+    guard isPressing, let touch = touches.first, !specs.isEmpty else { return }
+    let pt = touch.location(in: capsuleEffectView)
+    let dxTotal = pt.x - touchDownInCapsule.x
+    let dt = touch.timestamp - lastTouchTimestamp
+    let sw = slotWidth(in: capsuleEffectView.bounds.size)
+    if dt > 0.0005, sw > 0 {
+      let instantV = ((pt.x - lastTouchXInCapsule) / sw) / CGFloat(dt)
+      dragVelocityIndexPerSec = dragVelocityIndexPerSec * 0.45 + instantV * 0.55
+    }
+    lastTouchXInCapsule = pt.x
+    lastTouchTimestamp = touch.timestamp
+
+    if !isDragging && abs(dxTotal) >= Self.dragThreshold {
+      isDragging = true
+      pillVel = 0.0
+      loupeTarget = 1.0
+      wakePhysics()
+    }
+
+    if isDragging {
+      let raw = continuousIndexFromCapsuleX(pt.x) + grabOffsetIndex
+      pillPos = Self.rubberBand(raw, maxIndex: specs.count - 1)
+      let hovered = max(0, min(specs.count - 1, Int(pillPos.rounded())))
+      if hovered != lastHoveredDragIndex {
+        lastHoveredDragIndex = hovered
+        selectionFeedback.selectionChanged()
+        selectionFeedback.prepare()
+      }
+      applyVisualState()
+    }
+  }
+
+  override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+    guard isPressing, let touch = touches.first else { return }
+    let pt = touch.location(in: capsuleEffectView)
+    let wasDragging = isDragging
+    isPressing = false
+    isDragging = false
+
+    if wasDragging {
+      let projected = Self.projectMomentum(pillPos, velocity: dragVelocityIndexPerSec)
+      let target = max(0, min(specs.count - 1, Int(projected.rounded())))
+      let changed = target != selectedIndex
+      selectedIndex = target
+      if changed {
+        selectionFeedback.selectionChanged()
+      }
+      launchLoupeFlight(to: target, releaseVelocity: dragVelocityIndexPerSec)
+      onSelectIndex?(target)
+      return
+    }
+
+    let outVertically = pt.y < -28.0 || pt.y > capsuleEffectView.bounds.height + 32.0
+    if outVertically {
+      loupeTarget = 0.0
+      targetPos = CGFloat(selectedIndex)
+      wakePhysics()
+      return
+    }
+
+    // Crisp tap: immediately fly the blooming clear-glass loupe to the tapped
+    // tab (or pop cleanly in place on same-tab / 5-tap reselects).
+    let tapped = indexFromCapsuleX(pt.x)
+    let changed = tapped != selectedIndex
+    selectedIndex = tapped
+    if changed {
+      selectionFeedback.selectionChanged()
+    }
+    launchLoupeFlight(to: tapped, releaseVelocity: nil)
+    onSelectIndex?(tapped)
+  }
+
+  override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+    isPressing = false
+    isDragging = false
+    loupeTarget = 0.0
+    targetPos = CGFloat(selectedIndex)
+    wakePhysics()
   }
 }

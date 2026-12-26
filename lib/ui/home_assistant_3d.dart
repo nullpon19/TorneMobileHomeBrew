@@ -10,7 +10,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app/providers.dart';
 
-/// Playful motions performed by Nasuka while hovering on Home or loading.
+/// Playful motions, props & parody costumes performed by Nasuka while
+/// hovering on Home or loading (30 varieties total).
 enum NasukaAction {
   float,
   wink,
@@ -23,6 +24,28 @@ enum NasukaAction {
   nod,
   bounceSpin,
   snooze,
+  // New gestures & emotions
+  blushShy,
+  heartPop,
+  backFloat,
+  figureEight,
+  // New prop actions
+  remoteClick,
+  popcorn,
+  magnifier,
+  sunglasses,
+  headphones,
+  teaBreak,
+  readGuide,
+  ideaBulb,
+  cheerFlag,
+  // Character-inspired parody costumes
+  detective,
+  robotCat,
+  chefHat,
+  heroCape,
+  royalCrown,
+  ninja,
 }
 
 /// Immutable pose snapshot consumed by [Nasuka3dPainter].
@@ -143,6 +166,10 @@ class Nasuka3dPainter extends CustomPainter {
   static const Color _bodyMid = Color(0xFF5D2A82);
   static const Color _bodyShadow = Color(0xFF2D0F45);
   static const Color _bodyRim = Color(0x78C49AF0);
+  static const Color _robotBlueLight = Color(0xFF5BCEFF);
+  static const Color _robotBlueMid = Color(0xFF1497E8);
+  static const Color _robotBlueShadow = Color(0xFF0A5594);
+  static const Color _robotBlueRim = Color(0x90B5ECFF);
   static const Color _beakHighlight = Color(0xFFA2AA6E);
   static const Color _beakLight = Color(0xFF7B844C);
   static const Color _beakDark = Color(0xFF4B522D);
@@ -212,6 +239,15 @@ class Nasuka3dPainter extends CustomPainter {
         ? (0.14 + 0.36 * math.sin(t * 14.0).abs())
         : 0.14;
     var winking = false;
+    var robotCatBlend = 0.0;
+    var propBlend = 0.0;
+
+    double propEnvelope(double a) {
+      if (a <= 0.0 || a >= 1.0) return 0.0;
+      if (a < 0.14) return Curves.easeOutBack.transform(a / 0.14).clamp(0.0, 1.12);
+      if (a > 0.86) return ((1.0 - a) / 0.14).clamp(0.0, 1.0);
+      return 1.0;
+    }
 
     double? ringCenterZ;
     var hasRing = false;
@@ -422,6 +458,149 @@ class Nasuka3dPainter extends CustomPainter {
             flapAngle = 0.72 * pop;
             mouthOpen = 0.42 * pop;
           }
+        case NasukaAction.blushShy:
+          propBlend = propEnvelope(act);
+          final shy = math.sin(act * math.pi * 4.0);
+          bodyRoll += 0.22 * math.sin(act * math.pi) + 0.07 * shy;
+          bodyYaw += 0.20 * math.sin(act * math.pi * 2.0);
+          winking = act > 0.18 && act < 0.82;
+          flapAngle = 0.28 * shy.abs();
+        case NasukaAction.heartPop:
+          propBlend = propEnvelope(act);
+          final jump = math.sin(act * math.pi * 3.0).abs();
+          bodyPos = _Vec3(bodyPos.x, bodyPos.y + 0.18 * jump, bodyPos.z);
+          flapAngle = 0.65 * math.sin(act * math.pi * 6.0);
+          mouthOpen = math.max(mouthOpen, 0.26 + 0.24 * jump);
+        case NasukaAction.backFloat:
+          final ease = math.sin(act * math.pi);
+          bodyRoll += math.pi * 0.92 * ease;
+          bodyPitch -= 0.18 * ease;
+          bodyPos = _Vec3(
+            bodyPos.x + 0.06 * math.sin(act * math.pi * 2.0),
+            bodyPos.y + 0.08 * ease,
+            bodyPos.z,
+          );
+          winking = act > 0.25 && act < 0.75;
+          flapAngle = 0.22 * math.sin(act * math.pi * 4.0);
+        case NasukaAction.figureEight:
+          final theta = act * math.pi * 2.0;
+          bodyPos = _Vec3(
+            0.26 * math.sin(theta),
+            bodyPos.y + 0.13 * math.sin(theta * 2.0),
+            0.18 * math.cos(theta),
+          );
+          bodyYaw += 0.42 * math.cos(theta);
+          bodyRoll += 0.24 * math.sin(theta);
+          swimAmp = 0.17;
+          swimPhase = t * 3.2 + act * math.pi * 8.0;
+          flapAngle = 0.42 * math.sin(theta * 2.0);
+        case NasukaAction.remoteClick:
+          propBlend = propEnvelope(act);
+          final click = math.sin(act * math.pi * 6.0).abs();
+          bodyYaw += 0.16 * propBlend;
+          bodyPitch += 0.08 * click;
+          flapAngle = 0.30 * click;
+        case NasukaAction.popcorn:
+          propBlend = propEnvelope(act);
+          final munch = math.sin(act * math.pi * 10.0).abs();
+          bodyPos = _Vec3(bodyPos.x, bodyPos.y + 0.05 * munch, bodyPos.z);
+          mouthOpen = math.max(mouthOpen, 0.18 + 0.40 * munch);
+          flapAngle = 0.22 * munch;
+        case NasukaAction.magnifier:
+          propBlend = propEnvelope(act);
+          final scan = math.sin(act * math.pi * 2.0);
+          bodyYaw += 0.34 * scan;
+          bodyPitch += 0.10 * math.cos(act * math.pi * 2.0);
+          bodyPos = _Vec3(0.08 * scan, bodyPos.y + 0.05 * propBlend, bodyPos.z);
+        case NasukaAction.sunglasses:
+          propBlend = propEnvelope(act);
+          final cool = propBlend.clamp(0.0, 1.0);
+          bodyPitch -= 0.12 * cool;
+          bodyYaw += 0.22 * cool;
+          bodyRoll -= 0.10 * cool;
+        case NasukaAction.headphones:
+          propBlend = propEnvelope(act);
+          final groove = math.sin(act * math.pi * 6.0);
+          bodyRoll += 0.18 * groove;
+          bodyPos = _Vec3(
+            bodyPos.x + 0.05 * groove,
+            bodyPos.y + 0.08 * groove.abs(),
+            bodyPos.z,
+          );
+          flapAngle = 0.40 * groove;
+          winking = groove > 0.45;
+        case NasukaAction.teaBreak:
+          propBlend = propEnvelope(act);
+          final sip = math.sin(act * math.pi * 2.0).clamp(0.0, 1.0);
+          bodyPitch += 0.14 * sip;
+          bodyRoll += 0.06 * math.sin(act * math.pi);
+          winking = sip > 0.35;
+        case NasukaAction.readGuide:
+          propBlend = propEnvelope(act);
+          final scan = math.sin(act * math.pi * 4.0);
+          bodyPitch += 0.16 * propBlend.clamp(0.0, 1.0);
+          bodyYaw += 0.14 * scan;
+        case NasukaAction.ideaBulb:
+          propBlend = propEnvelope(act);
+          final pop = act < 0.35
+              ? math.sin((act / 0.35) * math.pi)
+              : 0.0;
+          bodyPos = _Vec3(bodyPos.x, bodyPos.y + 0.20 * pop, bodyPos.z);
+          flapAngle = 0.68 * pop + 0.18 * math.sin(act * math.pi * 4.0);
+          mouthOpen = math.max(mouthOpen, 0.36 * pop + 0.18);
+        case NasukaAction.cheerFlag:
+          propBlend = propEnvelope(act);
+          final wave = math.sin(act * math.pi * 8.0);
+          bodyPos = _Vec3(bodyPos.x, bodyPos.y + 0.14 * wave.abs(), bodyPos.z);
+          bodyRoll += 0.16 * wave;
+          flapAngle = 0.72 * wave;
+          mouthOpen = math.max(mouthOpen, 0.28 + 0.24 * wave.abs());
+        case NasukaAction.detective:
+          propBlend = propEnvelope(act);
+          final poseT = propBlend.clamp(0.0, 1.0);
+          bodyYaw += 0.26 * poseT;
+          bodyRoll += 0.12 * math.sin(act * math.pi * 2.0);
+          bodyPitch -= 0.06 * poseT;
+        case NasukaAction.robotCat:
+          propBlend = propEnvelope(act);
+          robotCatBlend = propBlend.clamp(0.0, 1.0);
+          final hover = math.sin(act * math.pi * 3.0);
+          bodyPos = _Vec3(
+            bodyPos.x + 0.05 * hover,
+            bodyPos.y + 0.22 * robotCatBlend + 0.05 * math.cos(act * math.pi * 4.0),
+            bodyPos.z,
+          );
+          bodyYaw += 0.24 * robotCatBlend;
+          flapAngle = 0.35 * math.sin(act * math.pi * 6.0);
+          mouthOpen = math.max(mouthOpen, 0.24 * robotCatBlend);
+        case NasukaAction.chefHat:
+          propBlend = propEnvelope(act);
+          final toss = math.sin(act * math.pi * 6.0).abs();
+          bodyPos = _Vec3(bodyPos.x, bodyPos.y + 0.09 * toss, bodyPos.z);
+          bodyRoll += 0.10 * math.sin(act * math.pi * 4.0);
+          flapAngle = 0.55 * toss;
+        case NasukaAction.heroCape:
+          propBlend = propEnvelope(act);
+          final hero = propBlend.clamp(0.0, 1.0);
+          bodyPos = _Vec3(bodyPos.x, bodyPos.y + 0.16 * hero, bodyPos.z);
+          bodyPitch -= 0.16 * hero;
+          bodyYaw += 0.18 * hero;
+          flapAngle = 0.45 * math.sin(act * math.pi * 4.0);
+        case NasukaAction.royalCrown:
+          propBlend = propEnvelope(act);
+          final regal = math.sin(act * math.pi * 2.0);
+          bodyPitch += 0.12 * regal;
+          bodyPos = _Vec3(bodyPos.x, bodyPos.y + 0.08 * propBlend.clamp(0.0, 1.0), bodyPos.z);
+        case NasukaAction.ninja:
+          propBlend = propEnvelope(act);
+          final dash = math.sin(act * math.pi * 4.0);
+          bodyPos = _Vec3(
+            bodyPos.x + 0.14 * dash,
+            bodyPos.y + 0.10 * dash.abs(),
+            bodyPos.z,
+          );
+          bodyYaw += 0.24 * propBlend.clamp(0.0, 1.0);
+          flapAngle = 0.50 * dash;
       }
     }
 
@@ -457,6 +636,17 @@ class Nasuka3dPainter extends CustomPainter {
     }
 
     if (bodyOpacity > 0.01) {
+      if (pose.stage == HomeAssistantStage.idle && propBlend > 0.01) {
+        _drawBackgroundProp(
+          canvas,
+          size: size,
+          xform: xform,
+          action: pose.action,
+          act: act,
+          propBlend: propBlend,
+          opacity: bodyOpacity,
+        );
+      }
       _drawNasukaSlice(
         canvas,
         size: size,
@@ -470,7 +660,21 @@ class Nasuka3dPainter extends CustomPainter {
         winking: winking,
         sad: isSad,
         drawRim: true,
+        robotCatBlend: robotCatBlend,
       );
+      if (pose.stage == HomeAssistantStage.idle &&
+          (propBlend > 0.01 || pose.action == NasukaAction.snooze)) {
+        _drawForegroundProp(
+          canvas,
+          size: size,
+          xform: xform,
+          action: pose.action,
+          act: act,
+          propBlend: pose.action == NasukaAction.snooze ? 1.0 : propBlend,
+          opacity: bodyOpacity,
+          bodyScale: bodyScale,
+        );
+      }
     }
 
     if (hasRing) {
@@ -614,6 +818,7 @@ class Nasuka3dPainter extends CustomPainter {
     double opacity, {
     List<_SpineNode>? shaderBoundsNodes,
     bool drawRim = true,
+    double robotCatBlend = 0.0,
   }) {
     if (nodes.isEmpty) return;
     final bodyPath = _buildSmoothCapsuleEnvelopePath(nodes);
@@ -621,20 +826,25 @@ class Nasuka3dPainter extends CustomPainter {
     final bounds = _buildSmoothCapsuleEnvelopePath(boundsSource).getBounds();
     if (bounds.isEmpty) return;
 
+    final cLight = Color.lerp(_bodyLight, _robotBlueLight, robotCatBlend)!;
+    final cMid = Color.lerp(_bodyMid, _robotBlueMid, robotCatBlend)!;
+    final cShadow = Color.lerp(_bodyShadow, _robotBlueShadow, robotCatBlend)!;
+    final cRim = Color.lerp(_bodyRim, _robotBlueRim, robotCatBlend)!;
+
     final alpha = (opacity * 255.0).round().clamp(0, 255);
-    // 1) Luminous lavender rim pass separating the dark eggplant body from dark backgrounds.
+    // 1) Luminous rim pass separating the body from dark backgrounds.
     if (drawRim) {
       canvas.drawPath(
         bodyPath,
         Paint()
-          ..color = _bodyRim.withAlpha((_bodyRim.a * opacity * 255).round())
+          ..color = cRim.withAlpha((cRim.a * opacity * 255).round())
           ..style = PaintingStyle.stroke
           ..strokeWidth = 2.3
           ..strokeJoin = StrokeJoin.round,
       );
     }
 
-    // 2) Smooth glossy eggplant shading fill across the entire silhouette.
+    // 2) Smooth glossy shading fill across the entire silhouette.
     final centerHint = Offset(
       bounds.left + bounds.width * 0.34,
       bounds.top + bounds.height * 0.28,
@@ -647,9 +857,9 @@ class Nasuka3dPainter extends CustomPainter {
       ),
       radius: 1.15,
       colors: [
-        _bodyLight.withAlpha(alpha),
-        _bodyMid.withAlpha(alpha),
-        _bodyShadow.withAlpha(alpha),
+        cLight.withAlpha(alpha),
+        cMid.withAlpha(alpha),
+        cShadow.withAlpha(alpha),
       ],
       stops: const [0.0, 0.52, 1.0],
     ).createShader(Rect.fromCircle(center: bounds.center, radius: gradRadius));
@@ -662,7 +872,7 @@ class Nasuka3dPainter extends CustomPainter {
         ..isAntiAlias = true,
     );
 
-    // 3) Waxy upper-back eggplant sheen & soft purple ambient bounce clipped to silhouette.
+    // 3) Waxy upper-back sheen & soft ambient bounce clipped to silhouette.
     canvas.save();
     canvas.clipPath(bodyPath);
     canvas.drawOval(
@@ -688,7 +898,8 @@ class Nasuka3dPainter extends CustomPainter {
         height: bounds.height * 0.30,
       ),
       Paint()
-        ..color = const Color(0xFF8A54BD).withAlpha((0.22 * alpha).round())
+        ..color = Color.lerp(const Color(0xFF8A54BD), const Color(0xFF7AD9FF), robotCatBlend)!
+            .withAlpha((0.22 * alpha).round())
         ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4),
     );
     canvas.restore();
@@ -709,6 +920,7 @@ class Nasuka3dPainter extends CustomPainter {
     double? ringCutoffWorldZ,
     bool? drawBehindRing,
     bool drawRim = true,
+    double robotCatBlend = 0.0,
   }) {
     final allNodes = _buildSpineNodes(size, xform, bodyScale);
     final nodes = ringCutoffWorldZ == null || drawBehindRing == null
@@ -816,6 +1028,7 @@ class Nasuka3dPainter extends CustomPainter {
       opacity,
       shaderBoundsNodes: allNodes,
       drawRim: drawRim,
+      robotCatBlend: robotCatBlend,
     );
     for (final p in frontParts) {
       p.draw(canvas);
@@ -1577,5 +1790,978 @@ class Nasuka3dPainter extends CustomPainter {
           ..strokeWidth = 1.6,
       );
     }
+  }
+
+  /// Draws props positioned behind Nasuka's body (e.g., hero cape, pink portal door).
+  void _drawBackgroundProp(
+    Canvas canvas, {
+    required Size size,
+    required _Vec3 Function(_Vec3) xform,
+    required NasukaAction action,
+    required double act,
+    required double propBlend,
+    required double opacity,
+  }) {
+    final a = (propBlend.clamp(0.0, 1.0) * opacity * 255.0).round().clamp(0, 255);
+    if (a <= 2) return;
+
+    if (action == NasukaAction.heroCape) {
+      final neck = _project(xform(const _Vec3(0.0, 0.20, 0.25)), size).screen;
+      final flutter = math.sin(act * math.pi * 10.0) * 5.0;
+      final capeLen = size.width * 0.36;
+      final capeH = size.height * 0.30;
+      final path = Path()
+        ..moveTo(neck.dx - 4, neck.dy - 2)
+        ..quadraticBezierTo(
+          neck.dx + capeLen * 0.55,
+          neck.dy - capeH * 0.45 + flutter,
+          neck.dx + capeLen,
+          neck.dy + capeH * 0.10 - flutter,
+        )
+        ..quadraticBezierTo(
+          neck.dx + capeLen * 0.72,
+          neck.dy + capeH * 0.65 + flutter * 0.7,
+          neck.dx + capeLen * 0.16,
+          neck.dy + capeH * 0.55,
+        )
+        ..close();
+      canvas.drawPath(
+        path,
+        Paint()
+          ..shader = LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              const Color(0xFFFF3B30).withAlpha(a),
+              const Color(0xFFC62828).withAlpha(a),
+              const Color(0xFF7F0000).withAlpha(a),
+            ],
+          ).createShader(path.getBounds())
+          ..style = PaintingStyle.fill,
+      );
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = const Color(0xFFFFD54F).withAlpha((a * 0.85).round())
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.3,
+      );
+    } else if (action == NasukaAction.robotCat) {
+      // Pink portal door silhouette softly appearing behind Nasuka
+      final doorCenter = Offset(size.width * 0.78, size.height * 0.52);
+      final dw = size.width * 0.23 * propBlend.clamp(0.0, 1.0);
+      final dh = size.height * 0.44 * propBlend.clamp(0.0, 1.0);
+      final outerRect = Rect.fromCenter(
+        center: doorCenter,
+        width: dw,
+        height: dh,
+      );
+      final doorAlpha = (a * 0.88).round();
+      // Frame
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(outerRect, const Radius.circular(3)),
+        Paint()..color = const Color(0xFFF06292).withAlpha(doorAlpha),
+      );
+      // Warm glowing interior
+      final innerRect = outerRect.deflate(2.5);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(innerRect, const Radius.circular(2)),
+        Paint()
+          ..shader = LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [
+              const Color(0xFFFFF59D).withAlpha(doorAlpha),
+              const Color(0xFFFFB74D).withAlpha(doorAlpha),
+            ],
+          ).createShader(innerRect),
+      );
+      // Slightly ajar pink door leaf + golden doorknob
+      final leaf = Path()
+        ..moveTo(innerRect.left, innerRect.top)
+        ..lineTo(innerRect.left + innerRect.width * 0.58, innerRect.top + 3.0)
+        ..lineTo(innerRect.left + innerRect.width * 0.58, innerRect.bottom - 2.0)
+        ..lineTo(innerRect.left, innerRect.bottom)
+        ..close();
+      canvas.drawPath(
+        leaf,
+        Paint()..color = const Color(0xFFF48FB1).withAlpha(doorAlpha),
+      );
+      canvas.drawCircle(
+        Offset(innerRect.left + innerRect.width * 0.45, innerRect.center.dy),
+        2.1,
+        Paint()..color = const Color(0xFFFFD54F).withAlpha(doorAlpha),
+      );
+    }
+  }
+
+  /// Draws foreground props, particles & parody costume accessories synced to
+  /// Nasuka's live 3D head/chest/flipper anchors.
+  void _drawForegroundProp(
+    Canvas canvas, {
+    required Size size,
+    required _Vec3 Function(_Vec3) xform,
+    required NasukaAction action,
+    required double act,
+    required double propBlend,
+    required double opacity,
+    required double bodyScale,
+  }) {
+    final pBlend = propBlend.clamp(0.0, 1.0);
+    final a = (pBlend * opacity * 255.0).round().clamp(0, 255);
+    if (a <= 2) return;
+
+    final headTop = _project(xform(const _Vec3(0.0, 0.72, 0.34)), size);
+    final eyePos = _project(xform(const _Vec3(0.32, 0.30, 0.68)), size);
+    final cheekPos = _project(xform(const _Vec3(0.36, 0.14, 0.62)), size);
+    final neckPos = _project(xform(const _Vec3(0.10, -0.02, 0.58)), size);
+    final bellyPos = _project(xform(const _Vec3(0.18, -0.14, 0.34)), size);
+    final flipperPos = _project(xform(const _Vec3(0.68, -0.26, 0.24)), size);
+    final scalePx = math.min(size.width, size.height) / 120.0;
+
+    switch (action) {
+      case NasukaAction.snooze:
+        if (act < 0.78) {
+          final sleepP = act / 0.78;
+          final snout = _project(xform(const _Vec3(0.0, 0.12, 1.32)), size).screen;
+          final bubbleR = (3.5 + 3.5 * math.sin(sleepP * math.pi * 3.0).abs()) * scalePx;
+          canvas.drawCircle(
+            snout + Offset(-bubbleR * 0.8, bubbleR * 0.2),
+            bubbleR,
+            Paint()..color = const Color(0x99B3E5FC),
+          );
+          canvas.drawCircle(
+            snout + Offset(-bubbleR * 0.8, bubbleR * 0.2),
+            bubbleR,
+            Paint()
+              ..color = const Color(0xDDFFFFFF)
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.0,
+          );
+          for (var i = 0; i < 3; i++) {
+            final phase = ((sleepP * 1.8 + i * 0.33) % 1.0);
+            final zAlpha = ((1.0 - phase) * 230).round().clamp(0, 255);
+            final zx = headTop.screen.dx - 8.0 * scalePx + i * 7.0 * scalePx + math.sin(phase * 6.0) * 3.0;
+            final zy = headTop.screen.dy - 4.0 * scalePx - phase * 24.0 * scalePx;
+            _drawTinyGlyph(
+              canvas,
+              'Z',
+              Offset(zx, zy),
+              fontSize: (8.5 + i * 2.2) * scalePx,
+              color: Color.fromARGB(zAlpha, 129, 212, 250),
+            );
+          }
+        }
+      case NasukaAction.blushShy:
+        final blushPaint = Paint()
+          ..color = const Color(0xFFFF6E9C).withAlpha((a * 0.65).round())
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 3.0);
+        canvas.drawOval(
+          Rect.fromCenter(
+            center: cheekPos.screen + Offset(3.0 * scalePx, 3.0 * scalePx),
+            width: 12.0 * scalePx,
+            height: 7.0 * scalePx,
+          ),
+          blushPaint,
+        );
+      case NasukaAction.heartPop:
+        for (var i = 0; i < 5; i++) {
+          final phase = ((act * 1.5 + i * 0.18) % 1.0);
+          final hAlpha = ((1.0 - phase) * a).round().clamp(0, 255);
+          final angle = -math.pi * 0.85 + i * 0.42;
+          final dist = (18.0 + phase * 28.0) * scalePx;
+          final c = headTop.screen +
+              Offset(math.cos(angle) * dist, math.sin(angle) * dist - 4.0);
+          if (i.isEven) {
+            _drawMiniHeart(
+              canvas,
+              center: c,
+              size: (5.5 + (i % 2) * 1.8) * scalePx,
+              color: const Color(0xFFFF5C8D).withAlpha(hAlpha),
+            );
+          } else {
+            _drawSparkleStar(
+              canvas,
+              center: c,
+              radius: 5.5 * scalePx,
+              color: const Color(0xFFFFD54F).withAlpha(hAlpha),
+            );
+          }
+        }
+      case NasukaAction.remoteClick:
+        final rCenter = flipperPos.screen + Offset(-12.0 * scalePx, 2.0 * scalePx);
+        canvas.save();
+        canvas.translate(rCenter.dx, rCenter.dy);
+        canvas.rotate(-0.48);
+        final rRect = RRect.fromRectAndRadius(
+          Rect.fromCenter(
+            center: Offset.zero,
+            width: 11.0 * scalePx,
+            height: 22.0 * scalePx,
+          ),
+          Radius.circular(3.0 * scalePx),
+        );
+        canvas.drawRRect(rRect, Paint()..color = const Color(0xFF262A34).withAlpha(a));
+        canvas.drawRRect(
+          rRect,
+          Paint()
+            ..color = const Color(0xFF9EA6B8).withAlpha(a)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 0.9,
+        );
+        // Power red button + 4 colorful buttons
+        canvas.drawCircle(
+          Offset(0, -6.5 * scalePx),
+          1.7 * scalePx,
+          Paint()..color = const Color(0xFFFF5252).withAlpha(a),
+        );
+        const btnColors = [
+          Color(0xFF40C4FF),
+          Color(0xFFFFD740),
+          Color(0xFF69F0AE),
+          Color(0xFFFF6E9C),
+        ];
+        for (var i = 0; i < 4; i++) {
+          canvas.drawCircle(
+            Offset((i.isEven ? -2.2 : 2.2) * scalePx, (-1.0 + (i ~/ 2) * 4.2) * scalePx),
+            1.3 * scalePx,
+            Paint()..color = btnColors[i].withAlpha(a),
+          );
+        }
+        // Infrared pulse waves from tip
+        final pulse = (act * 4.0) % 1.0;
+        for (var k = 0; k < 2; k++) {
+          final rp = (pulse + k * 0.45) % 1.0;
+          final waveA = ((1.0 - rp) * a).round().clamp(0, 255);
+          canvas.drawArc(
+            Rect.fromCircle(
+              center: Offset(0, -11.5 * scalePx),
+              radius: (4.0 + rp * 11.0) * scalePx,
+            ),
+            -math.pi * 0.85,
+            math.pi * 0.70,
+            false,
+            Paint()
+              ..color = const Color(0xFF40C4FF).withAlpha(waveA)
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.4,
+          );
+        }
+        canvas.restore();
+      case NasukaAction.popcorn:
+        final bCenter = flipperPos.screen + Offset(-16.0 * scalePx, 6.0 * scalePx);
+        final bw = 18.0 * scalePx;
+        final bh = 18.0 * scalePx;
+        final bucket = Path()
+          ..moveTo(bCenter.dx - bw * 0.55, bCenter.dy - bh * 0.45)
+          ..lineTo(bCenter.dx + bw * 0.55, bCenter.dy - bh * 0.45)
+          ..lineTo(bCenter.dx + bw * 0.38, bCenter.dy + bh * 0.50)
+          ..lineTo(bCenter.dx - bw * 0.38, bCenter.dy + bh * 0.50)
+          ..close();
+        canvas.drawPath(bucket, Paint()..color = const Color(0xFFFFF8E1).withAlpha(a));
+        canvas.save();
+        canvas.clipPath(bucket);
+        for (var s = -2; s <= 2; s += 2) {
+          canvas.drawRect(
+            Rect.fromLTWH(
+              bCenter.dx + s * bw * 0.20 - bw * 0.08,
+              bCenter.dy - bh * 0.5,
+              bw * 0.16,
+              bh * 1.1,
+            ),
+            Paint()..color = const Color(0xFFE53935).withAlpha(a),
+          );
+        }
+        canvas.restore();
+        canvas.drawPath(
+          bucket,
+          Paint()
+            ..color = const Color(0xFFB71C1C).withAlpha((a * 0.7).round())
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 0.9,
+        );
+        // Fluffy popcorn mound + jumping kernels
+        for (var i = 0; i < 6; i++) {
+          final kx = bCenter.dx + (-6.5 + i * 2.6) * scalePx;
+          final ky = bCenter.dy - bh * 0.52 - (i.isEven ? 2.5 : 0.8) * scalePx;
+          canvas.drawCircle(
+            Offset(kx, ky),
+            3.2 * scalePx,
+            Paint()..color = const Color(0xFFFFF3C4).withAlpha(a),
+          );
+        }
+        final hopT = (act * 5.0) % 1.0;
+        final flyY = bCenter.dy - bh * 0.6 - math.sin(hopT * math.pi) * 14.0 * scalePx;
+        canvas.drawCircle(
+          Offset(bCenter.dx - 4.0 * scalePx * hopT, flyY),
+          2.6 * scalePx,
+          Paint()..color = const Color(0xFFFFF9C4).withAlpha(a),
+        );
+      case NasukaAction.magnifier:
+        final mCenter = eyePos.screen + Offset(-16.0 * scalePx, 2.0 * scalePx);
+        final lensR = 11.5 * scalePx;
+        // Handle
+        canvas.drawLine(
+          mCenter + Offset(lensR * 0.72, lensR * 0.72),
+          mCenter + Offset(lensR * 1.65, lensR * 1.65),
+          Paint()
+            ..color = const Color(0xFF5D4037).withAlpha(a)
+            ..strokeWidth = 3.6 * scalePx
+            ..strokeCap = StrokeCap.round,
+        );
+        // Translucent cyan glass lens
+        canvas.drawCircle(
+          mCenter,
+          lensR,
+          Paint()..color = const Color(0xFF80D8FF).withAlpha((a * 0.34).round()),
+        );
+        // Specular glint on lens
+        canvas.drawArc(
+          Rect.fromCircle(center: mCenter, radius: lensR * 0.68),
+          -math.pi * 0.82,
+          math.pi * 0.38,
+          false,
+          Paint()
+            ..color = Colors.white.withAlpha((a * 0.85).round())
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.8 * scalePx
+            ..strokeCap = StrokeCap.round,
+        );
+        // Metallic rim
+        canvas.drawCircle(
+          mCenter,
+          lensR,
+          Paint()
+            ..color = const Color(0xFFE0E5EC).withAlpha(a)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.4 * scalePx,
+        );
+      case NasukaAction.sunglasses:
+        final dropDy = (1.0 - pBlend) * -18.0 * scalePx;
+        final gCenter = eyePos.screen + Offset(-3.0 * scalePx, dropDy);
+        final lensW = 14.0 * scalePx;
+        final lensH = 9.0 * scalePx;
+        final leftLens = RRect.fromRectAndRadius(
+          Rect.fromCenter(center: gCenter + Offset(-lensW * 0.56, 0), width: lensW, height: lensH),
+          Radius.circular(3.0 * scalePx),
+        );
+        final rightLens = RRect.fromRectAndRadius(
+          Rect.fromCenter(center: gCenter + Offset(lensW * 0.42, 0), width: lensW * 0.92, height: lensH),
+          Radius.circular(3.0 * scalePx),
+        );
+        final framePaint = Paint()..color = const Color(0xFF14171F).withAlpha(a);
+        canvas.drawRRect(leftLens, framePaint);
+        canvas.drawRRect(rightLens, framePaint);
+        canvas.drawLine(
+          gCenter + Offset(-lensW * 0.1, -1.5 * scalePx),
+          gCenter + Offset(lensW * 0.1, -1.5 * scalePx),
+          Paint()
+            ..color = const Color(0xFF14171F).withAlpha(a)
+            ..strokeWidth = 2.2 * scalePx,
+        );
+        // Travelling shine streak
+        final glintT = ((act - 0.25) / 0.5).clamp(0.0, 1.0);
+        if (glintT > 0 && glintT < 1) {
+          final gx = gCenter.dx - lensW + glintT * lensW * 2.0;
+          canvas.drawLine(
+            Offset(gx - 3.0, gCenter.dy + 3.0),
+            Offset(gx + 3.0, gCenter.dy - 3.0),
+            Paint()
+              ..color = Colors.white.withAlpha((a * 0.85).round())
+              ..strokeWidth = 2.0 * scalePx
+              ..strokeCap = StrokeCap.round,
+          );
+        }
+      case NasukaAction.headphones:
+        final bandCenter = headTop.screen + Offset(2.0 * scalePx, 10.0 * scalePx);
+        final bandR = 16.0 * scalePx;
+        canvas.drawArc(
+          Rect.fromCircle(center: bandCenter, radius: bandR),
+          -math.pi * 0.92,
+          math.pi * 0.84,
+          false,
+          Paint()
+            ..color = const Color(0xFFFF4081).withAlpha(a)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 3.2 * scalePx
+            ..strokeCap = StrokeCap.round,
+        );
+        // Ear cup
+        final cupPos = cheekPos.screen + Offset(9.0 * scalePx, -5.0 * scalePx);
+        canvas.drawOval(
+          Rect.fromCenter(center: cupPos, width: 10.0 * scalePx, height: 13.0 * scalePx),
+          Paint()..color = const Color(0xFF263238).withAlpha(a),
+        );
+        canvas.drawOval(
+          Rect.fromCenter(center: cupPos, width: 6.5 * scalePx, height: 9.0 * scalePx),
+          Paint()..color = const Color(0xFFFF80AB).withAlpha(a),
+        );
+        // Floating music notes
+        for (var i = 0; i < 3; i++) {
+          final phase = ((act * 1.8 + i * 0.33) % 1.0);
+          final nAlpha = ((1.0 - phase) * a).round().clamp(0, 255);
+          _drawTinyGlyph(
+            canvas,
+            i.isEven ? '♪' : '♫',
+            headTop.screen +
+                Offset(
+                  (-18.0 + i * 16.0 + math.sin(phase * 6.0) * 4.0) * scalePx,
+                  (-6.0 - phase * 22.0) * scalePx,
+                ),
+            fontSize: 12.0 * scalePx,
+            color: (i == 0
+                    ? const Color(0xFFFF4081)
+                    : i == 1
+                    ? const Color(0xFF40C4FF)
+                    : const Color(0xFFFFD740))
+                .withAlpha(nAlpha),
+          );
+        }
+      case NasukaAction.teaBreak:
+        final cupCenter = flipperPos.screen + Offset(-14.0 * scalePx, 4.0 * scalePx);
+        final cupRect = RRect.fromRectAndCorners(
+          Rect.fromCenter(center: cupCenter, width: 15.0 * scalePx, height: 13.0 * scalePx),
+          bottomLeft: Radius.circular(4.0 * scalePx),
+          bottomRight: Radius.circular(4.0 * scalePx),
+          topLeft: Radius.circular(1.5 * scalePx),
+          topRight: Radius.circular(1.5 * scalePx),
+        );
+        // Handle
+        canvas.drawArc(
+          Rect.fromCenter(
+            center: cupCenter + Offset(7.5 * scalePx, 0),
+            width: 7.0 * scalePx,
+            height: 7.5 * scalePx,
+          ),
+          -math.pi * 0.5,
+          math.pi,
+          false,
+          Paint()
+            ..color = const Color(0xFFFFF8E1).withAlpha(a)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.0 * scalePx,
+        );
+        canvas.drawRRect(cupRect, Paint()..color = const Color(0xFFFFF3E0).withAlpha(a));
+        canvas.drawRRect(
+          cupRect,
+          Paint()
+            ..color = const Color(0xFF8D6E63).withAlpha((a * 0.75).round())
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 0.9,
+        );
+        // Rising steam curls
+        for (var i = 0; i < 2; i++) {
+          final sp = ((act * 1.8 + i * 0.5) % 1.0);
+          final steamA = ((1.0 - sp) * a * 0.75).round().clamp(0, 255);
+          final base = cupCenter + Offset((-3.0 + i * 6.0) * scalePx, -8.0 * scalePx - sp * 10.0 * scalePx);
+          final steam = Path()
+            ..moveTo(base.dx, base.dy)
+            ..quadraticBezierTo(base.dx - 3.0, base.dy - 4.0, base.dx + 1.5, base.dy - 8.0);
+          canvas.drawPath(
+            steam,
+            Paint()
+              ..color = Colors.white.withAlpha(steamA)
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.4
+              ..strokeCap = StrokeCap.round,
+          );
+        }
+      case NasukaAction.readGuide:
+        final bCenter = flipperPos.screen + Offset(-16.0 * scalePx, 4.0 * scalePx);
+        final bw = 12.0 * scalePx;
+        final bh = 14.0 * scalePx;
+        final leftPage = Path()
+          ..moveTo(bCenter.dx, bCenter.dy - bh * 0.45)
+          ..lineTo(bCenter.dx - bw, bCenter.dy - bh * 0.58)
+          ..lineTo(bCenter.dx - bw, bCenter.dy + bh * 0.45)
+          ..lineTo(bCenter.dx, bCenter.dy + bh * 0.55)
+          ..close();
+        final rightPage = Path()
+          ..moveTo(bCenter.dx, bCenter.dy - bh * 0.45)
+          ..lineTo(bCenter.dx + bw, bCenter.dy - bh * 0.58)
+          ..lineTo(bCenter.dx + bw, bCenter.dy + bh * 0.45)
+          ..lineTo(bCenter.dx, bCenter.dy + bh * 0.55)
+          ..close();
+        canvas.drawPath(leftPage, Paint()..color = const Color(0xFFFDFDFD).withAlpha(a));
+        canvas.drawPath(rightPage, Paint()..color = const Color(0xFFF1F4FA).withAlpha(a));
+        final stroke = Paint()
+          ..color = const Color(0xFF455A64).withAlpha(a)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.0;
+        canvas.drawPath(leftPage, stroke);
+        canvas.drawPath(rightPage, stroke);
+        // Colorful tiny EPG strips inside the booklet
+        const stripColors = [Color(0xFF42A5F5), Color(0xFFEF5350), Color(0xFF66BB6A)];
+        for (var i = 0; i < 3; i++) {
+          canvas.drawLine(
+            Offset(bCenter.dx - bw * 0.78, bCenter.dy - bh * 0.25 + i * 3.8 * scalePx),
+            Offset(bCenter.dx - bw * 0.20, bCenter.dy - bh * 0.18 + i * 3.8 * scalePx),
+            Paint()
+              ..color = stripColors[i].withAlpha(a)
+              ..strokeWidth = 1.6 * scalePx,
+          );
+          canvas.drawLine(
+            Offset(bCenter.dx + bw * 0.20, bCenter.dy - bh * 0.18 + i * 3.8 * scalePx),
+            Offset(bCenter.dx + bw * 0.78, bCenter.dy - bh * 0.25 + i * 3.8 * scalePx),
+            Paint()
+              ..color = stripColors[(i + 1) % 3].withAlpha(a)
+              ..strokeWidth = 1.6 * scalePx,
+          );
+        }
+      case NasukaAction.ideaBulb:
+        final bulbCenter = headTop.screen + Offset(-4.0 * scalePx, -16.0 * scalePx);
+        final r = 7.5 * scalePx;
+        // Soft yellow glow halo
+        canvas.drawCircle(
+          bulbCenter,
+          r * 1.75,
+          Paint()
+            ..color = const Color(0xFFFFEB3B).withAlpha((a * 0.38).round())
+            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5.0),
+        );
+        // Bulb glass
+        canvas.drawCircle(
+          bulbCenter,
+          r,
+          Paint()
+            ..shader = RadialGradient(
+              colors: [
+                const Color(0xFFFFFFE0).withAlpha(a),
+                const Color(0xFFFFD600).withAlpha(a),
+              ],
+            ).createShader(Rect.fromCircle(center: bulbCenter, radius: r)),
+        );
+        // Screw base
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromCenter(
+              center: bulbCenter + Offset(0, r * 1.08),
+              width: r * 0.9,
+              height: r * 0.55,
+            ),
+            const Radius.circular(1.5),
+          ),
+          Paint()..color = const Color(0xFF90A4AE).withAlpha(a),
+        );
+        // Radiating flash rays
+        for (var i = 0; i < 6; i++) {
+          final ang = -math.pi + (i / 5.0) * math.pi;
+          final inner = bulbCenter + Offset(math.cos(ang) * r * 1.35, math.sin(ang) * r * 1.35);
+          final outer = bulbCenter + Offset(math.cos(ang) * r * 1.95, math.sin(ang) * r * 1.95);
+          canvas.drawLine(
+            inner,
+            outer,
+            Paint()
+              ..color = const Color(0xFFFFC107).withAlpha(a)
+              ..strokeWidth = 1.6 * scalePx
+              ..strokeCap = StrokeCap.round,
+          );
+        }
+      case NasukaAction.cheerFlag:
+        final grip = flipperPos.screen + Offset(-8.0 * scalePx, 2.0 * scalePx);
+        final waveAngle = -0.35 + 0.45 * math.sin(act * math.pi * 8.0);
+        canvas.save();
+        canvas.translate(grip.dx, grip.dy);
+        canvas.rotate(waveAngle);
+        canvas.drawLine(
+          Offset(0, 6.0 * scalePx),
+          Offset(0, -24.0 * scalePx),
+          Paint()
+            ..color = const Color(0xFFECEFF1).withAlpha(a)
+            ..strokeWidth = 2.0 * scalePx
+            ..strokeCap = StrokeCap.round,
+        );
+        final flagPath = Path()
+          ..moveTo(0, -24.0 * scalePx)
+          ..quadraticBezierTo(
+            10.0 * scalePx,
+            -27.0 * scalePx + math.sin(act * math.pi * 12.0) * 3.0,
+            19.0 * scalePx,
+            -19.0 * scalePx,
+          )
+          ..lineTo(0, -13.0 * scalePx)
+          ..close();
+        canvas.drawPath(flagPath, Paint()..color = const Color(0xFFFF3D57).withAlpha(a));
+        canvas.drawPath(
+          flagPath,
+          Paint()
+            ..color = Colors.white.withAlpha((a * 0.85).round())
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.0,
+        );
+        canvas.restore();
+      case NasukaAction.detective:
+        // Classic round/rimmed detective glasses with dramatic anime glint
+        final gCenter = eyePos.screen + Offset(-2.0 * scalePx, 0.0);
+        final lensR = 7.4 * scalePx;
+        final leftC = gCenter + Offset(-lensR * 1.05, 0);
+        final rightC = gCenter + Offset(lensR * 0.72, 0);
+        for (final c in [leftC, rightC]) {
+          canvas.drawCircle(
+            c,
+            lensR,
+            Paint()..color = const Color(0xFFE3F2FD).withAlpha((a * 0.52).round()),
+          );
+          // White dramatic lens reflection
+          canvas.drawLine(
+            c + Offset(-lensR * 0.45, -lensR * 0.35),
+            c + Offset(lensR * 0.15, lensR * 0.45),
+            Paint()
+              ..color = Colors.white.withAlpha((a * 0.92).round())
+              ..strokeWidth = 2.0 * scalePx
+              ..strokeCap = StrokeCap.round,
+          );
+          canvas.drawCircle(
+            c,
+            lensR,
+            Paint()
+              ..color = const Color(0xFF1F2430).withAlpha(a)
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.8 * scalePx,
+          );
+        }
+        canvas.drawLine(
+          leftC + Offset(lensR * 0.9, 0),
+          rightC - Offset(lensR * 0.9, 0),
+          Paint()
+            ..color = const Color(0xFF1F2430).withAlpha(a)
+            ..strokeWidth = 1.6 * scalePx,
+        );
+        // Signature bright red bow tie at throat
+        final bowC = neckPos.screen + Offset(-4.0 * scalePx, 6.0 * scalePx);
+        final bowW = 9.0 * scalePx;
+        final bowH = 5.5 * scalePx;
+        final bowPath = Path()
+          ..moveTo(bowC.dx, bowC.dy)
+          ..lineTo(bowC.dx - bowW, bowC.dy - bowH)
+          ..lineTo(bowC.dx - bowW, bowC.dy + bowH)
+          ..close()
+          ..moveTo(bowC.dx, bowC.dy)
+          ..lineTo(bowC.dx + bowW, bowC.dy - bowH)
+          ..lineTo(bowC.dx + bowW, bowC.dy + bowH)
+          ..close();
+        canvas.drawPath(bowPath, Paint()..color = const Color(0xFFE53935).withAlpha(a));
+        canvas.drawCircle(
+          bowC,
+          2.6 * scalePx,
+          Paint()..color = const Color(0xFFB71C1C).withAlpha(a),
+        );
+        // Sparkle near glasses corner
+        _drawSparkleStar(
+          canvas,
+          center: leftC + Offset(-lensR * 0.85, -lensR * 0.75),
+          radius: (4.5 + 2.0 * math.sin(act * math.pi * 6.0).abs()) * scalePx,
+          color: const Color(0xFFFFFFFF).withAlpha(a),
+        );
+      case NasukaAction.robotCat:
+        // White belly + semi-circular fourth-dimensional pocket
+        final bC = bellyPos.screen + Offset(-2.0 * scalePx, 5.0 * scalePx);
+        canvas.drawOval(
+          Rect.fromCenter(center: bC, width: 22.0 * scalePx, height: 17.0 * scalePx),
+          Paint()..color = Colors.white.withAlpha((a * 0.94).round()),
+        );
+        final pocketRect = Rect.fromCenter(
+          center: bC + Offset(0, 1.5 * scalePx),
+          width: 13.0 * scalePx,
+          height: 11.0 * scalePx,
+        );
+        canvas.drawArc(
+          pocketRect,
+          0.0,
+          math.pi,
+          true,
+          Paint()
+            ..color = const Color(0xFF263238).withAlpha((a * 0.78).round())
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.2 * scalePx,
+        );
+        // Red collar + golden bell
+        final colC = neckPos.screen + Offset(-2.0 * scalePx, 4.0 * scalePx);
+        canvas.drawArc(
+          Rect.fromCenter(center: colC + Offset(0, -3.0 * scalePx), width: 24.0 * scalePx, height: 10.0 * scalePx),
+          0.25,
+          math.pi - 0.5,
+          false,
+          Paint()
+            ..color = const Color(0xFFE53935).withAlpha(a)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 3.2 * scalePx
+            ..strokeCap = StrokeCap.round,
+        );
+        final bellC = colC + Offset(-3.0 * scalePx, 3.0 * scalePx);
+        canvas.drawCircle(bellC, 4.2 * scalePx, Paint()..color = const Color(0xFFFFD54F).withAlpha(a));
+        canvas.drawLine(
+          bellC + Offset(-3.5 * scalePx, 0),
+          bellC + Offset(3.5 * scalePx, 0),
+          Paint()
+            ..color = const Color(0xFFBF360C).withAlpha(a)
+            ..strokeWidth = 1.0,
+        );
+        canvas.drawCircle(bellC + Offset(0, 1.8 * scalePx), 1.0 * scalePx, Paint()..color = const Color(0xFF4E342E).withAlpha(a));
+        // 3 whiskers on cheek
+        for (var w = -1; w <= 1; w++) {
+          final start = cheekPos.screen + Offset(1.0 * scalePx, (w * 3.0) * scalePx);
+          final end = start + Offset(10.0 * scalePx, (w * 2.5) * scalePx);
+          canvas.drawLine(
+            start,
+            end,
+            Paint()
+              ..color = const Color(0xFF1F2430).withAlpha(a)
+              ..strokeWidth = 1.1 * scalePx
+              ..strokeCap = StrokeCap.round,
+          );
+        }
+        // Spinning yellow bamboo-copter propeller atop the head!
+        final propBase = headTop.screen + Offset(0, 2.0 * scalePx);
+        final propTop = propBase + Offset(0, -10.0 * scalePx);
+        canvas.drawArc(
+          Rect.fromCenter(center: propBase, width: 7.0 * scalePx, height: 4.5 * scalePx),
+          math.pi,
+          math.pi,
+          true,
+          Paint()..color = const Color(0xFFFFCA28).withAlpha(a),
+        );
+        canvas.drawLine(
+          propBase,
+          propTop,
+          Paint()
+            ..color = const Color(0xFFFFCA28).withAlpha(a)
+            ..strokeWidth = 2.0 * scalePx,
+        );
+        final spinWidth = (4.0 + 14.0 * math.cos(act * math.pi * 24.0).abs()) * scalePx;
+        canvas.drawOval(
+          Rect.fromCenter(center: propTop, width: spinWidth * 2.0, height: 3.4 * scalePx),
+          Paint()..color = const Color(0xFFFFEB3B).withAlpha((a * 0.92).round()),
+        );
+      case NasukaAction.chefHat:
+        final hatBase = headTop.screen + Offset(-1.0 * scalePx, 1.0 * scalePx);
+        final bandRect = RRect.fromRectAndRadius(
+          Rect.fromCenter(center: hatBase + Offset(0, -4.0 * scalePx), width: 20.0 * scalePx, height: 8.0 * scalePx),
+          Radius.circular(2.0 * scalePx),
+        );
+        final hatFill = Paint()..color = Colors.white.withAlpha(a);
+        final hatStroke = Paint()
+          ..color = const Color(0xFFB0BEC5).withAlpha(a)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.0;
+        for (final off in [
+          Offset(-6.5 * scalePx, -11.0 * scalePx),
+          Offset(0, -13.5 * scalePx),
+          Offset(6.5 * scalePx, -11.0 * scalePx),
+        ]) {
+          canvas.drawCircle(hatBase + off, 6.5 * scalePx, hatFill);
+          canvas.drawCircle(hatBase + off, 6.5 * scalePx, hatStroke);
+        }
+        canvas.drawRRect(bandRect, hatFill);
+        canvas.drawRRect(bandRect, hatStroke);
+        // Tiny frying pan with sunny-side-up egg
+        final panC = flipperPos.screen + Offset(-15.0 * scalePx, 4.0 * scalePx);
+        canvas.drawLine(
+          panC + Offset(7.0 * scalePx, 2.0 * scalePx),
+          panC + Offset(16.0 * scalePx, 6.0 * scalePx),
+          Paint()
+            ..color = const Color(0xFF455A64).withAlpha(a)
+            ..strokeWidth = 2.4 * scalePx
+            ..strokeCap = StrokeCap.round,
+        );
+        canvas.drawOval(
+          Rect.fromCenter(center: panC, width: 16.0 * scalePx, height: 10.0 * scalePx),
+          Paint()..color = const Color(0xFF37474F).withAlpha(a),
+        );
+        canvas.drawOval(
+          Rect.fromCenter(center: panC, width: 9.0 * scalePx, height: 5.5 * scalePx),
+          Paint()..color = Colors.white.withAlpha(a),
+        );
+        canvas.drawCircle(
+          panC,
+          2.2 * scalePx,
+          Paint()..color = const Color(0xFFFFB300).withAlpha(a),
+        );
+      case NasukaAction.heroCape:
+        // Stylish hero eye mask across eyes
+        final maskC = eyePos.screen + Offset(-2.0 * scalePx, 0);
+        final maskPath = Path()
+          ..moveTo(maskC.dx - 13.0 * scalePx, maskC.dy - 4.0 * scalePx)
+          ..quadraticBezierTo(maskC.dx, maskC.dy - 1.5 * scalePx, maskC.dx + 12.0 * scalePx, maskC.dy - 4.0 * scalePx)
+          ..lineTo(maskC.dx + 10.0 * scalePx, maskC.dy + 4.0 * scalePx)
+          ..quadraticBezierTo(maskC.dx, maskC.dy + 1.5 * scalePx, maskC.dx - 11.0 * scalePx, maskC.dy + 4.0 * scalePx)
+          ..close();
+        canvas.drawPath(maskPath, Paint()..color = const Color(0xFFD32F2F).withAlpha((a * 0.88).round()));
+        // Eye slits
+        canvas.drawOval(
+          Rect.fromCenter(center: maskC + Offset(-4.5 * scalePx, 0), width: 5.5 * scalePx, height: 3.4 * scalePx),
+          Paint()..color = Colors.white.withAlpha(a),
+        );
+        canvas.drawOval(
+          Rect.fromCenter(center: maskC + Offset(4.2 * scalePx, 0), width: 4.5 * scalePx, height: 3.0 * scalePx),
+          Paint()..color = Colors.white.withAlpha(a),
+        );
+      case NasukaAction.royalCrown:
+        final cBase = headTop.screen + Offset(0, 1.0 * scalePx);
+        final cw = 20.0 * scalePx;
+        final ch = 13.0 * scalePx;
+        final crown = Path()
+          ..moveTo(cBase.dx - cw * 0.45, cBase.dy)
+          ..lineTo(cBase.dx - cw * 0.52, cBase.dy - ch * 0.85)
+          ..lineTo(cBase.dx - cw * 0.22, cBase.dy - ch * 0.42)
+          ..lineTo(cBase.dx, cBase.dy - ch)
+          ..lineTo(cBase.dx + cw * 0.22, cBase.dy - ch * 0.42)
+          ..lineTo(cBase.dx + cw * 0.52, cBase.dy - ch * 0.85)
+          ..lineTo(cBase.dx + cw * 0.45, cBase.dy)
+          ..close();
+        canvas.drawPath(
+          crown,
+          Paint()
+            ..shader = LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                const Color(0xFFFFF176).withAlpha(a),
+                const Color(0xFFFFB300).withAlpha(a),
+              ],
+            ).createShader(crown.getBounds()),
+        );
+        canvas.drawPath(
+          crown,
+          Paint()
+            ..color = const Color(0xFFE65100).withAlpha((a * 0.75).round())
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.0,
+        );
+        // Ruby & sapphire jewels
+        canvas.drawCircle(cBase + Offset(0, -ch * 0.35), 2.1 * scalePx, Paint()..color = const Color(0xFFE53935).withAlpha(a));
+        canvas.drawCircle(cBase + Offset(-cw * 0.28, -ch * 0.28), 1.6 * scalePx, Paint()..color = const Color(0xFF1E88E5).withAlpha(a));
+        canvas.drawCircle(cBase + Offset(cw * 0.28, -ch * 0.28), 1.6 * scalePx, Paint()..color = const Color(0xFF43A047).withAlpha(a));
+        _drawSparkleStar(
+          canvas,
+          center: cBase + Offset(cw * 0.55, -ch * 0.9),
+          radius: (4.0 + 2.0 * math.sin(act * math.pi * 6.0).abs()) * scalePx,
+          color: const Color(0xFFFFF59D).withAlpha(a),
+        );
+      case NasukaAction.ninja:
+        // Red headband + fluttering tails
+        final bandC = headTop.screen + Offset(0, 7.0 * scalePx);
+        canvas.drawLine(
+          bandC + Offset(-12.0 * scalePx, 1.5 * scalePx),
+          bandC + Offset(12.0 * scalePx, -1.5 * scalePx),
+          Paint()
+            ..color = const Color(0xFFD32F2F).withAlpha(a)
+            ..strokeWidth = 3.8 * scalePx
+            ..strokeCap = StrokeCap.round,
+        );
+        final tailWave = math.sin(act * math.pi * 10.0) * 3.5;
+        canvas.drawLine(
+          bandC + Offset(11.0 * scalePx, -1.5 * scalePx),
+          bandC + Offset(22.0 * scalePx, -4.0 * scalePx + tailWave),
+          Paint()
+            ..color = const Color(0xFFE53935).withAlpha(a)
+            ..strokeWidth = 2.2 * scalePx
+            ..strokeCap = StrokeCap.round,
+        );
+        // Spinning metallic shuriken
+        final sCenter = flipperPos.screen + Offset(-16.0 * scalePx, -4.0 * scalePx);
+        canvas.save();
+        canvas.translate(sCenter.dx, sCenter.dy);
+        canvas.rotate(act * math.pi * 10.0);
+        final sr = 8.5 * scalePx;
+        final shuriken = Path();
+        for (var i = 0; i < 4; i++) {
+          final ang = i * math.pi * 0.5;
+          final tip = Offset(math.cos(ang) * sr, math.sin(ang) * sr);
+          final side = Offset(math.cos(ang + 0.55) * sr * 0.34, math.sin(ang + 0.55) * sr * 0.34);
+          if (i == 0) {
+            shuriken.moveTo(tip.dx, tip.dy);
+          } else {
+            shuriken.lineTo(tip.dx, tip.dy);
+          }
+          shuriken.lineTo(side.dx, side.dy);
+        }
+        shuriken.close();
+        canvas.drawPath(shuriken, Paint()..color = const Color(0xFFCFD8DC).withAlpha(a));
+        canvas.drawPath(
+          shuriken,
+          Paint()
+            ..color = const Color(0xFF37474F).withAlpha(a)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 0.9,
+        );
+        canvas.drawCircle(Offset.zero, 2.0 * scalePx, Paint()..color = const Color(0xFF263238).withAlpha(a));
+        canvas.restore();
+      default:
+        break;
+    }
+  }
+
+  void _drawMiniHeart(
+    Canvas canvas, {
+    required Offset center,
+    required double size,
+    required Color color,
+  }) {
+    final s = size;
+    final path = Path()
+      ..moveTo(center.dx, center.dy + s * 0.55)
+      ..cubicTo(
+        center.dx - s * 1.1,
+        center.dy - s * 0.15,
+        center.dx - s * 0.55,
+        center.dy - s * 1.05,
+        center.dx,
+        center.dy - s * 0.35,
+      )
+      ..cubicTo(
+        center.dx + s * 0.55,
+        center.dy - s * 1.05,
+        center.dx + s * 1.1,
+        center.dy - s * 0.15,
+        center.dx,
+        center.dy + s * 0.55,
+      )
+      ..close();
+    canvas.drawPath(path, Paint()..color = color);
+  }
+
+  void _drawSparkleStar(
+    Canvas canvas, {
+    required Offset center,
+    required double radius,
+    required Color color,
+  }) {
+    final path = Path();
+    for (var i = 0; i < 8; i++) {
+      final r = i.isEven ? radius : radius * 0.28;
+      final a = i * math.pi / 4.0;
+      final pt = center + Offset(math.cos(a) * r, math.sin(a) * r);
+      if (i == 0) {
+        path.moveTo(pt.dx, pt.dy);
+      } else {
+        path.lineTo(pt.dx, pt.dy);
+      }
+    }
+    path.close();
+    canvas.drawPath(path, Paint()..color = color);
+  }
+
+  void _drawTinyGlyph(
+    Canvas canvas,
+    String text,
+    Offset center, {
+    required double fontSize,
+    required Color color,
+  }) {
+    final tp = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(
+          color: color,
+          fontSize: fontSize,
+          fontWeight: FontWeight.w800,
+          height: 1.0,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    tp.paint(canvas, Offset(center.dx - tp.width * 0.5, center.dy - tp.height * 0.5));
+    tp.dispose();
   }
 }

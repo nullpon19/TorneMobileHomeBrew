@@ -76,6 +76,49 @@ int? thumbnailEntryCount(List<int> mapPayload) {
   return count;
 }
 
+/// Parses a `thumbnailMapGet` payload into ascending recording-time positions
+/// (plan 220). Each entry is a 90 kHz PTS / 512 value modulo 2^24 (~15s apart).
+List<Duration> parseThumbnailMap(List<int> mapPayload) {
+  final count = thumbnailEntryCount(mapPayload);
+  if (count == null || count == 0) return const [];
+  final data = ByteData.sublistView(
+    mapPayload is Uint8List ? mapPayload : Uint8List.fromList(mapPayload),
+  );
+  const wrap = 1 << 24;
+  final positions = <Duration>[Duration.zero];
+  var previous = data.getUint32(4, Endian.big) % wrap;
+  var elapsedUnits = 0;
+  for (var i = 1; i < count; i++) {
+    final value = data.getUint32(4 + 4 * i, Endian.big) % wrap;
+    elapsedUnits += (value - previous) % wrap;
+    previous = value;
+    positions.add(
+      Duration(microseconds: elapsedUnits * 512 * 1000000 ~/ 90000),
+    );
+  }
+  return positions;
+}
+
+/// Returns the entry index nearest [target] in an ascending [positions] list,
+/// or null if empty. Ties pick the earlier entry.
+int? thumbnailEntryForPosition(List<Duration> positions, Duration target) {
+  if (positions.isEmpty) return null;
+  var lo = 0;
+  var hi = positions.length - 1;
+  while (lo < hi) {
+    final mid = (lo + hi) ~/ 2;
+    if (positions[mid] < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo == 0) return 0;
+  final before = target - positions[lo - 1];
+  final after = positions[lo] - target;
+  return after < before ? lo : lo - 1;
+}
+
 /// Decrypts a `recordedContentThumbnailGet` payload
 /// (AES-128-CBC, app-common key, zero IV) and converts the
 /// 360x240 UYVY plaintext to a 24-bit BMP. Returns null for
